@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import publish  # noqa: E402
 import update_prices as u  # noqa: E402
+import validate_data  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "jankara_shop4_period_tabs_20261130.html"
 
@@ -50,6 +51,34 @@ class PeriodTabsTest(unittest.TestCase):
     def test_v2_publish_drops_period_tables(self):
         shop = u.parse_shop(4, self.html, date(2026, 11, 30))
         self.assertNotIn("period_tables", publish.compact_shop(shop, 0))
+
+
+    def test_fixed_record_is_not_flagged_against_tripled_one(self):
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        shop.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+        tripled = dict(shop, regular=shop["regular"] * 3, solo=shop["solo"] * 3)
+        issues = []
+        validate_data._jankara(shop, tripled, "4", issues)
+        self.assertEqual(issues, [])
+        # 繰り返しでない本当の欠落は今までどおり見つける
+        issues = []
+        validate_data._jankara(dict(shop, regular=shop["regular"][:1]), tripled, "4", issues)
+        self.assertIn("4: 料金セルが大量に欠落", issues)
+
+
+    def test_validator_checks_period_tables(self):
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        shop.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+        issues = []
+        validate_data._jankara(shop, None, "4", issues)
+        self.assertEqual(issues, [])
+        bad = dict(shop, period_tables=[dict(p) for p in shop["period_tables"]])
+        bad["period_tables"][2]["to"] = "2027-02-30"
+        bad["period_tables"][1]["regular"] = []
+        issues = []
+        validate_data._jankara(bad, None, "4", issues)
+        self.assertIn("4.period_tables[2]: 日付が不正 '2027-02-30'", issues)
+        self.assertIn("4.period_tables[1]: 通常料金がすべて欠損", issues)
 
 
 if __name__ == "__main__":

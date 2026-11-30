@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from datetime import date
 from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -326,6 +327,55 @@ def _price_delta(before, after, key, issues):
             break
 
 
+def _unrepeated(tables):
+    """同じ表の並びが k 回繰り返されていれば 1 回分にする。
+
+    2026-11-27〜 の取得は期間タブの表をすべて並べ、全店で 3 重になっていた。直した記録と比べたとき、
+    繰り返しの分を「大量に欠落」とみなさないようにする。
+    """
+    if not isinstance(tables, list):
+        return tables
+    n = len(tables)
+    for size in range(1, n // 2 + 1):
+        if n % size == 0 and all(tables[i:i + size] == tables[:size] for i in range(size, n, size)):
+            return tables[:size]
+    return tables
+
+
+def _jankara_periods(periods, key, issues):
+    """期間ごとの料金タブ（update_prices.parse_period_tabs）。日付の形・順序と、各期間の表の金額を確かめる。"""
+    if periods is None:
+        return
+    if not isinstance(periods, list) or not periods:
+        issues.append(f"{key}: period_tables が空か配列ではありません")
+        return
+    previous_end = None
+    for i, period in enumerate(periods):
+        path = f"{key}.period_tables[{i}]"
+        if not isinstance(period, dict):
+            issues.append(f"{path}: 期間が不正")
+            continue
+        start, end = period.get("from"), period.get("to")
+        for value in (start, end):
+            if value is None:
+                continue
+            try:
+                if not (isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)):
+                    raise ValueError
+                date.fromisoformat(value)
+            except ValueError:
+                issues.append(f"{path}: 日付が不正 {value!r}")
+        if start is None and i > 0 or end is None and i < len(periods) - 1:
+            issues.append(f"{path}: 途中の期間に始まりか終わりがありません")
+        if start and end and start > end or previous_end and start and start <= previous_end:
+            issues.append(f"{path}: 期間の順序が不正")
+        previous_end = end
+        regular = _price_values(period.get("regular"), f"{path}.regular", issues)
+        _price_values(period.get("solo"), f"{path}.solo", issues)
+        if not any(v is not None for v in regular.values()):
+            issues.append(f"{path}: 通常料金がすべて欠損")
+
+
 def _jankara(item, old, key, issues):
     _location(item, key, issues)
     if not str(key).isdigit() or item.get("id") != int(key):
@@ -340,10 +390,11 @@ def _jankara(item, old, key, issues):
         values.update({(kind,) + k: v for k, v in table.items()})
     if not any(v is not None for k, v in values.items() if k[0] == "regular") and not item.get("closed"):
         issues.append(f"{key}: 通常料金がすべて欠損")
+    _jankara_periods(item.get("period_tables"), key, issues)
     if old:
         old_values = {}
         for kind in ("regular", "solo"):
-            for k, v in _price_values(old.get(kind), f"{key}.old.{kind}", [], min_price=0).items():
+            for k, v in _price_values(_unrepeated(old.get(kind)), f"{key}.old.{kind}", [], min_price=0).items():
                 old_values[(kind,) + k] = v
         if sum(v is not None for v in old_values.values()) >= 5 and count < sum(v is not None for v in old_values.values()) * 0.65:
             issues.append(f"{key}: 料金セルが大量に欠落")
