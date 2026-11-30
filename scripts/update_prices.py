@@ -25,6 +25,7 @@ from pathlib import Path
 import requests
 
 import crawl_plan
+from jankara_periods import current_period, tables_for_day  # noqa: F401  (for_publish は publish.py が使う)
 from bs4 import BeautifulSoup
 
 BASE_URL = "https://jankara.ne.jp/shop/{}/"
@@ -246,14 +247,6 @@ def parse_period_tabs(soup, today: date) -> list[dict] | None:
     return spans
 
 
-def current_period(periods: list[dict], today: date) -> dict | None:
-    key = today.isoformat()
-    for period in periods:
-        if (period["from"] is None or period["from"] <= key) and (period["to"] is None or key <= period["to"]):
-            return period
-    return None
-
-
 def parse_shop(number: int, html: str, today: date | None = None) -> dict:
     today = today or jst_today()
     soup = BeautifulSoup(html, "html.parser")
@@ -299,12 +292,13 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
         target = solo if table.find_parent(id="price-special") else regular
         target.append(parse_table(table))
     regular.extend(parse_sjk_table(section) for section in soup.select("div.sjkprice"))
+    unperiod = None
     if periods is not None:
         current = current_period(periods, today)
         if current is None:
             raise PageError("料金の期間タブに今日を含む期間がありません")
-        regular = current["regular"] + regular
-        solo = current["solo"] + solo
+        unperiod = {"regular": regular, "solo": solo}
+        regular, solo, _ = tables_for_day(periods, unperiod, today)
 
     # 料金表の外に書かれた特別料金の告知を拾う（表は解析済みなので取り除く）
     alerts = []
@@ -330,6 +324,8 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
         # 期間ごとの料金タブ（「12/3まで」「12/4〜12/17」など）。タブのない店は None。
         # regular / solo は今日を含む期間の表（古いアプリ向け）。配信 v2 では外す
         "period_tables": periods,
+        # 期間タブの外にある表（スーパージャンカラの表など）。期間タブのない店は None
+        "unperiod_tables": unperiod,
     }
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import jankara_periods  # noqa: E402
 import publish  # noqa: E402
 import update_prices as u  # noqa: E402
 import validate_data  # noqa: E402
@@ -32,9 +33,39 @@ class PeriodTabsTest(unittest.TestCase):
 
     def test_today_picks_matching_period(self):
         on_dec10 = u.parse_shop(4, self.html, date(2026, 12, 10))
-        tab2 = on_dec10["period_tables"][1]
+        tab1, tab2 = on_dec10["period_tables"][:2]
         self.assertEqual(on_dec10["regular"], tab2["regular"])
-        self.assertEqual(on_dec10["solo"], [])
+        # v2 は 1 人だけ不明を表せない。空の期間は直前の期間の 1 名様の表（告知の語は公開のときに足す）
+        self.assertEqual(on_dec10["solo"], tab1["solo"])
+
+    def test_publish_reselects_tables_for_the_publish_day(self):
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        tab1, tab2, tab3 = shop["period_tables"]
+        on_dec3 = jankara_periods.for_publish(shop, date(2026, 12, 3))
+        self.assertEqual(on_dec3["regular"], tab1["regular"])
+        self.assertEqual(on_dec3["solo"], tab1["solo"])
+        self.assertEqual(on_dec3["alerts"], ["年末年始"])
+        on_dec4 = jankara_periods.for_publish(shop, date(2026, 12, 4))
+        self.assertEqual(on_dec4["regular"], tab2["regular"])
+        self.assertEqual(on_dec4["solo"], tab1["solo"])
+        self.assertEqual(on_dec4["alerts"], ["1名様料金未掲載の期間", "年末年始"])
+        on_dec18 = jankara_periods.for_publish(shop, date(2026, 12, 18))
+        self.assertEqual(on_dec18["regular"], tab3["regular"])
+        # 最後の期間の後、取り直すまでは取得した日の表のまま「料金の期間外」を出す
+        on_jan4 = jankara_periods.for_publish(shop, date(2027, 1, 4))
+        self.assertEqual(on_jan4["regular"], shop["regular"])
+        self.assertIn("料金の期間外", on_jan4["alerts"])
+        # 期間タブのない店は変えない
+        plain = dict(shop, period_tables=None)
+        self.assertIs(jankara_periods.for_publish(plain, date(2026, 12, 4)), plain)
+
+    def test_publish_uses_jst_day(self):
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        # 2026-12-03 15:00 UTC = 12-04 00:00 JST
+        doc = publish.with_todays_periods({"updated_at": 0, "shops": [shop]}, 1796310000)
+        self.assertEqual(doc["shops"][0]["regular"], shop["period_tables"][1]["regular"])
+        self.assertNotIn("period_tables", publish.compact(doc)["shops"][0])
+        self.assertNotIn("unperiod_tables", publish.compact(doc)["shops"][0])
 
     def test_no_period_for_today_is_an_error(self):
         with self.assertRaises(u.PageError):

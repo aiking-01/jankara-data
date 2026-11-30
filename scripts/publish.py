@@ -12,8 +12,10 @@ import lzma
 import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import jankara_periods
 import seen as seen_state
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +40,7 @@ SOURCES = {
 # push_data.sh が元データの店数を検査した後（PUBLISH_VALIDATED=1）は使わない。変換が読まなくなった店で
 # 減ったときに前回のファイルを残すと、期間限定の料金などで実際と違う金額を出し続けるため
 MIN_RATIO = 0.9
+JST = timezone(timedelta(hours=9))
 # この日数より長く公式の料金表を確かめられていない店は配らない。取得が止まっても古い金額を出し続けない
 STALE_DAYS = 14
 # ジャンカラの配信ファイルは店の一覧も兼ねる。外すと店ごと消え、料金だけ外すと「この時間は料金なし」と出て
@@ -54,8 +57,9 @@ XZ_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict
 
 def compact_shop(shop: dict, updated_at: int) -> dict:
     shop = dict(shop)
-    # ジャンカラの期間ごとの料金表。配信 v2 のアプリは読まない（regular / solo が今日の期間の表）
+    # ジャンカラの期間ごとの料金表。配信 v2 のアプリは読まない（regular / solo は公開する日の期間の表）
     shop.pop("period_tables", None)
+    shop.pop("unperiod_tables", None)
     if shop.get("checked_at", 0) >= updated_at - RUN_SECONDS:
         shop.pop("checked_at", None)
     for key in ("lat", "lng"):
@@ -102,6 +106,20 @@ def without_stale(name: str, document: dict, state: dict, now: int) -> tuple[dic
         print(f"::warning::{name}: {STALE_DAYS} 日以上確かめられていない {dropped} 店の金額を配りません", flush=True)
     kept = fresh if isinstance(shops, dict) else [item for item in shops if str(item.get("id")) in fresh]
     return {**document, "shops": kept}, latest
+
+
+def with_todays_periods(document: dict, now: int) -> dict:
+    """ジャンカラの期間タブの店は、公開する日（日本時間）を含む期間の表を regular / solo に入れ直す。
+
+    店は 3 日に 1 回しか取り直さないので、取得した日の表のままだと期間の切り替わりから最大 2 日、前の期間の表を配る。
+    """
+    day = datetime.fromtimestamp(now, JST).date()
+    shops = document["shops"]
+    if isinstance(shops, dict):
+        fixed = {key: jankara_periods.for_publish(shop, day) for key, shop in shops.items()}
+    else:
+        fixed = [jankara_periods.for_publish(shop, day) for shop in shops]
+    return {**document, "shops": fixed}
 
 
 def publish_file(name: str, document: dict, old: dict | None, dist: Path = DIST, *, confirmed_at: int = 0,
@@ -167,6 +185,8 @@ def main() -> int:
             continue
         document = json.loads(source.read_text(encoding="utf-8"))
         document, latest_seen = without_stale(name, document, state, confirmed_at)
+        if name == "jankara":
+            document = with_todays_periods(document, confirmed_at)
         # 確認日時は、料金が変わらなくても最後に公式の表を確かめた日時まで進める（アプリが古さの表示に使う）
         entry, ok = publish_file(name, document, old.get(name),
                                  confirmed_at=max(latest_seen, confirmed_at if name in confirmed else 0),
