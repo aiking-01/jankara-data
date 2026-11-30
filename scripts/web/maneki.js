@@ -258,11 +258,24 @@ function readBand(tokens, label) {
   return { from: pair[0].text, to: pair[1].text, range: rangeOf(pair), lastEntry: note.lastEntry, sections, plus };
 }
 
-// 同じ曜日の並びの金額を engine の days にする
-function daysRows(cells, pick) {
-  const mapped = dayLabels(cells.map((cell) => parseDays(cell.days)));
+const DAY_ORDER = ['月', '火', '水', '木', '金', '土', '日', '祝', '祝前']; // bigecho.js の labelOf と同じ並び
+
+// v3 の変換だけ（explicitDays）: dayLabels が「平日」と名づけた列に、公式の列の曜日（祝前・祝を含む）を columnDays として添える。
+// 「月～金・祝前」を「平日」にすると祝前の印が消え、v3 の曜日の選び方が効かない（ILIFE-02。bigecho.js の withColumnDays と同じ）。
+// 祝前・祝がほかの列にもある表は、その語を添えない（v2 と同じく相方の列に任せる）。v2 の行の day は変えない
+function withColumnDays(rows, columns, explicitDays) {
+  if (!explicitDays) return rows;
+  const shared = new Set(['祝', '祝前'].filter((token) => columns.filter((days) => days.has(token)).length > 1));
+  return rows.map((row, index) => (row.day !== '平日' ? row
+    : { ...row, columnDays: DAY_ORDER.filter((token) => columns[index].has(token) && !shared.has(token)).join('') }));
+}
+
+// 同じ曜日の並びの金額を engine の days にする。explicitDays は v3 の変換だけ（withColumnDays）
+function daysRows(cells, pick, explicitDays = false) {
+  const columns = cells.map((cell) => parseDays(cell.days));
+  const mapped = dayLabels(columns);
   if (!mapped || mapped.partial || mapped.holidayUnknown) return null;
-  const rows = cells.map((cell, index) => ({ day: mapped.labels[index], prices: pick(cell) }));
+  const rows = withColumnDays(cells.map((cell, index) => ({ day: mapped.labels[index], prices: pick(cell) })), columns, explicitDays);
   const rank = (row) => (row.day.includes('祝前') ? 0 : row.day.includes('祝') ? 1 : 2);
   return rows.sort((a, b) => rank(a) - rank(b));
 }
@@ -304,7 +317,7 @@ const looksSolo = (raw) => {
 };
 
 // 1 人料金の表を engine の solo の形にする。時間帯が通常の表と揃わなければ使わない
-function soloFromTable(table, plans) {
+function soloFromTable(table, plans, explicitDays = false) {
   const list = [];
   for (const band of table.bands) {
     const members = band.sections.会員;
@@ -316,7 +329,7 @@ function soloFromTable(table, plans) {
       const other = general?.find((item) => item.days === cell.days)?.price;
       if (other) prices.一般 = other;
       return prices;
-    });
+    }, explicitDays);
     if (!days) return null;
     list.push({ name: '30分', hours: band.range, last_entry: band.lastEntry ?? '', days });
   }
@@ -573,15 +586,16 @@ export function manekiConverter(shops, options = {}) {
 }
 
 // 店の記録（update_maneki_prices.py が残したもの）から { regular, solo, flat, minStay } か { reason } を返す。
-// info を渡さなければ告知を確かめられないので読まない
+// info を渡さなければ告知を確かめられないので読まない。
+// options.explicitDays: true なら、「平日」と名づけた行に公式の列の曜日（祝前・祝を含む）を columnDays で添える（v3 の変換だけ。省略は false で v2 と同じ）
 export function convertManeki(tables, info, options = {}) {
   const reason = recordReason(info, options);
   if (reason) return { reason };
-  return convertTables(tables);
+  return convertTables(tables, { explicitDays: options.explicitDays === true });
 }
 
 // PDF のページごとの文字の並びから { regular, solo, flat, minStay } か { reason } を返す
-function convertTables(tables) {
+function convertTables(tables, { explicitDays = false } = {}) {
   const pages = (tables ?? []).filter((raw) => raw?.length);
   if (!pages.length) return { reason: 'no-text' };
   // 1 人料金の表は別のページにある。「会員(お1人様)」の見出しだけの表は、通常の表がなければ 1 人用か判断できない
@@ -621,7 +635,7 @@ function convertTables(tables) {
       if (other?.price) prices.一般 = other.price;
       else if (hasPlus && band.plus.general !== undefined) prices.一般 = cell.price;
       return prices;
-    });
+    }, explicitDays);
     if (!days) return { reason: 'unreadable-days' };
     plans.push({ name: '30分', hours: band.range, last_entry: band.lastEntry ?? '', days, drink });
     const soloCells = solo ?? (soloIsGeneral ? general : null);
@@ -629,7 +643,7 @@ function convertTables(tables) {
       const soloDays = daysRows(members, (cell) => {
         const value = soloCells.find((item) => item.days === cell.days)?.price;
         return value ? { 会員: value } : {};
-      });
+      }, explicitDays);
       if (!soloDays) return { reason: 'unreadable-days' };
       soloPlans.push({ name: '30分', hours: band.range, last_entry: band.lastEntry ?? '', days: soloDays });
     }
@@ -642,7 +656,7 @@ function convertTables(tables) {
   let soloTableUnread = false;
   if (soloPages.length) {
     const table = readTable(soloPages[0]);
-    const list = table.reason ? null : soloFromTable(table, plans);
+    const list = table.reason ? null : soloFromTable(table, plans, explicitDays);
     if (list) soloPlans = list;
     else {
       soloPlans = [];

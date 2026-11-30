@@ -702,6 +702,10 @@ const part = (base, periods) => ({ base, periods: periods.map((period) => ({ ...
 
 // ---- 古い形の表（v2 の結果から） ----
 
+// v2 の行の days を、v3 の曜日の表記にする。v2 が「平日」と名づけた列は、公式の列の曜日（祝前・祝を含む。explicitDays で
+// 添えた columnDays）で書く（「月～金・祝前」を rest にすると祝前の印が消える。ILIFE-02）
+const v3Days = (days) => (days ?? []).map((row) => (row.columnDays ? { ...row, day: row.columnDays } : row));
+
 // v2 の 1 つの表（band: '30分'）の plans を v3 の表にする。{ table } か { detail }
 function tableFromV2(plans, { customers } = {}) {
   const items = [];
@@ -719,7 +723,7 @@ function tableFromV2(plans, { customers } = {}) {
   })();
   const out = { customers: columns, bands: [], plans: [] };
   for (const [band, { plan, window }] of items.entries()) {
-    const rows = rowsFromV2(plan.days, columns);
+    const rows = rowsFromV2(v3Days(plan.days), columns);
     if (!rows) return { detail: `v2-days ${plan.days.map((day) => day.day).join('/')}` };
     const entry = {
       kind: 'unit', name: '30分', category: 'slot', band, unit: 30, rows,
@@ -828,7 +832,7 @@ function soloTableFromV2(soloPlans, regular) {
     });
     let rows;
     if (source) {
-      rows = rowsFromV2(source.days, regular.customers);
+      rows = rowsFromV2(v3Days(source.days), regular.customers);
       if (!rows) return null;
     } else {
       rows = [{ label: '1名様の料金は公式の表に無い', days: [...WEEK], prices: regular.customers.map(() => '?') }];
@@ -1045,7 +1049,7 @@ export function convertShop(id, shop, { today, looks }) {
     return rowFromCalendar(id, shop, day);
   }
   // 古い形: 告知を外して v2 の表の読み方だけを使い、告知は v3 で読み直す
-  const converted = convertManeki(shop.tables, { ...shop, notices: [], news: [] }, { today, commonLooks: looks });
+  const converted = convertManeki(shop.tables, { ...shop, notices: [], news: [] }, { today, commonLooks: looks, explicitDays: true });
   if (converted.reason) {
     if (converted.reason === 'tax-excluded') return unknown(id, 'tax_excluded', converted.reason);
     return unknown(id, 'unreadable', converted.reason);

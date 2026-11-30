@@ -14,6 +14,8 @@ on:
       - 'ocr/*.py'
       - 'ocr/*.mjs'
       - 'tests/**'
+      # 規則（data/v3/policies.json）だけを変えた push でも試験を動かす
+      - 'data/**'
       - 'requirements*.txt'
   workflow_dispatch:
 

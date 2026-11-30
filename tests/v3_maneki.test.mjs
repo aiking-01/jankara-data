@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
-import { manekiConverter } from '../scripts/web/maneki.js';
+import { convertManeki, manekiConverter } from '../scripts/web/maneki.js';
 import { addDays, dayNumber, fromDayNumber, jstDate, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import {
   calendarNoteTouches, classifyOldNote, convertManekiV3, convertShop, noticeSpans, oldNoteSentences, pricedOn, readCalendarText,
@@ -403,8 +403,9 @@ test('古い形の表: v2 の時間帯と曜日の行をそのまま表に。1�
   assert.deepEqual(table.customers, ['会員', '一般']);
   assert.deepEqual(table.bands, [{ from: '11:00', to: '18:00' }, { from: '18:00', to: '30:00' }]);
   // PDF: 昼 会員 月～金・祝前 132 / 土・日・祝 220、一般 220 / 363。夜 会員 月～木 440 / 金・祝前・土・日・祝 660、一般 660 / 935
-  assert.deepEqual(rowsText(table, 0), ['土日祝:sat,sun,hol:220/363', '平日:rest:132/220']);
-  assert.deepEqual(rowsText(table, 1), ['金土日祝祝前:fri,sat,sun,hol,pre_hol:660/935', '平日:rest:440/660']);
+  // v2 が「平日」にまとめた列は、公式の列の曜日（祝前を含む）で書く（ILIFE-02）
+  assert.deepEqual(rowsText(table, 0), ['土日祝:sat,sun,hol:220/363', '月火水木金祝前:mon,tue,wed,thu,fri,pre_hol:132/220']);
+  assert.deepEqual(rowsText(table, 1), ['金土日祝祝前:fri,sat,sun,hol,pre_hol:660/935', '月火水木:mon,tue,wed,thu:440/660']);
   assert.deepEqual(row.order_requirements, [ONE_DRINK]);
   assert.equal(row.min_stay, 60);
   assert.equal(row.fees, undefined);
@@ -418,7 +419,7 @@ test('一律価格は fees（1 名様・非会員）。両方に当たるとき�
     { code: 'flat', text: '一律価格（非会員）', per: 'person_visit', amount: 330, when: { customers: ['学生', 'シニア', '一般'] }, applies_to: ['unit'] },
   ]);
   assert.equal(row.fee_overlap, '?');
-  assert.deepEqual(rowsText(row.tables[0], 0), ['土日祝:sat,sun,hol:260/260', '平日:rest:170/170']); // 一般は会員の金額＋一律価格
+  assert.deepEqual(rowsText(row.tables[0], 0), ['土日祝:sat,sun,hol:260/260', '月火水木金祝前:mon,tue,wed,thu,fri,pre_hol:170/170']); // 一般は会員の金額＋一律価格
 });
 
 test('1 名様: 公式に 1 名様の表があれば schedule.solo に完全な表、1 名様が違うとだけ書いてあれば "?"', () => {
@@ -428,7 +429,7 @@ test('1 名様: 公式に 1 名様の表があれば schedule.solo に完全な�
   assertValid(beppu);
   assert.deepEqual(beppu.schedule.solo, { base: '?', periods: [] });
   assert.equal(beppu.tables.length, 1);
-  assert.deepEqual(rowsText(beppu.tables[0], 0), ['土日祝:sat,sun,hol:230/330', '平日:rest:180/280']);
+  assert.deepEqual(rowsText(beppu.tables[0], 0), ['土日祝:sat,sun,hol:230/330', '月火水木金祝前:mon,tue,wed,thu,fri,pre_hol:180/280']);
 
   const ishibashi = convert('mn-ishibashi-store');
   assertValid(ishibashi);
@@ -437,6 +438,21 @@ test('1 名様: 公式に 1 名様の表があれば schedule.solo に完全な�
   assert.deepEqual(ishibashi.schedule.regular.periods, [
     { from: '2027-02-15', to: null, table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' },
   ]);
+});
+
+test('ILIFE-02: 古い形の表の「月～金・祝前」の列は祝前を残す（rest にしない）。祝前の日曜は 2 つの列が当たり、片方を確定にしない。v2 の既定は変えない', () => {
+  const row = convert('mn-ayase-ekimae-store');
+  for (const table of row.tables) for (const plan of table.plans) assert.ok(plan.rows.every((r) => !r.days.includes('rest')), plan.name);
+  // 2027-01-10 は日曜で 1/11（成人の日）の前日。公式の列では「月～金・祝前」にも「土・日・祝」にも当たる
+  const day = row.tables[0].plans.find((plan) => plan.band === 0);
+  const hits = day.rows.filter((r) => r.days.includes('sun') || r.days.includes('pre_hol'));
+  assert.equal(hits.length, 2, rowsText(row.tables[0], 0).join(' / '));
+  // v2（既定）は「平日」のままで、columnDays を添えない
+  const shop = shopOf('mn-ayase-ekimae-store');
+  const v2 = convertManeki(shop.tables, { ...shop, notices: [], news: [] }, { today: TODAY, commonLooks: LOOKS });
+  const days = [...v2.regular, ...v2.solo].flatMap((group) => group.plans.flatMap((plan) => plan.days));
+  assert.ok(days.some((d) => d.day === '平日'));
+  assert.ok(days.every((d) => !('columnDays' in d)));
 });
 
 // ---- 古い形の表の注記（CONVB-01・CONVB-02） ----

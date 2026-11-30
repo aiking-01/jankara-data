@@ -11,6 +11,7 @@
 // - 「※2名様より受付」の列は、2 名以上の料金として表に書き、1 名様（schedule.solo）では null（受付なし）にする。
 //   v2 は金額を出さなかった（エンジンに人数の条件がなかったため）。
 // - 列が「-」の日は null（公式に提供なし）。
+// - 24 時間営業は [05:00, 29:00]（営業日の境から次の境まで。jankara.mjs の parseHours と同じ書き方。v2 は 0:00〜24:00）。
 // - 知らない形の告知の文が 1 つでもあれば、店を notice_unclear にする（v2 の noticePeriods が null を返すのと同じ守り。CONVC-07）。
 // - ほかの店で見つかった料金の告知の期間は、その告知を最初に見た日時より前に確かめた店にも "?" で当てる（v2 の notice-other-shop と
 //   同じ考え。3 日に 1 回しか取らないので、全店に出た告知にまだ気づいていないかもしれない）。その店の表を期間の中で取っていれば
@@ -19,9 +20,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { convertUtahiro, parseUtahiroHours } from '../web/utahiro.js';
-import { addDays, dedupeTables, jstDate, minutesToClock, parseWindow, writeLines } from './lib.mjs';
+import { dedupeTables, jstDate, minutesToClock, parseWindow, writeLines } from './lib.mjs';
 import {
-  ROOT, analyzeNotices, finalizeRow, mergeDatePeriods, overridesFromEvents, periodsToSchedule, registryIds, todayJst, unknownRow,
+  BORROWED_NOTE, ROOT, analyzeNotices, borrowPeriods, finalizeRow, loadSeen as loadSeenOf, overridesFromEvents, periodsToSchedule,
+  registryIds, sightedPeriods as sightedOf, todayJst, unknownRow, withBorrowed,
 } from './megabig.mjs';
 
 export const NAME = 'utahiro';
@@ -70,6 +72,10 @@ function freeRanges(title, columns) {
 
 const MINUTES = (pairValue) => pairValue;
 
+// 24 時間営業の営業時間。営業日の境（5:00）から次の境まで（jankara.mjs の parseHours と同じ。日をまたいでつながる）
+const ALL_DAY = Object.freeze(['05:00', '29:00']);
+const WEEK_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun', 'hol', 'pre_hol'];
+
 // v2 の week（分）→ v3 の hours.week。歌広場は祝日・祝前日の営業時間を v2 が曜日ごとに狭い方で出している
 function weekOf(week) {
   const pair = (value) => (Array.isArray(value) && value[1] > value[0] && value[1] - value[0] <= 1440 && value[1] <= 2880
@@ -84,7 +90,7 @@ function weekOf(week) {
 // 営業時間の変更の告知から、変更後の時間。読めなければ "?"
 function hoursOfEvent(event, week) {
   const text = norm(event.text);
-  if (/24時間/.test(text)) return ['00:00', '24:00'];
+  if (/24時間/.test(text)) return [...ALL_DAY];
   const range = /(\d{1,2}時(?:\d{1,2}分)?)~(翌?\d{1,2}時(?:\d{1,2}分)?)/.exec(text);
   if (range) {
     const window = parseWindow(`${range[1]}~${range[2]}`);
@@ -103,18 +109,6 @@ function hoursOfEvent(event, week) {
   return '?';
 }
 
-const stamp = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
-
-// ほかの店の告知の期間のうち、この店に当てるもの。others: [{from, to, at, label}]（at は告知を最初に見た日時、epoch 秒）。
-// checked はこの店を最後に確かめた日時（epoch 秒）。終わった期間（最後の日の翌日より前）、自分の告知にある期間、
-// 自分の期間（ownPeriods）にすっぽり入る期間は当てない
-function otherPeriods(others, { checked, today, own, ownPeriods }) {
-  const ownKeys = new Set(own.map((p) => `${p.from}|${p.to}`));
-  const inOwn = (p) => ownPeriods.some((o) => o.from <= p.from && (o.to === null || (p.to !== null && p.to <= o.to)));
-  return others.filter((p) => checked < p.at && (p.to === null || p.to >= addDays(today, -1))
-    && !ownKeys.has(`${p.from}|${p.to}`) && !inOwn(p));
-}
-
 // 1 店の行を作る。shop は source/utahiro_prices.json の 1 店。others はほかの店の料金の告知の期間（sightedPeriods）、
 // lastSeen はこの店を最後に確かめた日時（source/seen.json。epoch 秒）
 export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
@@ -125,20 +119,15 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
   const analysis = analyzeNotices(shop.notices ?? [], { today, captured, strict: true });
   if (analysis.reason) return bad(analysis.reason, analysis.detail, { notices: analysis.notices, notes: analysis.notes });
-  const checked = Math.max(stamp(shop.checked_at), stamp(lastSeen));
-  const borrowed = otherPeriods(others, { checked, today, own: analysis.sighted, ownPeriods: analysis.periods });
-  const checkedDay = checked ? jstDate(checked) : null;
-  const inside = borrowed.find((p) => checkedDay === null || (checkedDay >= p.from && (p.to === null || checkedDay <= p.to)));
+  // ほかの店の告知の期間（megabig.mjs の borrowPeriods。メガビッグと同じ守り）
+  const { borrowed, inside } = borrowPeriods(others, { checkedAt: shop.checked_at, lastSeen, today, analysis });
   if (inside) {
     return bad('period_no_table', `ほかの店の告知の期間の中で取った表: ${inside.label}`, { notices: analysis.notices, notes: analysis.notes });
   }
-  const allPeriods = mergeDatePeriods([
-    ...analysis.periods,
-    ...borrowed.map((p) => ({ from: p.from, to: p.to, label: cut(`ほかの店の告知: ${p.label}`, 80) })),
-  ]);
+  const allPeriods = withBorrowed(analysis.periods, borrowed);
 
   const hours = parseUtahiroHours(shop.hours);
-  const week = weekOf(hours.week);
+  const week = hours.always ? Object.fromEntries(WEEK_KEYS.map((key) => [key, [...ALL_DAY]])) : weekOf(hours.week);
   const priced = shop.bands.filter((band) => Array.isArray(band.courses) && band.courses.length);
   const tables = { regular: { customers: ['学生会員', '一般'], bands: [], plans: [] } };
   const solo = { customers: ['学生会員', '一般'], bands: [], plans: [] };
@@ -193,9 +182,7 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   if (soloDiffers && index[1] !== index[0]) schedule.solo = { base: index[1], periods: periodsToSchedule(allPeriods) };
 
   const notes = [...analysis.notes];
-  if (borrowed.length) {
-    notes.push('ほかの店に料金の変更の告知があり、この店の告知をまだ確かめていないため、その期間の金額を表示していません');
-  }
+  if (borrowed.length) notes.push(BORROWED_NOTE);
   if (priced.some((band) => band.courses.some((course) => norm(course.name) !== SOFT))) {
     notes.push('アルコール飲み放題コースの料金は含めていません（ソフトドリンク飲み放題の料金です）');
   }
@@ -213,38 +200,14 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   return finalizeRow(row, { name: NAME });
 }
 
-// 全店の料金の告知の期間と、その告知のある店を取った日時の最小（v2 の convertUtahiroShops の seenAt と同じ）。
-// 期間の中で取った店・期間の後で取った店の告知も数える（取った日で捨てる前の期間）
+// 全店の料金の告知の期間と、その告知のある店を取った日時の最小（megabig.mjs の sightedPeriods。歌広場は店の notices だけを読む）
 export function sightedPeriods(records, { today }) {
-  const seenAt = new Map();
-  for (const shop of Object.values(records ?? {})) {
-    if (!shop || typeof shop !== 'object' || !Array.isArray(shop.notices)) continue;
-    let analysis;
-    try {
-      analysis = analyzeNotices(shop.notices, { today, captured: null });
-    } catch {
-      continue;
-    }
-    const at = stamp(shop.checked_at);
-    for (const period of analysis.sighted) {
-      if (period.from === null || !period.price) continue;
-      const key = `${period.from}|${period.to}`;
-      const known = seenAt.get(key);
-      if (!known || at < known.at) seenAt.set(key, { from: period.from, to: period.to, at, label: `${period.from}～${period.to ?? ''}` });
-    }
-  }
-  return [...seenAt.values()].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.at - b.at));
+  return sightedOf(records, { today, blocksOf: (shop) => shop.notices });
 }
 
 // 店ごとの最後に確かめた日時（source/seen.json）。読めなければ {}（元データの checked_at だけで判断する）
 export function loadSeen(root = ROOT) {
-  try {
-    const seen = JSON.parse(readFileSync(join(root, 'source', 'seen.json'), 'utf8'));
-    const files = seen?.files?.['source/utahiro_prices.json'];
-    return files && typeof files === 'object' && !Array.isArray(files) ? files : {};
-  } catch {
-    return {};
-  }
+  return loadSeenOf('source/utahiro_prices.json', root);
 }
 
 // records: source/utahiro_prices.json の shops。ids: chains.json の歌広場の店の id（元データに無い店は not_collected）。

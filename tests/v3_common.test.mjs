@@ -399,6 +399,32 @@ test('実ファイル: POLICIES.md が policies.json の全チェーンと全規
   for (const key of [...C.RULE_KEYS, 'expires', '公式で確かめること']) assert.ok(md.includes(key), `${key} が POLICIES.md に無い`);
 });
 
+test('実ファイル: POLICIES.md 2 章の表の規則の状態（確定・unknown）が policies.json と同じ', () => {
+  // 規則を確定から unknown に戻した（または確定にした）のに、文書の表が古いまま、を見つける。値そのものは縛らない
+  const md = readFileSync(POLICIES_MD, 'utf8');
+  const section = md.slice(md.indexOf('## 2. '), md.indexOf('### 2.1'));
+  const chains = realPolicies().chains;
+  const byLabel = new Map(Object.entries(chains).map(([name, chain]) => [chain.label, name]));
+  let current = null;
+  let checked = 0;
+  for (const line of section.split('\n')) {
+    if (!line.startsWith('|') || /^\|[-|\s]+\|$/.test(line)) continue;
+    const cells = line.split('|').slice(1, -1).map((cell) => cell.trim());
+    if (cells[0] === 'チェーン') continue;
+    if (cells[0]) current = byLabel.get(cells[0]) ?? null;
+    if (!current) continue;
+    const keys = [...cells[1].matchAll(/`([a-z_]+)`/g)].map((m) => m[1]).filter((key) => C.RULE_KEYS.includes(key));
+    if (!keys.length) continue;
+    const state = cells[2].startsWith('確定') ? 'confirmed' : cells[2].startsWith('`unknown`') ? 'unknown' : null;
+    assert.ok(state, `状態を読めない行: ${line}`);
+    for (const key of keys) {
+      assert.equal(chains[current].rules[key] === 'unknown' ? 'unknown' : 'confirmed', state, `${current}.${key}: ${line.slice(0, 80)}`);
+      checked += 1;
+    }
+  }
+  assert.ok(checked >= 15, `表から読めた規則が少ない（${checked}）`);
+});
+
 test('実ファイル: policies.json の JSON を書き直さずに読める（BOM・コメント無し）', () => {
   const text = readFileSync(join(ROOT, 'data', 'v3', 'policies.json'), 'utf8');
   assert.ok(!text.startsWith('﻿'));

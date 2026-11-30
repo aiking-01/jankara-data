@@ -13,6 +13,11 @@
 // - v2 が読めずに外したプランは、黙って落とさず、金額のセルを "?" にしたプランとして残す（落とすと、ほかのプランを誤って
 //   「最安」と言いうる）。窓が読めないものだけ、注記にして数を報告する。
 // - 列がすべて「－」の日は null（公式に提供なし）。読めない日・決められない日は "?"。
+// - v2 が「平日」と名づけた列は、公式の列の曜日（祝前・祝を含む）で書く（v2 の読み取りに explicitDays を渡す。ILIFE-02）。
+// - 1 名様の文の無いプランは、1 名様の表で金額を "?" にする（チェーンの solo の規則が unknown なので、通常の金額を写さない。ILIFE-03）。
+// - ほかの店で見つかった料金の告知の期間は、その告知を最初に見た日時より前に確かめた店にも "?" で当てる（歌広場と同じ守り。
+//   3 日に 1 回しか取らないので、全店に出た告知にまだ気づいていないかもしれない。CONVC-01）。v2 にはこの守りが無い。
+// - 注記・告知は 32 件で切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる。
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -222,6 +227,70 @@ export function mergeDatePeriods(periods) {
   return out;
 }
 
+// ---- ほかの店の告知（3 日に 1 回の取得で、全店に出た告知にまだ気づいていない店を守る。CONVC-01） ----
+
+const stamp = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
+
+// 全店の料金の告知の期間と、その告知のある店を取った日時の最小（v2 の convertUtahiroShops の seenAt と同じ）。
+// 期間の中で取った店・期間の後で取った店の告知も数える（取った日で捨てる前の期間）。blocksOf(shop) は店の告知の文章の配列
+export function sightedPeriods(records, { today, blocksOf = (shop) => shop.notices }) {
+  const seenAt = new Map();
+  for (const shop of Object.values(records ?? {})) {
+    if (!shop || typeof shop !== 'object') continue;
+    let analysis;
+    try {
+      const blocks = blocksOf(shop);
+      if (!Array.isArray(blocks)) continue;
+      analysis = analyzeNotices(blocks, { today, captured: null });
+    } catch {
+      continue;
+    }
+    const at = stamp(shop.checked_at);
+    for (const period of analysis.sighted) {
+      if (period.from === null || !period.price) continue;
+      const key = `${period.from}|${period.to}`;
+      const known = seenAt.get(key);
+      if (!known || at < known.at) seenAt.set(key, { from: period.from, to: period.to, at, label: `${period.from}～${period.to ?? ''}` });
+    }
+  }
+  return [...seenAt.values()].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.at - b.at));
+}
+
+// ほかの店の告知の期間（sightedPeriods）のうち、この店に当てるもの borrowed と、この店の表をその期間の中で取ったか inside。
+// 最後に確かめた日時は、元データの checked_at と lastSeen（source/seen.json）の新しいほう。終わった期間（最後の日の翌日より前）、
+// 自分の告知にある期間（analysis.sighted）、自分の期間（analysis.periods）にすっぽり入る期間は当てない
+export function borrowPeriods(others, { checkedAt, lastSeen = 0, today, analysis }) {
+  const checked = Math.max(stamp(checkedAt), stamp(lastSeen));
+  const ownKeys = new Set(analysis.sighted.map((p) => `${p.from}|${p.to}`));
+  const inOwn = (p) => analysis.periods.some((o) => o.from <= p.from && (o.to === null || (p.to !== null && p.to <= o.to)));
+  const borrowed = others.filter((p) => checked < p.at && (p.to === null || p.to >= addDays(today, -1))
+    && !ownKeys.has(`${p.from}|${p.to}`) && !inOwn(p));
+  const checkedDay = checked ? jstDate(checked) : null;
+  const inside = borrowed.find((p) => checkedDay === null || (checkedDay >= p.from && (p.to === null || checkedDay <= p.to))) ?? null;
+  return { borrowed, inside };
+}
+
+// 自分の期間と、ほかの店から当てる期間を合わせる
+export function withBorrowed(periods, borrowed) {
+  return mergeDatePeriods([
+    ...periods,
+    ...borrowed.map((p) => ({ from: p.from, to: p.to, label: cut(`ほかの店の告知: ${p.label}`, 80) })),
+  ]);
+}
+
+export const BORROWED_NOTE = 'ほかの店に料金の変更の告知があり、この店の告知をまだ確かめていないため、その期間の金額を表示していません';
+
+// 店ごとの最後に確かめた日時（source/seen.json の file の欄）。読めなければ {}（元データの checked_at だけで判断する）
+export function loadSeen(file, root = ROOT) {
+  try {
+    const seen = JSON.parse(readFileSync(join(root, 'source', 'seen.json'), 'utf8'));
+    const files = seen?.files?.[file];
+    return files && typeof files === 'object' && !Array.isArray(files) ? files : {};
+  } catch {
+    return {};
+  }
+}
+
 // 期間 [{from, to, label}] → schedule の periods（table は "?"）
 export function periodsToSchedule(periods, tableOf = '?') {
   return periods.map((p) => ({
@@ -378,7 +447,8 @@ export function tableFromV2(groups, { emptyAs = () => '?', extraPlans = [] } = {
   for (const { plan, slot } of v2plans) {
     const window = parseWindow(plan.hours);
     if (!window) return { error: `window: ${plan.hours}` };
-    const base = rowsFromV2(plan.days, customers);
+    // v2 が「平日」と名づけた列は、公式の列の曜日（explicitDays で添えた columnDays）で書く（ILIFE-02）
+    const base = rowsFromV2(plan.days.map((row) => (row.columnDays ? { ...row, day: row.columnDays } : row)), customers);
     if (!base) return { error: `days: ${plan.days.map((row) => row.day).join('/')}` };
     base.forEach((row, i) => {
       if (!Object.keys(plan.days[i].prices ?? {}).length) {
@@ -437,8 +507,21 @@ function dashDays(section, dayLabelsOf) {
 
 const MB_DEFAULT_PRECEDENCE = undefined; // 優先はチェーンの規則（D2）で決まる。ここでは既定（祝日 > 曜日）のまま検査する
 
-// 1 店の行を作る。shop は source/megabig_prices.json の 1 店、today は 'YYYY-MM-DD'
-export function megabigRow(id, shop, { today }) {
+// 告知を読む場所。v2 と同じ場所（表の外の文・捨てた表・時間帯の欄・備考・見出し・表の見出しと行の名前）と、営業時間の文
+function noticeBlocks(shop) {
+  const sections = shop.sections ?? [];
+  const skipped = shop.skipped ?? [];
+  return [
+    ...(shop.notices ?? []), ...sections.map((s) => s.heading ?? ''),
+    ...skipped.flatMap((item) => [item.time, item.title, item.note]),
+    ...sections.flatMap((s) => [s.time, s.note, ...(s.header ?? []), ...(s.rows ?? []).map((row) => row?.[0])]),
+    shop.hours ?? '',
+  ];
+}
+
+// 1 店の行を作る。shop は source/megabig_prices.json の 1 店、today は 'YYYY-MM-DD'。
+// others はほかの店の料金の告知の期間（sightedPeriods）、lastSeen はこの店を最後に確かめた日時（source/seen.json。epoch 秒）
+export function megabigRow(id, shop, { today, others = [], lastSeen = 0 }) {
   const bad = (reason, detail, extra) => unknownRow(id, reason, { detail, ...extra });
   if (!shop || typeof shop !== 'object') return bad('not_collected', 'record');
   if (shop.missing) return bad('unreadable', `missing: ${shop.missing}`);
@@ -449,19 +532,19 @@ export function megabigRow(id, shop, { today }) {
   const sections = shop.sections ?? [];
   const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
 
-  // 告知を読む。v2 と同じ場所（表の外の文・捨てた表・時間帯の欄・備考・見出し・表の見出しと行の名前）と、営業時間の文
-  const blocks = [
-    ...(shop.notices ?? []), ...sections.map((s) => s.heading ?? ''),
-    ...skipped.flatMap((item) => [item.time, item.title, item.note]),
-    ...sections.flatMap((s) => [s.time, s.note, ...(s.header ?? []), ...(s.rows ?? []).map((row) => row?.[0])]),
-  ];
-  const analysis = analyzeNotices([...blocks, shop.hours ?? ''], { today, captured });
+  const analysis = analyzeNotices(noticeBlocks(shop), { today, captured });
   if (analysis.reason) return bad(analysis.reason, analysis.detail, { notices: analysis.notices, notes: analysis.notes });
+  const { borrowed, inside } = borrowPeriods(others, { checkedAt: shop.checked_at, lastSeen, today, analysis });
+  if (inside) {
+    return bad('period_no_table', `ほかの店の告知の期間の中で取った表: ${inside.label}`, { notices: analysis.notices, notes: analysis.notes });
+  }
+  const allPeriods = withBorrowed(analysis.periods, borrowed);
 
   // v2 の変換に渡す。v3 が期間として扱った文は取り除く（v2 は期間の告知があると店ごと外すため）
   const clean = (text) => stripSentences(text, analysis.covered);
   const options = {
     today,
+    explicitDays: true,
     notices: (shop.notices ?? []).map(clean),
     links: shop.links ?? [],
     skipped: skipped.map((item) => ({ ...item, time: clean(item.time), title: clean(item.title), note: clean(item.note) })),
@@ -483,6 +566,7 @@ export function megabigRow(id, shop, { today }) {
   ];
   const extraPlans = [];
   const notes = [...analysis.notes];
+  if (borrowed.length) notes.push(BORROWED_NOTE);
   for (const item of result.dropped ?? []) {
     if (item.partial) continue;
     const info = infos.find((candidate) => candidate.label === item.plan);
@@ -515,19 +599,25 @@ export function megabigRow(id, shop, { today }) {
   let soloIndex = null;
   if (result.solo?.length) {
     const soloPlans = new Map(result.solo.flatMap((group) => group.plans.map((p) => [`${group.band}|${p.name}|${p.hours}`, p])));
+    // 1 名様の文の無いプランは、金額のある日を "?" にする（チェーンの solo の規則が unknown なので通常の金額を写さない。ILIFE-03。
+    // bigecho.mjs の soloTableFromV2 と同じ）。金額の無い日（提供なし・決められない日）は空のまま（"?"）
+    const unknownSolo = (plan) => ({
+      ...plan,
+      days: plan.days.map((row) => ({ ...row, prices: Object.fromEntries(Object.keys(row.prices ?? {}).map((customer) => [customer, '?'])) })),
+    });
     const merged = result.regular.map((group) => ({
-      ...group, plans: group.plans.map((p) => soloPlans.get(`${group.band}|${p.name}|${p.hours}`) ?? p),
+      ...group, plans: group.plans.map((p) => soloPlans.get(`${group.band}|${p.name}|${p.hours}`) ?? unknownSolo(p)),
     }));
     const solo = tableFromV2(merged, { emptyAs: () => '?', extraPlans });
     if (solo.error) return bad('conversion_error', `solo: ${solo.error}`, { notices: analysis.notices, notes });
     tables.push(solo.table);
   }
   const { tables: unique, index } = dedupeTables(tables);
-  const periods = periodsToSchedule(analysis.periods);
+  const periods = periodsToSchedule(allPeriods);
   const schedule = { regular: { base: index[0], periods } };
   if (index.length > 1 && index[1] !== index[0]) {
     soloIndex = index[1];
-    schedule.solo = { base: soloIndex, periods: periodsToSchedule(analysis.periods) };
+    schedule.solo = { base: soloIndex, periods: periodsToSchedule(allPeriods) };
   }
 
   const row = { id, status: 'priced', tables: unique, schedule };
@@ -538,7 +628,7 @@ export function megabigRow(id, shop, { today }) {
   }
   if (soft(shop.hours ?? '')) row.hours = hours;
   if (analysis.notices.length) row.notices = analysis.notices;
-  if (notes.length) row.notes = [...new Set(notes)].slice(0, 32);
+  if (notes.length) row.notes = [...new Set(notes)];
   return finalizeRow(row, { name: NAME, precedence: MB_DEFAULT_PRECEDENCE });
 }
 
@@ -552,14 +642,18 @@ function dayLabelsOfSection(section) {
 
 // ---- 全店 ----
 
-// records: source/megabig_prices.json の shops。ids: chains.json のメガビッグの店の id（元データに無い店は not_collected）
-export function megabigRows(records, { today, ids = [] } = {}) {
+// records: source/megabig_prices.json の shops。ids: chains.json のメガビッグの店の id（元データに無い店は not_collected）。
+// seen: 店ごとの最後に確かめた日時（loadSeen）
+export function megabigRows(records, { today, ids = [], seen = {} } = {}) {
   const rows = [];
   const all = new Set([...Object.keys(records ?? {}), ...ids]);
+  const others = sightedPeriods(records, { today, blocksOf: noticeBlocks });
   for (const id of all) {
     let row;
     try {
-      row = records?.[id] ? megabigRow(id, records[id], { today }) : unknownRow(id, 'not_collected', { detail: 'source にありません' });
+      row = records?.[id]
+        ? megabigRow(id, records[id], { today, others, lastSeen: seen?.[id] })
+        : unknownRow(id, 'not_collected', { detail: 'source にありません' });
     } catch (error) {
       row = unknownRow(id, 'conversion_error', { detail: `例外: ${error?.message ?? error}` });
     }
@@ -584,7 +678,7 @@ export function todayJst(env = process.env, now = Date.now()) {
 export function run({ root = ROOT, today = todayJst(), out = join(root, 'build', 'v3', `${NAME}.jsonl`) } = {}) {
   const source = JSON.parse(readFileSync(join(root, 'source', 'megabig_prices.json'), 'utf8'));
   const ids = existsSync(join(root, 'chains.json')) ? registryIds('メガビッグ', root) : [];
-  const rows = megabigRows(source.shops, { today, ids });
+  const rows = megabigRows(source.shops, { today, ids, seen: loadSeen('source/megabig_prices.json', root) });
   const written = writeLines(out, NAME, rows);
   return { rows, today, ...written };
 }

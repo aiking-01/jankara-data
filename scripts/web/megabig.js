@@ -281,8 +281,21 @@ const pricesAt = (table, index, extra = 0) => (table.offered[index]
   ? Object.fromEntries(CUSTOMERS.map((customer) => [customer, table.values.get(customer)[index] + extra]))
   : {});
 
-function dayRows(table, pick) {
-  const rows = table.columns.map((_, index) => ({ day: table.mapped.labels[index], prices: pick(index) }));
+const DAY_ORDER = ['月', '火', '水', '木', '金', '土', '日', '祝', '祝前']; // bigecho.js の labelOf と同じ並び
+
+// v3 の変換だけ（explicitDays）: dayLabels が「平日」と名づけた列に、公式の列の曜日（祝前・祝を含む）を columnDays として添える。
+// 「月～金・祝前」を「平日」にすると祝前の印が消え、v3 の曜日の選び方が効かない（ILIFE-02。bigecho.js の withColumnDays と同じ）。
+// 祝前・祝がほかの列にもある表は、その語を添えない（v2 と同じく相方の列に任せる）。v2 の行の day は変えない
+function withColumnDays(rows, columns, explicitDays) {
+  if (!explicitDays) return rows;
+  const shared = new Set(['祝', '祝前'].filter((token) => columns.filter((days) => days.has(token)).length > 1));
+  return rows.map((row, index) => (row.day !== '平日' ? row
+    : { ...row, columnDays: DAY_ORDER.filter((token) => columns[index].has(token) && !shared.has(token)).join('') }));
+}
+
+function dayRows(table, pick, explicitDays = false) {
+  const rows = withColumnDays(table.columns.map((_, index) => ({ day: table.mapped.labels[index], prices: pick(index) })),
+    table.columns, explicitDays);
   if (table.mapped.partial) rows.push({ day: '平日', prices: {} });
   if (table.mapped.holidayUnknown) rows.unshift({ day: '祝', prices: {} });
   return rows;
@@ -501,8 +514,10 @@ const SKIPPED_UNREAD = new Set(['price-cell', 'shape']);
 const TABLE_UNREAD = new Set(['price-cell', 'table']);
 
 // { regular, solo, week, alerts, dropped } か { reason, dropped } を返す。
-// options: { today, notices, links, skipped, missing, unread_tables }（update_megabig.py が保存した記録をそのまま渡してよい）
+// options: { today, notices, links, skipped, missing, unread_tables }（update_megabig.py が保存した記録をそのまま渡してよい）。
+// options.explicitDays: true なら、「平日」と名づけた行に公式の列の曜日（祝前・祝を含む）を columnDays で添える（v3 の変換だけ。省略は false で v2 と同じ）
 export function convertMegabig(sections, hoursText, options = {}) {
+  const explicitDays = options.explicitDays === true;
   const skipped = options.skipped ?? [];
   const dropped = skipped.map((item) => ({ plan: norm(item.time) || norm(item.title), reason: item.reason }));
   if (options.missing) return { reason: `missing-${options.missing}`, dropped };
@@ -558,16 +573,16 @@ export function convertMegabig(sections, hoursText, options = {}) {
     const solo = groupOnly
       ? table.columns.map(() => 'unknown')
       : soloColumns(table.columns, statement, item.slot);
-    const soloDays = () => dayRows(table, (index) => (solo[index] === 'unknown' ? {} : pricesAt(table, index, solo[index].extra)));
+    const soloDays = () => dayRows(table, (index) => (solo[index] === 'unknown' ? {} : pricesAt(table, index, solo[index].extra)), explicitDays);
     if (item.slot) {
-      slotPlans.push({ ...item.plan, days: dayRows(table, (index) => pricesAt(table, index)) });
+      slotPlans.push({ ...item.plan, days: dayRows(table, (index) => pricesAt(table, index), explicitDays) });
       // 1 人の文がある表だけ 1 人の行を作る。決められない曜日は空の行（アプリは注意書きを付けて 2 名以上の金額を出す）
       const mentioned = statement.entries.length > 0 || statement.unknown;
       if (mentioned && !groupOnly && hasPrices(soloDays())) soloSlot.push({ ...item.plan, days: soloDays() });
       continue;
     }
     // フリータイム・パックは 1 人の金額を決められない曜日の料金を出さない
-    const days = dayRows(table, (index) => (solo[index] === 'unknown' ? {} : pricesAt(table, index)));
+    const days = dayRows(table, (index) => (solo[index] === 'unknown' ? {} : pricesAt(table, index)), explicitDays);
     if (!hasPrices(days)) { drop(groupOnly ? 'solo-unknown-shop' : 'solo-unknown'); continue; }
     if (solo.some((value) => value === 'unknown')) dropped.push({ plan: item.label, reason: 'solo-unknown-days', partial: true });
     fixedPlans.push({ ...item.plan, days });

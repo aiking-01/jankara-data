@@ -233,9 +233,10 @@ test('v3 の変換は元データを変えず、v2 の変換の結果も変え�
 
 // ---- メガビッグ ----
 
-// v2 の表のプランと v3 のプランを突き合わせる。v2 に金額のある行は、v3 の同じプラン・同じ曜日区分に同じ金額が入っていること
+// v2 の表のプランと v3 のプランを突き合わせる。v2 に金額のある行は、v3 の同じプラン・同じ曜日区分に同じ金額が入っていること。
+// 曜日の区分は、v3 だけが渡す explicitDays で公式の列の曜日（columnDays）を添えたもの（v2 の「平日」の列は祝前・祝を残して書く。ILIFE-02）
 function v2Plans(shop, today) {
-  const result = convertMegabig(shop.sections, shop.hours, { ...shop, today });
+  const result = convertMegabig(shop.sections, shop.hours, { ...shop, today, explicitDays: true });
   return (result.regular ?? []).flatMap((group) => group.plans.map((plan) => ({ ...plan, slot: group.band === '30分' })));
 }
 
@@ -258,7 +259,7 @@ test('メガビッグ: 見本の店の金額が v2 の変換と同じ（曜日�
       // 30 分は時間帯ごとに別のプランなので、窓で探す。同じ名前・同じ窓は 1 つ
       assert.equal(found.length, 1, `${id} ${plan.name} ${plan.hours}`);
       for (const day of plan.days) {
-        const v3row = found[0].rows.find((r) => r.label === day.day);
+        const v3row = found[0].rows.find((r) => r.label === (day.columnDays ?? day.day));
         assert.ok(v3row, `${id} ${plan.name} ${day.day}`);
         if (Object.keys(day.prices).length) {
           assert.deepEqual(v3row.prices, table.customers.map((customer) => day.prices[customer] ?? '?'), `${id} ${plan.name} ${day.day}`);
@@ -272,19 +273,22 @@ test('メガビッグ: 見本の店の金額が v2 の変換と同じ（曜日�
   assert.ok(compared > 100, `金額のある行を ${compared} 行比べた`);
 });
 
-test('メガビッグ: 曜日の区分は rest と明記の曜日。祝前日は列の表記どおり（月～金・祝前 = 平日側、金～日・祝・祝前 = 週末側）', () => {
+test('メガビッグ: 曜日の区分は公式の列のとおり（月～金・祝前 = 平日側にも祝前、金～日・祝・祝前 = 週末側。ILIFE-02）', () => {
   const row = byId(MB.megabigRows(mbShops, { today: TODAY }))['mb-0907'];
   const table = row.tables[0];
   const day30 = table.plans.find((p) => p.kind === 'unit' && p.band === 0);
   const night30 = table.plans.find((p) => p.kind === 'unit' && p.band === 1);
-  assert.deepEqual(day30.rows.map((r) => r.days), [['rest'], ['sat', 'sun', 'hol']]);
-  assert.deepEqual(night30.rows.map((r) => r.days), [['rest'], ['fri', 'sat', 'sun', 'hol', 'pre_hol']]);
+  assert.deepEqual(day30.rows.map((r) => r.days), [['mon', 'tue', 'wed', 'thu', 'fri', 'pre_hol'], ['sat', 'sun', 'hol']]);
+  assert.deepEqual(night30.rows.map((r) => r.days), [['mon', 'tue', 'wed', 'thu'], ['fri', 'sat', 'sun', 'hol', 'pre_hol']]);
   assert.deepEqual(table.bands, [{ from: 'OPEN', to: '18:00' }, { from: '18:00', to: 'CLOSE' }]);
-  // 祝日の月曜（昼）は週末側、祝前日の木曜（夜）は週末側
-  const pick = (plan, date) => L.pickRows(plan.rows, L.dateAttrs(date, HOLIDAYS)).chosen.map((r) => r.label);
+  // 祝日の月曜（昼）は週末側。祝前日の木曜（夜）は公式の 2 つの列（月～木・祝前）に当たるので、優先に無い祝前の行は extra（幅）
+  const pick = (plan, date) => {
+    const picked = L.pickRows(plan.rows, L.dateAttrs(date, HOLIDAYS));
+    return [...picked.chosen, ...picked.extra].map((r) => r.label);
+  };
   assert.deepEqual(pick(day30, '2027-01-11'), ['土日祝']);
-  assert.deepEqual(pick(night30, '2026-12-31'), ['金土日祝祝前'], '12/31 は 1/1 の前日');
-  assert.deepEqual(pick(night30, '2026-12-03'), ['平日']);
+  assert.deepEqual(pick(night30, '2026-12-31'), ['月火水木', '金土日祝祝前'], '12/31 は 1/1 の前日');
+  assert.deepEqual(pick(night30, '2026-12-03'), ['月火水木']);
   // パックは分と窓、最終受付
   const pack = table.plans.find((p) => p.kind === 'pack');
   assert.equal(pack.minutes, 180);
@@ -307,7 +311,7 @@ test('メガビッグ: 読めずに外れたプランは、金額が "?" のプ�
   const dashed = byId(written('megabig', MB.megabigRows({ 'mb-0907': shop }, { today: TODAY })))['mb-0907'];
   const free = dashed.tables[0].plans.find((p) => p.name === '昼フリータイム');
   assert.deepEqual(free.rows.find((r) => r.label === '土日祝').prices, [null, null, null, null, null]);
-  assert.ok(free.rows.find((r) => r.label === '平日').prices.every(Number.isInteger));
+  assert.ok(free.rows.find((r) => r.label === '月火水木金祝前').prices.every(Number.isInteger));
 });
 
 // 見本の店に告知を足して、期間の扱いを確かめる
@@ -373,7 +377,7 @@ test('メガビッグ: 1 名様の文があれば、1 名様の表を別に作�
   const solo = row.tables[row.schedule.solo.base].plans.find((p) => p.kind === 'unit' && p.band === 0);
   assert.deepEqual(regular.rows.find((r) => r.label === '土日祝').prices, [240, 330, 330, 330, 400]);
   assert.deepEqual(solo.rows.find((r) => r.label === '土日祝').prices, [340, 430, 430, 430, 500]);
-  assert.deepEqual(solo.rows.find((r) => r.label === '平日').prices, regular.rows.find((r) => r.label === '平日').prices);
+  assert.deepEqual(solo.rows.find((r) => r.label === '月火水木金祝前').prices, regular.rows.find((r) => r.label === '月火水木金祝前').prices);
   L.writeLines(join(mkdtempSync(join(tmpdir(), 'v3others-')), 'megabig.jsonl'), 'megabig', [row], { strict: true });
 });
 
@@ -451,7 +455,8 @@ test('歌広場: 営業時間の変更の告知は hours.overrides。変更後�
   // 24 時間・開店時間の書き方
   const own = copy(uhShops['uh-1']);
   own.notices = ['2026年12月25日(金)～12月31日(木)の期間中は営業時間を24時間へ変更いたします。'];
-  assert.deepEqual(UH.utahiroRow('uh-1', own, { today: TODAY }).hours.overrides[0].hours, ['00:00', '24:00']);
+  // 24 時間営業は、営業日の境から次の境まで（[05:00, 29:00]。jankara.mjs の parseHours と同じ書き方）
+  assert.deepEqual(UH.utahiroRow('uh-1', own, { today: TODAY }).hours.overrides[0].hours, ['05:00', '29:00']);
   own.notices = ['2026年12月18日(金)から営業時間を11時～翌5時へ変更いたします。'];
   const open = UH.utahiroRow('uh-1', own, { today: TODAY });
   assert.deepEqual(open.hours.overrides[0].hours, ['11:00', '29:00']);
@@ -680,10 +685,12 @@ test('実データ: JOYJOY は金額の表を 1 店も作らない。JOYSOUND �
 
 test('実データ: メガビッグ・歌広場の v3 は、v2 が配る店の金額を同じ値で含む（v3 が v2 より少なくならない店は金額が一致する）', { skip: !existsSync(join(ROOT, 'source', 'megabig_prices.json')) }, () => {
   const source = JSON.parse(readFileSync(join(ROOT, 'source', 'megabig_prices.json'), 'utf8')).shops;
-  const rows = byId(MB.megabigRows(source, { today: TODAY }));
+  const rows = byId(MB.megabigRows(source, { today: TODAY, seen: MB.loadSeen('source/megabig_prices.json', ROOT) }));
   for (const [id, shop] of Object.entries(source)) {
     const v2 = convertMegabig(shop.sections, shop.hours, { ...shop, today: TODAY });
     if (v2.reason) continue; // v2 が外す店（期間の告知など）は v3 の方針が違う
+    // ほかの店の告知の期間の中で取った表（v2 には無い守り。CONVC-01）は v3 の方針が違う
+    if (rows[id].reason === 'period_no_table' && String(rows[id].detail).startsWith('ほかの店の告知')) continue;
     assert.equal(rows[id].status, 'priced', `${id}: v2 が配る店は v3 でも priced`);
   }
 });
@@ -740,4 +747,98 @@ test('飲み物: 共通の表づくり（tableFromV2）は、区分で違う・�
   assert.equal(plan('B').drink_bar, '?');
   assert.deepEqual(plan('B').order_requirements, [{ code: 'unknown', text: '注文の条件は公式の表で確認' }]);
   assert.equal(plan('C').drink_bar, false);
+});
+
+// ---- 独立レビュー 2 回目（メガビッグの 1 名様・祝前の列・ほかの店の告知・注記の数、歌広場の 24 時間営業、JOYJOY の注記の数） ----
+
+const soloShop = () => {
+  const shop = copy(mbShops['mb-0907']);
+  const section = shop.sections.find((item) => item.header[0] === '30分' && item.time.startsWith('OPEN'));
+  section.note += ' 土・日・祝の1名様利用は30分毎+100円の追加料金となります。';
+  return shop;
+};
+
+test('メガビッグ ILIFE-03: 1 名様の規則が unknown なので、1 名様の文の無いプランは通常の金額を写さず "?"', () => {
+  const row = MB.megabigRow('mb-0907', soloShop(), { today: TODAY });
+  assert.equal(row.status, 'priced');
+  const solo = row.tables[row.schedule.solo.base];
+  const others = solo.plans.filter((p) => !(p.kind === 'unit' && p.band === 0));
+  assert.ok(others.length >= 3, '夜の 30 分・フリータイム・パック');
+  for (const plan of others) {
+    for (const r of plan.rows) assert.ok(r.prices.every((cell) => cell === '?' || cell === null), `${plan.name} ${r.label}: ${r.prices}`);
+  }
+  // 1 名様の文がある昼の 30 分は、1 名様の金額（土日祝は +100、平日は通常と同じ）
+  const day30 = solo.plans.find((p) => p.kind === 'unit' && p.band === 0);
+  assert.ok(day30.rows.every((r) => r.prices.every(Number.isInteger)));
+  written('megabig', [row]);
+});
+
+test('メガビッグ ILIFE-02: v2 の「平日」の列は公式の列の曜日（祝前・祝）で書く。v2 の既定の出力は変えない', () => {
+  // 2027-01-10（日・1/11 の祝前日）の昼は、公式の「月～金・祝前」と「土・日・祝」の両方に当たる。片方を確定にしない
+  const row = byId(MB.megabigRows(mbShops, { today: TODAY }))['mb-0937'];
+  const day30 = row.tables[0].plans.find((p) => p.kind === 'unit' && p.band === 0);
+  const picked = L.pickRows(day30.rows, L.dateAttrs('2027-01-10', HOLIDAYS));
+  assert.equal(picked.chosen.length + picked.extra.length, 2, JSON.stringify(day30.rows.map((r) => r.label)));
+  assert.ok(day30.rows.every((r) => !r.days.includes('rest')));
+  // v2（既定）は今までどおり「平日」だけで、columnDays を添えない
+  const v2 = convertMegabig(mbShops['mb-0937'].sections, mbShops['mb-0937'].hours, { ...mbShops['mb-0937'], today: TODAY });
+  const days = [...v2.regular, ...v2.solo].flatMap((group) => group.plans.flatMap((plan) => plan.days));
+  assert.ok(days.some((d) => d.day === '平日'));
+  assert.ok(days.every((d) => !('columnDays' in d)));
+});
+
+test('メガビッグ CONVC-01: ほかの店の料金の告知の期間は、その告知を見た日より前に確かめた店にも "?" で当てる', () => {
+  const notice = '12月4日(金)～1月3日(日)は年末年始特別料金を導入させていただいております。';
+  const noticed = withNotice('mb-0907', notice, '2026-11-29');
+  const older = { ...copy(mbShops['mb-0937']), checked_at: jst('2026-11-27T12:00') };
+  const newer = { ...copy(mbShops['mb-0937']), checked_at: jst('2026-11-30T09:00') };
+  const rows = byId(MB.megabigRows({ noticed, older, newer }, { today: TODAY }));
+  assert.equal(rows.older.status, 'priced');
+  assert.deepEqual(rows.older.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]), [['2026-12-04', '2027-01-03', '?', 'period_unknown']]);
+  assert.ok(rows.older.notes.some((note) => note.includes('ほかの店')));
+  assert.deepEqual(rows.newer.schedule.regular.periods, [], '告知を見た後に確かめた店は、自分の表のとおり');
+  assert.deepEqual(rows.noticed.schedule.regular.periods.map((p) => [p.from, p.to]), [['2026-12-04', '2027-01-03']]);
+  // 最後に確かめた日時（source/seen.json）が告知を見た日時より後なら当てない
+  const seen = byId(MB.megabigRows({ noticed, older }, { today: TODAY, seen: { older: jst('2026-11-30T09:00') } }));
+  assert.deepEqual(seen.older.schedule.regular.periods, []);
+  // 期間の中で取った表は、期間の表か通常の表か分からない
+  const started = withNotice('mb-0907', '11月27日(金)～1月3日(日)は年末年始特別料金を導入させていただいております。', '2026-11-29');
+  const inside = { ...copy(mbShops['mb-0937']), checked_at: jst('2026-11-28T12:00') };
+  const two = byId(MB.megabigRows({ started, inside }, { today: TODAY }));
+  assert.deepEqual([two.inside.status, two.inside.reason], ['unknown', 'period_no_table']);
+  written('megabig', [...Object.values(rows), ...Object.values(two)]);
+});
+
+test('メガビッグ: 注記が 32 件を超える店は黙って切らず、その店だけ conversion_error（strict なら例外）', () => {
+  const shop = copy(mbShops['mb-0907']);
+  shop.notices = [...(shop.notices ?? []), ...Array.from({ length: 33 }, (_, i) => `混雑時、フリータイムのご利用は制限される場合がございます（第${i + 1}項）`)];
+  const row = MB.megabigRow('mb-0907', shop, { today: TODAY });
+  assert.equal(row.notes.length, 33, '33 件のまま');
+  const dir = mkdtempSync(join(tmpdir(), 'v3others-'));
+  try {
+    const path = join(dir, 'megabig.jsonl');
+    const result = L.writeLines(path, 'megabig', [row], { log: () => {} });
+    assert.deepEqual(result.replaced, ['mb-0907']);
+    const [out] = L.readLines(path, { name: 'megabig' }).rows;
+    assert.deepEqual([out.status, out.reason], ['unknown', 'conversion_error']);
+    assert.throws(() => L.writeLines(path, 'megabig', [row], { strict: true }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('JOYJOY: 注記・告知を 32 件で黙って切らない（多すぎる店は lib の検査で conversion_error）', () => {
+  const record = copy(Object.values(jjShops).find((shop) => Array.isArray(shop.rates) && shop.rates.length));
+  record.notices = Array.from({ length: 33 }, (_, i) => ({ text: `ご来店の際は会員証をご提示ください（その${i + 1}）` }));
+  const row = JJ.joyjoyRow('jj-x', record);
+  assert.equal(row.notes.length, 33 + (typeof record.note === 'string' && record.note.trim() ? 1 : 0));
+});
+
+test('歌広場: 24 時間営業の店の営業時間は [05:00, 29:00]（営業日の境から次の境まで）', () => {
+  const shop = uhShops['uh-94'];
+  assert.equal(shop.hours, '24時間営業');
+  const row = UH.utahiroRow('uh-94', copy(shop), { today: TODAY });
+  if (row.status !== 'priced') assert.fail(`${row.reason} ${row.detail}`);
+  for (const key of [...WEEK, 'hol', 'pre_hol']) assert.deepEqual(row.hours.week[key], ['05:00', '29:00'], key);
+  written('utahiro', [row]);
 });

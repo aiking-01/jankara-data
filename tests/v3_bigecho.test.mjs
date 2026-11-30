@@ -391,6 +391,8 @@ test('コマンド: 元データから build の本体を書き、lib の検査�
       '--source', fileURLToPath(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url)), '--out', out], { encoding: 'utf8' });
     assert.match(text, /bigecho v3: 48 店/);
     assert.match(text, /"priced":31/);
+    // コマンドは strict でない writeLines で書く。検査に通らない店を conversion_error に置き換えていない（置き換えで黙って通さない）
+    assert.doesNotMatch(text, /conversion_error/);
     const check = execFileSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'lib.mjs'), 'check', out], { encoding: 'utf8' });
     assert.match(check, /: ok/);
   } finally {

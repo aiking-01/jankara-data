@@ -62,13 +62,7 @@
         "unit_boundary": "unknown",
         "overnight_day": "unknown",
         "period_day": "unknown",
-        "day_precedence": {
-          "v": [["pre_hol"], ["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
-          "basis": "祝前日を明記した行、祝日を明記した行、曜日の行の順に選ぶ。変換（scripts/web/bigecho.js）が行を祝前→祝→曜日の順に並べ、アプリは最初に当たった行を使う。無作為 20 店×11 条件（曜日と時間帯）を公式の表と手で照合して誤り 0 件（2026-11-02）。それ以前の 2 回の照合で見つかった祝前日・祝日の読み違いは修正して回帰テストを入れた。公式に『祝前日が先』と書いた文言は見ていない。『祝』の行と、祝前の語を含む曜日の行が同じ日に当たる 6 種の表（11 プラン）は旧エンジンと段の優先で選ぶ行が違うため、この照合の対象に入っていない（POLICIES.md）。",
-          "src": "jankara/docs/HANDOFF.md 2.5、jankara/docs/SPEC.md「ビッグエコーの料金」、scripts/web/bigecho.js",
-          "checked": "2026-11-02",
-          "expires": "2027-05-31"
-        },
+        "day_precedence": "unknown",
         "after_plan": "unknown",
         "order_min_yen": {
           "v": null,

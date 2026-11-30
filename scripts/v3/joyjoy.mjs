@@ -54,7 +54,8 @@ export function joyjoyRow(id, record) {
     if (from || to) notices.push({ text: cut(text, 2000), from, to });
     else notes.push(cut(text, 500)); // 日付のない常時の注意書き（R10）。金額を出さない店なので、注記でよい
   }
-  const extra = { notes: [...new Set(notes)].slice(0, 32), notices: notices.slice(0, 32) };
+  // 32 件で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる
+  const extra = { notes: [...new Set(notes)], notices };
   for (const rate of record.rates) {
     const [low, high] = rate?.period === 'freetime' ? FREE_YEN : SLOT_YEN;
     if (!Array.isArray(rate?.windows) || !rate.windows.length) return unknownRow(id, 'unreadable', { detail: `時間帯がない: ${rate?.period}`, ...extra });
