@@ -41,6 +41,8 @@ SOURCES = {
 # 減ったときに前回のファイルを残すと、期間限定の料金などで実際と違う金額を出し続けるため
 MIN_RATIO = 0.9
 JST = timezone(timedelta(hours=9))
+# 配信 v2 を読むアプリ（v1.0.14 と今の main）が manifest に必ず要るもの。無いと manifest ごと拒む
+V2_REQUIRED = ("chains", "jankara", "bigecho", "megabig", "maneki", "kan")
 # この日数より長く公式の料金表を確かめられていない店は配らない。取得が止まっても古い金額を出し続けない
 STALE_DAYS = 14
 # ジャンカラの配信ファイルは店の一覧も兼ねる。外すと店ごと消え、料金だけ外すと「この時間は料金なし」と出て
@@ -126,6 +128,11 @@ def publish_file(name: str, document: dict, old: dict | None, dist: Path = DIST,
                  trust_count: bool = False) -> tuple[dict | None, bool]:
     """新しい manifest の項目と、公開できたかどうかを返す。配る店が 0 なら項目は None（manifest に載せない）。"""
     count = len(document["shops"])
+    if count == 0 and old and name in V2_REQUIRED:
+        # v1.0.14 と今のアプリは、この 6 つが manifest に無いと manifest 全体を読まず、全チェーンの更新が止まる。
+        # そのファイルだけ前回のものを残す（アプリは 21 日より古いチェーンの金額を使わない。v1.0.14 にはこの規則がない）
+        print(f"::error::{name}: 配れる店が 0 です。古いアプリの更新を止めないよう前回のファイルを残します", flush=True)
+        return old, True
     if count == 0 and (trust_count or not old):
         # アプリは manifest に count 0 の項目があると manifest 全体を読まない。そのチェーンだけ載せずに
         # ほかのチェーンを配る（アプリは manifest にないチェーンの金額を使わない）

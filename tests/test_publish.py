@@ -64,5 +64,22 @@ class PublishFileTest(unittest.TestCase):
         self.assertEqual(entry["checked_at"], 2000000)
 
 
+    def test_v2_required_chain_at_zero_keeps_previous_file(self):
+        old = {"sha256": "x", "size": 1, "count": 5, "checked_at": 5}
+        (self.dist / "megabig.json.xz").write_bytes(b"old")
+        entry, ok = publish.publish_file("megabig", document(0), old, self.dist, trust_count=True)
+        self.assertTrue(ok)
+        self.assertIs(entry, old)
+        self.assertEqual((self.dist / "megabig.json.xz").read_bytes(), b"old")
+
+    def test_optional_chain_at_zero_is_dropped(self):
+        old = {"sha256": "x", "size": 1, "count": 5, "checked_at": 5}
+        (self.dist / "joyjoy.json.xz").write_bytes(b"old")
+        entry, ok = publish.publish_file("joyjoy", document(0), old, self.dist, trust_count=True)
+        self.assertTrue(ok)
+        self.assertIsNone(entry)
+        self.assertFalse((self.dist / "joyjoy.json.xz").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
