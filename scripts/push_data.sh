@@ -17,15 +17,19 @@
 # 結果は GitHub Actions の出力 v3（ok・partial・failed・skipped）と v3_reasons（理由を「、」でつないだもの）に書く
 # （refresh.yml と ocr.yml が通知に使う。SPEC 2.4）。
 # - 試験は 2 つに分ける（SPEC 2.4 の P1）。固定データの試験は関門: 実データ（source/・build/・dist/・chains.json）を
-#   含まない写し（scripts・tests・schema・data）で流し、落ちたら v3 は failed。実データが無いと飛ばす試験は、そこでは
-#   飛ばされる。作業場で流し直して落ちた試験は実データに左右される試験なので、知らせるだけ（::warning:: と partial）。
-# - 名前ごとの異常（変換の失敗・形の誤り・行数の急な減少・異常な店が多すぎる・金額なしへの崩れ）は、検査と publish_v3 が
-#   その名前だけ前回の項目を残し、ほかを公開する（partial。SPEC 2.4 の P2）。前回の項目が無い必須の名前（common・
-#   chains・jankara）に異常があれば、検査が止め、v3 は failed。金額なしへの崩れのうち、主な原因が期間・告知による不明
-#   （period_undatable など。validate_data.py の V3_PERIOD_UNKNOWN）のものは前回の項目を残さず、新しい本体を公開して
-#   知らせる（partial。特別期間に前回の通常料金を出さない）。最初の公開で必須の名前に金額のある店が 0 なら failed。
+#   含まない写し（scripts・tests・schema・data）で、node の v3 の試験（tests/v3_*.test.mjs）と python の v3 の試験
+#   （tests/test_v3_*.py。validate・publish_v3・monitor の回帰。この関数自身を動かす遅い試験は V3_GATE で飛ばす。node にも V3_GATE を渡す）を流し、
+#   落ちたら v3 は failed。実データが無いと飛ばす試験は、そこでは飛ばされる。次に作業場で node の試験を流し直し、落ちたら
+#   知らせるだけ（::warning:: と partial）。固定データの試験は写しで通っているので、ここで落ちるのは主に実データ（作業場の
+#   source/・build/・dist/・chains.json）に左右される試験。
+# - 新しい本体が作れなかった・信用できない名前（変換の失敗・形の誤り・行数の急な減少）だけ、検査と publish_v3 がその名前の
+#   前回の項目を残し、ほかを公開する（partial。SPEC 2.4 の P2）。前回の項目が無い必須の名前（common・chains・jankara）に
+#   この異常があれば、検査が止め、v3 は failed。本体が作れて形の検査に通った名前は、金額なしに崩れていても、
+#   conversion_error・unreadable の店が多くても、前回の項目に差し替えずに新しい本体を公開して知らせる（partial。前回の
+#   通常料金を特別期間に出し続けない）。最初の公開で必須の名前に金額のある店が 0 なら failed。
 # - partial は、公開はしたが知らせることがある回: 実データの試験に通らない、変換が一部の名前を作れない、検査か
-#   publish_v3 が ::error:: を出した（前回の項目を残した名前・金額のある店の数の大きな変化・規則の根拠の期限）。
+#   publish_v3 が ::error:: を出した（前回の項目を残した名前・金額なしへの崩れ・異常な店の多さ・金額のある店の数の
+#   大きな変化・規則の根拠の期限）。
 # - 検査が店ごとに金額を外した（unknown にした）だけの回は ok（v2 の修復と同じく ::warning:: だけ）。
 # - skipped は v2 を公開できず、v3 の段に進まなかった回（このときスクリプトは 0 以外で終わる）。
 set -euo pipefail
@@ -88,14 +92,23 @@ build_v3() {
         return 1
       fi
     done
-    if ! (cd "$sandbox" && node --test --test-timeout=120000 "${tests[@]}"); then
+    if ! (cd "$sandbox" && V3_GATE=1 node --test --test-timeout=120000 "${tests[@]}"); then
       rm -rf "$sandbox"
       echo "::error::v3: 固定データの試験に通りません。今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"
       v3_reason 固定データの試験
       return 1
     fi
+    # python の v3 の試験（validate_data.py の v3 の部分・publish_v3.py・monitor の回帰。POLICY-07）。同じ写しで流す
+    local py_tests=(tests/test_v3_*.py)
+    if [ -e "${py_tests[0]}" ] && ! (cd "$sandbox" && JANKARA_TESTING=1 V3_GATE=1 \
+        python -m unittest discover -s tests -p "test_v3_*.py"); then
+      rm -rf "$sandbox"
+      echo "::error::v3: 固定データの試験（python）に通りません。今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"
+      v3_reason 固定データの試験
+      return 1
+    fi
     rm -rf "$sandbox"
-    # 実データの試験（知らせるだけ）。固定データの試験は上で通ったので、ここで落ちるのは実データに左右される試験
+    # 実データの試験（知らせるだけ）。固定データの試験は上の写しで通ったので、ここで落ちるのは主に実データに左右される試験
     if ! node --test --test-timeout=120000 "${tests[@]}"; then
       echo "::warning::v3: 実データの試験に通りません。データの検査を通った分は公開を続けます（試験か変換を直してください）"
       v3_reason 実データの試験
@@ -231,17 +244,32 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   fi
   code=0
   timeout -k 30 "$left" bash -c build_v3 || code=$?
+  # 137（SIGKILL）は、時間の上限の後に TERM で止まらず KILL した回と、メモリ不足などでほかから殺された回がある。
+  # 上限の時刻を過ぎていれば時間の上限、過ぎていなければ強制終了として分ける（POLICY-06）
+  if [ "$code" = 137 ] && [ "$SECONDS" -ge "$deadline" ]; then code=124; fi
   case "$code" in
     0) v3_state=ok ;;
     2) v3_state=partial
        echo "::error::v3: 公開しましたが、知らせることがあります（上の ::error::・::warning:: を見てください）" ;;
-    124|137)
+    1) # build_v3 が理由を書いて止めた
+       v3_state=failed
+       restore_v3
+       break ;;
+    124)
        echo "::error::v3: 時間の上限（${V3_TIME_LIMIT} 秒）を超えて止めたので、今回は v3 を公開しません（v2 は公開済み）"
        v3_reason 時間の上限
        v3_state=failed
        restore_v3
        break ;;
-    *) v3_state=failed
+    137)
+       echo "::error::v3: v3 の段が時間の上限の前に強制終了されました（終了コード 137。メモリ不足などで殺された）。今回は v3 を公開しません（v2 は公開済み）"
+       v3_reason "強制終了（終了コード 137）"
+       v3_state=failed
+       restore_v3
+       break ;;
+    *) echo "::error::v3: v3 の段が想定外の終了コード $code で止まりました（関数を読み込めない 127・シグナル 128 以上など）。今回は v3 を公開しません（v2 は公開済み）"
+       v3_reason "想定外の終了（終了コード $code）"
+       v3_state=failed
        restore_v3
        break ;;
   esac

@@ -709,3 +709,122 @@ test('CONVA-07: 金額の行が 1 つも無いプランの店は unreadable。�
   assert.match(result.rows[1].detail, /TypeError/);
   for (const r of result.rows) assert.deepEqual(L.validateRow(r, { name: 'jankara', idType: 'int' }), []);
 });
+
+// ---- 3 回目のレビューの指摘 ----
+
+const DATED_REST = '12月24日・25日はフリータイムのご利用を休止いたします。';
+const DATED_CLOSE = '12月31日は22:00閉店となります。';
+// 期間タブ 12/18〜1/3 の表を、注記の無い期間（12/3 まで）の表と違う内容にした 4 番
+function tab4WithSpecialTable(alertTexts) {
+  const shop = clone(tabbed['4']);
+  const raised = clone(shop.period_tables[2].regular);
+  raised[0].plans[0].days[0].prices['一般'] = 9990;
+  shop.period_tables[2].regular = raised;
+  shop.alert_texts = alertTexts;
+  return shop;
+}
+
+test('STABLE-01: タブの表が通常と違っても、料金以外の日付つきの告知の日（休止・閉店）は "?"。料金の告知の日はタブの表', () => {
+  // 本物の splitTabs（レビューの再現）: 告知のある日は、タブの表が reference と違っても "?" に切る
+  const tabs = [tab(null, '2026-12-20', 'A'), tab('2026-12-21', '2027-01-03', 'B'), tab('2027-01-04', null, 'C')];
+  const dated = [{ from: '2026-12-24', to: '2026-12-25', name: '告知のある日' }, { from: '2026-12-31', to: '2026-12-31', name: '告知のある日' }];
+  assert.deepEqual(J.splitTabs(tabs, [0, 1, 0], dated).map((p) => [p.from, p.to, p.table]), [
+    [null, '2026-12-20', 0], ['2026-12-21', '2026-12-23', 1], ['2026-12-24', '2026-12-25', '?'], ['2026-12-26', '2026-12-30', 1],
+    ['2026-12-31', '2026-12-31', '?'], ['2027-01-01', '2027-01-03', 1], ['2027-01-04', null, 0],
+  ]);
+  // 料金の告知の run は、今までどおり（違う表ならその表）
+  assert.deepEqual(J.splitTabs(tabs, [0, 1, 0], runs(['2026-12-21', '2027-01-03'])).map((p) => [p.from, p.to, p.table]), [
+    [null, '2026-12-20', 0], ['2026-12-21', '2027-01-03', 1], ['2027-01-04', null, 0],
+  ]);
+  // 元データから: 料金の告知の日（12/18〜1/3 のうち）は 12/18〜1/3 の表、告知のある日（12/24・25・31）は "?"
+  const row = priced(tab4WithSpecialTable([NOTICE, RESUME, DATED_REST, DATED_CLOSE]));
+  const special = tableFor(row.schedule.regular, '2026-12-22');
+  assert.notEqual(special, '?');
+  assert.notEqual(special, tableFor(row.schedule.regular, '2026-12-03'));
+  for (const date of ['2026-12-24', '2026-12-25', '2026-12-31']) {
+    assert.equal(tableFor(row.schedule.regular, date), '?', date);
+    const period = row.schedule.regular.periods.find((p) => p.from <= date && date <= p.to);
+    assert.equal(period.reason, 'period_unknown', date);
+    // 料金の告知の日と重なっても、印は告知のある日（料金の名前で消さない）
+    assert.match(period.label, /告知のある日/, date);
+  }
+  for (const date of ['2026-12-18', '2026-12-23', '2026-12-26', '2026-12-30', '2027-01-01', '2027-01-03']) {
+    assert.equal(tableFor(row.schedule.regular, date), special, date);
+  }
+  // 料金の告知の日（12/11 金。12/4〜12/17 の表は通常と同じ）は今までどおり "?"
+  assert.equal(tableFor(row.schedule.regular, '2026-12-11'), '?');
+  assert.equal(row.notices.length, 3);
+  // 1 名様の表（12/18〜1/3 は欄が無い）は "?" のまま
+  assert.equal(tableFor(row.schedule.solo, '2026-12-24'), '?');
+});
+
+test('STABLE-01: タブの表が通常と同じなら、告知のある日も料金の告知の日も "?"（今までどおり）', () => {
+  const shop = clone(tabbed['4']);
+  shop.alert_texts = [NOTICE, RESUME, DATED_REST];
+  const row = priced(shop);
+  for (const date of ['2026-12-04', '2026-12-18', '2026-12-24', '2026-12-25', '2027-01-03']) assert.equal(tableFor(row.schedule.regular, date), '?', date);
+  assert.equal(tableFor(row.schedule.regular, '2026-12-03'), 0);
+});
+
+test('STABLE-04: 日付つきの告知のよくある書き方（「<日付>の…は」・「M/D・D」・「D日、D日」・範囲・曜日の括弧・前置き）を読む', () => {
+  const datesOf = (text) => {
+    const parsed = J.parseDatedSentence(text);
+    assert.ok(parsed, text);
+    return J.resolveNotice(parsed, TODAY).dates;
+  };
+  const span = (from, to) => {
+    const out = [];
+    for (let d = from; d <= to; d = L.addDays(d, 1)) out.push(d);
+    return out;
+  };
+  assert.deepEqual(datesOf('12月31日の営業時間は22:00までとなります。'), ['2026-12-31']);
+  assert.deepEqual(datesOf('12/24・25はフリータイムのご利用を休止いたします。'), ['2026-12-24', '2026-12-25']);
+  assert.deepEqual(datesOf('12月24日、25日はフリータイムのご利用を休止いたします。'), ['2026-12-24', '2026-12-25']);
+  assert.deepEqual(datesOf('12月20日～1月5日の期間は営業時間を短縮いたします。'), span('2026-12-20', '2027-01-05'));
+  assert.deepEqual(datesOf('12/31(木)は22:00閉店となります。'), ['2026-12-31']);
+  assert.deepEqual(datesOf('12/31（木）の営業は22時までです。'), ['2026-12-31']);
+  assert.deepEqual(datesOf('12月24日(木)・25日(金)はフリータイムを休止いたします。'), ['2026-12-24', '2026-12-25']);
+  assert.deepEqual(datesOf('誠に勝手ながら、12月31日は22:00閉店とさせていただきます。'), ['2026-12-31']);
+  assert.deepEqual(datesOf('12/30～1/2は深夜フリータイムを休止いたします。'), span('2026-12-30', '2027-01-02'));
+  // 年は読んだ日を基準に決める（読んだ日 2027-01-02 なら、まだ終わっていない 2027-01-05 までの季節）
+  assert.equal(J.resolveNotice(J.parseDatedSentence('12月20日～1月5日の期間は営業時間を短縮いたします。'), '2027-01-02').to, '2027-01-05');
+  // 店の行: 読めた日は "?"（STABLE-01 の規則。タブの表が通常と違っても）
+  const row = priced(tab4WithSpecialTable([NOTICE, RESUME, '12/24・25はフリータイムのご利用を休止いたします。', '12月31日の営業時間は22:00までとなります。']));
+  for (const date of ['2026-12-24', '2026-12-25', '2026-12-31']) assert.equal(tableFor(row.schedule.regular, date), '?', date);
+  assert.notEqual(tableFor(row.schedule.regular, '2026-12-26'), '?');
+});
+
+test('STABLE-04: 日付らしい語があるのに読めない文は period_undatable のまま。通常に戻る日だけを言う文で店を不明にしない', () => {
+  for (const text of [
+    '12月下旬から1月上旬は混雑が予想されます。', '2026年12月24日より営業時間を変更いたします。', '12月24日頃は混雑が予想されます。',
+    '12月24日より営業時間を変更いたします。', '12月31日は22:00閉店、1月1日は休業いたします。', '来年1月5日は休業いたします。',
+    '12月24日・25名様以上のご予約は承っておりません。', '22時閉店の店舗も1月4日以降は通常営業となります。',
+  ]) {
+    assert.equal(J.parseDatedSentence(text), null, text);
+    const row = convert(baseShop({ alerts: [], alert_texts: [text] }));
+    assert.deepEqual([row.status, row.reason], ['unknown', 'period_undatable'], text);
+  }
+  // 通常に戻る日だけを言う文は、期間を作らず店も不明にしない
+  for (const text of ['※1月4日以降は通常営業となります。', '1月4日(月)より通常営業いたします。', 'なお、1/4以降は通常営業です。', '※1/4からは通常どおり営業いたします。', '1月4日以降は通常料金です。']) {
+    const row = priced(baseShop({ alerts: [], alert_texts: [text] }));
+    assert.deepEqual(row.schedule.regular.periods, [], text);
+    assert.equal(row.notices, undefined, text);
+  }
+  // 通常に戻る文に、ほかの日の告知が混ざっていれば読み捨てない（閉店の日を確定にしない）
+  for (const text of ['12月31日は22時閉店、1月4日以降は通常料金です。', '12月31日は22時閉店、1月4日以降は通常営業となります。']) {
+    const row = convert(baseShop({ alerts: [], alert_texts: [text] }));
+    assert.deepEqual([row.status, row.reason], ['unknown', 'period_undatable'], text);
+  }
+});
+
+test('SPEC 5.9・2.4: lib の検査に通らない行は、その店だけ conversion_error（unreadable ではない）', () => {
+  // 告知が 64 件を超える店（notices の上限）: 本体の行は検査に通らない
+  const texts = [];
+  for (let d = 1; d <= 31; d += 1) texts.push(`12月${d}日は22:00閉店となります。`);
+  for (let d = 1; d <= 31; d += 1) texts.push(`1月${d}日は22:00閉店となります。`);
+  for (let d = 1; d <= 3; d += 1) texts.push(`2月${d}日は22:00閉店となります。`);
+  const row = convert(baseShop({ alerts: [], alert_texts: texts }));
+  assert.deepEqual([row.status, row.reason], ['unknown', 'conversion_error']);
+  assert.match(row.detail, /検査に通らない/);
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+});

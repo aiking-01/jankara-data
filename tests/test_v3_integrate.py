@@ -179,38 +179,48 @@ class ValidateV3Tests(unittest.TestCase):
     def hold(self) -> dict:
         return json.loads((self.build / "hold.json").read_text(encoding="utf-8"))
 
-    def test_too_many_broken_shops_hold_only_that_chain(self):
-        # PIPE-04: 任意のチェーン 1 つの異常で v3 全体を止めない。その名前だけ前回の項目を残す（hold.json）
-        self.edit("bigecho", "be-example", lambda row: row["tables"][0]["plans"][0]["rows"][0]["prices"].__setitem__(0, 2000))
-        before = (self.build / "bigecho.jsonl").read_bytes()
+    def test_too_many_broken_shops_publish_the_new_body_with_those_shops_unknown(self):
+        # P2 (a)・POLICY-01: 本体が作れて形の検査に通るなら、異常な店が多すぎても前回の項目に差し替えない。
+        # 異常のある店を不明にした新しい本体を公開し、知らせる（partial）。v3 全体も止めない
+        def broken(row):
+            row["tables"][0]["plans"][0]["rows"][0]["prices"][0] = 2000
+        self.edit("bigecho", "be-example", broken)
+        with mock.patch.object(v, "V3_REPAIR_LIMIT", (0, 0)):
+            strict = self.check(repair=False)
+        self.assertTrue(any(m.startswith("v3/bigecho: 異常のある店が多すぎます") for m in strict.fatal),
+                        "修復なしでは今までどおり止める")
         previous = {"manifest": {"files": {"bigecho": {"count": 2}}}, "body": lambda name: None}
         with mock.patch.object(v, "V3_REPAIR_LIMIT", (0, 0)):
             report = self.check(previous=previous)
-        self.assertEqual(report.fatal, [])
-        self.assertIn("異常のある店が多すぎます", report.held["bigecho"])
-        self.assertEqual(self.hold(), report.held)
-        self.assertTrue(any(m.startswith("v3/bigecho: 異常のある店が多すぎます") and "前回の項目を残します" in m
-                            for m in report.deferred), report.deferred)
-        self.assertEqual((self.build / "bigecho.jsonl").read_bytes(), before)
-        self.assertTrue(self.check(repair=False).fatal, "修復なしでは今までどおり止める")
+        self.assertEqual((report.fatal, report.held, report.deferred), ([], {}, []))
+        self.assertEqual(self.hold(), {})
+        self.assertTrue(any(m.startswith("v3/bigecho: 異常のある店が多すぎます（1 / 2 店") and "前回の項目は残さず" in m
+                            for m in report.alerts), report.alerts)
+        fixed = self.row("bigecho", "be-example")
+        self.assertEqual((fixed["status"], fixed["reason"]), ("unknown", "implausible"), "不自然な金額は配らない")
+        self.assertNotIn("tables", fixed)
 
-    def test_too_many_broken_shops_in_a_required_name_stop_v3(self):
+    def test_too_many_broken_shops_in_a_required_name(self):
         def cheap(row):
             plan = next(plan for plan in row["tables"][0]["plans"] if plan["kind"] == "free")
             plan["rows"][0]["prices"][0] = 99
         self.edit("jankara", 4, cheap)
+        # P2 (c): 最初の公開では、外した後に金額のある店が 0 になるので v3 を公開しない
         with mock.patch.object(v, "V3_REPAIR_LIMIT", (0, 0)):
             report = self.check()
-        self.assertTrue(any(m.startswith("v3/jankara: 異常のある店が多すぎます") and "前回の公開もありません" in m
+        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") and "前回の公開もありません" in m
                             for m in report.fatal), report.fatal)
         self.assertEqual(report.held, {})
-        # P2: 前回の公開があれば、必須の名前でも前回の項目を残し、v3 全体は止めない
+        # P2 (a): 前回の公開があれば、前回の項目に差し替えず、異常な店を不明にした新しい本体を公開して知らせる
+        shutil.copyfile(EXAMPLES / "jankara.jsonl", self.build / "jankara.jsonl")
+        self.edit("jankara", 4, cheap)
         previous = {"manifest": {"files": {"jankara": {"count": 2}}}, "body": lambda name: None}
         with mock.patch.object(v, "V3_REPAIR_LIMIT", (0, 0)):
             report = self.check(previous=previous)
-        self.assertEqual(report.fatal, [])
-        self.assertIn("異常のある店が多すぎます", report.held["jankara"])
-        self.assertEqual(self.hold(), report.held)
+        self.assertEqual((report.fatal, report.held), ([], {}))
+        self.assertEqual(self.hold(), {})
+        self.assertTrue(any(m.startswith("v3/jankara: 異常のある店が多すぎます") for m in report.alerts), report.alerts)
+        self.assertEqual(self.row("jankara", 4)["reason"], "implausible")
 
     def converter_error(self, row):
         # writeLines（lib.mjs）が変換の時点で置き換えた行の形
@@ -220,24 +230,32 @@ class ValidateV3Tests(unittest.TestCase):
 
     def test_rows_replaced_by_the_converter_count_toward_the_limit(self):
         # M1SILENT-01: 変換が書く時点で conversion_error にした店も「異常な店が多すぎる」に数える
+        # P2 (a): 数えて知らせるが、前回の項目は残さない（新しい本体の不明の店は不明のまま配る）
         self.edit("bigecho", "be-example", self.converter_error)
-        self.assertEqual(self.check().held, {}, "上限以下なら残さない")
+        self.assertFalse(any("異常のある店が多すぎます" in m for m in self.check().alerts), "上限以下なら知らせない")
         with mock.patch.object(v, "V3_REPAIR_LIMIT", (0, 0)):
             report = self.check()
-        self.assertEqual(report.fatal, [])
-        self.assertIn("異常のある店が多すぎます（1 / 2 店", report.held["bigecho"])
-        self.assertIn("変換が conversion_error にした店 1", report.held["bigecho"])
+        self.assertEqual((report.fatal, report.held), ([], {}))
+        alert = next(m for m in report.alerts if m.startswith("v3/bigecho: 異常のある店が多すぎます"))
+        self.assertIn("異常のある店が多すぎます（1 / 2 店", alert)
+        self.assertIn("変換が conversion_error にした店 1", alert)
         # この検査が書いた行（detail が validate_data: で始まる）は、変換の置き換えに数えない
         self.edit("bigecho", "be-example", lambda row: row.update(detail="validate_data: 不自然な金額"))
         with mock.patch.object(v, "V3_REPAIR_LIMIT", (0, 0)):
-            self.assertEqual(self.check().held, {})
+            self.assertFalse(any("異常のある店が多すぎます" in m for m in self.check().alerts))
 
     def test_sudden_drop_of_optional_rows_holds_only_that_chain(self):
-        previous = {"manifest": {"files": {"kan": {"count": 40}}}, "body": lambda name: None}
+        # P2 (b): 行の数の急な減り（店が一覧から消えた）は、新しい本体を信用できないので前回の項目を残す
+        checked = 1_795_420_200  # 2026-11-23 日本時間（TODAY の 7 日前）
+        previous = {"manifest": {"files": {"kan": {"count": 40, "checked_at": checked}}}, "body": lambda name: None}
         report = self.check(previous=previous)
         self.assertEqual(report.fatal, [])
         self.assertIn("行の数が急に減りました（40 → 1）", report.held["kan"])
         self.assertEqual(self.hold(), {"kan": report.held["kan"]})
+        kept = next(m for m in report.deferred if m.startswith("v3/kan: 行の数が急に減りました"))
+        self.assertIn("前回の項目を残します。残す項目は 7 日前に確かめたもので、この間に出た告知・料金の変更は反映されていません",
+                      kept)
+        self.assertIn("14 日で古いと判定", kept)
         # 次の回に異常が無ければ hold.json は空に書き直す（前の回の名前を残さない）
         self.check()
         self.assertEqual(self.hold(), {})
@@ -285,27 +303,99 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertFalse(any(m.startswith("v3/jankara:") for m in report.deferred), report.deferred)
         self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") and "期間・告知" in m
                             and "新しい本体" in m for m in report.alerts), report.alerts)
+        # POLICY-04: 主な理由が期間・告知のときは「崩れています」と書かない
+        self.assertFalse(any("崩れ" in m for m in report.alerts if m.startswith("v3/jankara:")), report.alerts)
 
-    def test_required_chain_collapsed_by_broken_rows_keeps_the_previous_entry(self):
-        # P2 (b): 2 回目以降で、ジャンカラの全店が壊れ（conversion_error）で不明になったら、前回の項目を残す（partial）
+    def test_required_chain_collapsed_by_broken_rows_publishes_the_new_body(self):
+        # P2 (a)・POLICY-01・IREPLAY-04: 2 回目以降で、ジャンカラの全店が壊れ（conversion_error）で不明になっても、
+        # 前回の項目は残さない。新しい告知の書き方で変換が店ごとに落ちたときに、前回の通常料金を出し続けないため。
+        # 新しい本体（不明の店）を公開し、主な理由を「壊れ」と書いて知らせる（partial）
         previous = {"manifest": {"files": {"jankara": {"count": 2}}}, "body": lambda name: None}
         for ident in (4, 9999):
             self.blank("jankara", ident, "conversion_error")
         report = self.check(previous=previous)
-        self.assertEqual(report.fatal, [])
-        self.assertIn("金額のある店がありません", report.held["jankara"])
-        self.assertEqual(self.hold(), {"jankara": report.held["jankara"]})
-        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") and "壊れ" in m for m in report.deferred),
-                        report.deferred)
+        self.assertEqual((report.fatal, report.held, report.deferred), ([], {}, []))
+        self.assertEqual(self.hold(), {})
+        alert = next(m for m in report.alerts if m.startswith("v3/jankara: 金額のある店がありません"))
+        self.assertIn("主な理由は壊れによる不明", alert)
+        self.assertIn("新しい本体", alert)
 
-    def test_whole_optional_chain_without_prices_is_held_or_left_out(self):
-        # P2 (c): 任意の名前も同じ。壊れ（unreadable）なら前回の項目を残す（前回が無ければ publish_v3 が載せない）
+    def test_conversion_errors_over_the_limit_mixed_with_period_unknown_publish_the_new_body(self):
+        # IREPLAY-04: conversion_error が上限を超え、残りが期間・告知の不明でも、前回の項目を残さない
+        previous = {"manifest": {"files": {"jankara": {"count": 2}}}, "body": lambda name: None}
+        self.blank("jankara", 4, "conversion_error")
+        self.blank("jankara", 9999, "period_undatable")
+        with mock.patch.object(v, "V3_REPAIR_LIMIT", (0, 0)):
+            report = self.check(previous=previous)
+        self.assertEqual((report.fatal, report.held), ([], {}))
+        self.assertTrue(any(m.startswith("v3/jankara: 異常のある店が多すぎます") for m in report.alerts), report.alerts)
+        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") for m in report.alerts), report.alerts)
+
+    def write_body(self, name: str, template: str, priced: list, unknown: dict) -> None:
+        """name の本体を作る。priced の id は例の template の店の写し、unknown は {id: 理由}。id の順に並べる。"""
+        header, rows = read_rows(EXAMPLES / f"{name}.jsonl")
+        sample = next(row for row in rows if row["id"] == template)
+        made = [{**sample, "id": ident} for ident in priced]
+        made += [{"id": ident, "status": "unknown", "reason": reason, "detail": f"試験: {reason}"}
+                 for ident, reason in unknown.items()]
+        write_rows(self.build / f"{name}.jsonl", header, sorted(made, key=lambda row: row["id"]))
+
+    def test_chain_with_many_unknown_shops_falling_into_period_notices_publishes_the_new_body(self):
+        # POLICY-01: もともと不明の店が多いチェーン（まねきねこ: unreadable・not_collected が半分を超える）で、金額のある店が
+        # 特別期間の告知で期間・告知の不明に変わったら、前回の項目を残さず新しい本体を公開する。知らせの主な理由は、
+        # 前回金額のあった店の今の理由で書く（もともと不明の店で「壊れ」と書かない）
+        priced = [f"mn-{i:03d}" for i in range(12)]
+        broken = {f"mn-{i:03d}": ("unreadable" if i % 2 else "not_collected") for i in range(100, 130)}
+        self.write_body("maneki", "mn-example", priced, broken)
+        before = SimpleNamespace(rows=read_rows(self.build / "maneki.jsonl")[1])
+        (self.root / "dist").mkdir()
+        (self.root / "dist" / "manifest.json").write_text(json.dumps(
+            {"schema_version": 2, "files": {"maneki": {"count": 12}}}), encoding="utf-8")
+        self.write_body("maneki", "mn-example", [], {**{ident: "notice_unclear" for ident in priced}, **broken})
+        previous = {"manifest": {"files": {"maneki": {"count": 42}}},
+                    "body": lambda name: before if name == "maneki" else None}
+        report = self.check(previous=previous)
+        self.assertEqual((report.fatal, report.held, report.deferred), ([], {}, []))
+        self.assertEqual(self.hold(), {})
+        collapse = next(m for m in report.alerts if m.startswith("v3/maneki: 金額のある店がありません"))
+        self.assertIn("主な理由は期間・告知による不明（前回金額のあった店のうち今回金額の無い 12 店", collapse)
+        self.assertNotIn("崩れ", collapse)
+        swing = next(m for m in report.alerts if m.startswith("v3/maneki: 金額のある店の数が前回の公開から大きく変わりました"))
+        self.assertIn("（12 → 0）", swing)
+        self.assertIn("notice_unclear 12", swing)
+
+    def test_priced_shops_falling_into_unreadable_in_a_chain_with_many_period_no_table_are_alerted(self):
+        # IREPLAY-02: 決まった理由（period_no_table）の店が v2 の半分を超えるチェーン（ビッグエコー）で、金額のある店が全部
+        # unreadable に落ちた回。方針 P2 (a) により新しい本体（不明の店）を公開するが、金額のある店の数の変化として、
+        # 前回金額のあった店の今の理由（unreadable）を書いて知らせる（partial）
+        priced = [f"be-{i:03d}" for i in range(12)]
+        no_table = {f"be-{i:03d}": "period_no_table" for i in range(100, 120)}
+        self.write_body("bigecho", "be-example", priced, no_table)
+        before = SimpleNamespace(rows=read_rows(self.build / "bigecho.jsonl")[1])
+        self.write_body("bigecho", "be-example", [], {**{ident: "unreadable" for ident in priced}, **no_table})
+        (self.root / "dist").mkdir()
+        (self.root / "dist" / "manifest.json").write_text(json.dumps(
+            {"schema_version": 2, "files": {"bigecho": {"count": 12}}}), encoding="utf-8")
+        previous = {"manifest": {"files": {"bigecho": {"count": 32}}},
+                    "body": lambda name: before if name == "bigecho" else None}
+        report = self.check(previous=previous)
+        self.assertEqual((report.fatal, report.held), ([], {}))
+        self.assertFalse(any(m.startswith("v3/bigecho: 金額のある店が") and "v2" in m for m in report.alerts),
+                         "決まった理由の店が多いので、v2 との比べでは崩れに当たらない")
+        swing = next(m for m in report.alerts if m.startswith("v3/bigecho: 金額のある店の数が前回の公開から大きく変わりました"))
+        self.assertIn("（12 → 0）", swing)
+        self.assertIn("主な理由は壊れによる不明", swing)
+        self.assertIn("unreadable 12", swing)
+
+    def test_whole_optional_chain_without_prices_is_published_and_alerted(self):
+        # P2 (a): 任意の名前も同じ。壊れ（unreadable）でも、前回が有っても無くても新しい本体を公開して知らせる
         self.blank("kan", "kan-example", "unreadable")
         for previous in (None, {"manifest": {"files": {"kan": {"count": 1}}}, "body": lambda name: None}):
             with self.subTest(previous=bool(previous)):
                 report = self.check(previous=previous)
-                self.assertEqual(report.fatal, [])
-                self.assertIn("金額のある店がありません", report.held["kan"])
+                self.assertEqual((report.fatal, report.held), ([], {}))
+                self.assertTrue(any(m.startswith("v3/kan: 金額のある店がありません") and "主な理由は壊れ" in m
+                                    for m in report.alerts), report.alerts)
 
     def test_optional_chain_collapsed_by_period_notices_publishes_the_new_body(self):
         # P2 (c): 任意の名前で期間・告知による不明が主な原因なら、前回が有っても無くても新しい本体を公開して知らせる
@@ -329,11 +419,13 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertNotIn("jankara", report.held)
         self.assertTrue(any(m.startswith("v3/jankara: 金額のある店が v2 の公開より大きく少ない（1 / v2 10 店）")
                             for m in report.alerts), report.alerts)
-        # 主な原因が壊れなら、前回の項目が無い必須の名前なので止める（今までの P2）
+        # P2 (c): 最初の公開で止めるのは、必須の名前に金額のある店が 0 のときだけ。主な理由が壊れでも、金額のある店が
+        # 1 店以上あれば公開して知らせる
         self.blank("jankara", 9999, "unreadable")
         report = self.check()
-        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店が v2 の公開より大きく少ない") for m in report.fatal),
-                        report.fatal)
+        self.assertEqual((report.fatal, report.held), ([], {}))
+        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店が v2 の公開より大きく少ない") and "主な理由は壊れ" in m
+                            for m in report.alerts), report.alerts)
 
     def test_main_cause_of_a_collapse_is_decided_by_half_of_the_shops_without_prices(self):
         def rows(**counts):
@@ -345,6 +437,15 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertEqual(v._v3_collapse_by_period(rows(not_collected=1, contact_only=1)), (False, 0, 2))
         self.assertEqual(v._v3_collapse_by_period(rows(priced=3)), (False, 0, 0))
         self.assertEqual(v.V3_PERIOD_UNKNOWN, frozenset({"period_undatable", "notice_unclear", "period_no_table"}))
+        # POLICY-01: 前回の本体があれば、前回金額のあった店だけで数える（もともと不明の店が多いチェーンで「壊れ」としない）
+        before = [{"id": i, "status": "priced"} for i in range(3)] + [
+            {"id": 10 + i, "status": "unknown", "reason": "unreadable"} for i in range(20)]
+        now = [{"id": i, "status": "unknown", "reason": "notice_unclear"} for i in range(3)] + before[3:]
+        self.assertEqual(v._v3_collapse_by_period(now), (False, 3, 23))
+        self.assertEqual(v._v3_collapse_by_period(now, before), (True, 3, 3))
+        self.assertIn("主な理由は期間・告知による不明", v._v3_collapse_cause(now, before))
+        self.assertNotIn("崩れ", v._v3_collapse_cause(now, before), "POLICY-04: 期間・告知のときに崩れと書かない")
+        self.assertIn("主な理由は壊れによる不明", v._v3_collapse_cause(now))
 
     def test_price_alerts_compare_with_v2_not_only_the_previous_day(self):
         rows = [{"status": "priced"}] * 3 + [{"status": "unknown", "reason": "unreadable"}] * 7
@@ -368,12 +469,12 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertTrue(any(m.startswith("v3/bigecho: 金額のある店が v2 の公開より大きく少ない（2 / v2 40 店）")
                             for m in report.alerts), report.alerts)
         self.assertEqual(report.held, {})
-        # 金額の無い店が壊れ（unreadable）なら、前回の項目を残す
+        # 金額の無い店が壊れ（unreadable）でも、前回の項目は残さず、主な理由を「壊れ」と書いて知らせる（P2 (a)）
         self.blank("bigecho", "be-example2", "unreadable")
         report = self.check()
-        self.assertTrue(report.held["bigecho"].startswith("金額のある店が v2 の公開より大きく少ない（1 / v2 40 店）"),
-                        report.held)
-        self.assertNotIn("kan", report.held)
+        self.assertEqual(report.held, {})
+        self.assertTrue(any(m.startswith("v3/bigecho: 金額のある店が v2 の公開より大きく少ない（1 / v2 40 店）")
+                            and "主な理由は壊れによる不明" in m for m in report.alerts), report.alerts)
 
     def write_policies(self, rules: dict, holidays_expires="2027-06-30"):
         path = self.root / "data" / "v3" / "policies.json"
@@ -411,6 +512,20 @@ class ValidateV3Tests(unittest.TestCase):
             self.assertEqual(v.main(), 0)
         lines = [call.args[0] for call in printed.call_args_list]
         self.assertIn("::error::v3/jankara: 金額のある店がありません", lines)
+
+    def test_cli_escapes_newlines_in_annotations(self):
+        # IREPLAY-05: ::error:: の文の改行（変換の失敗の stack trace など）は %0A に書き換え、注記の外にこぼさない
+        report = v.V3Report()
+        report.deferred.append("v3/kan: 変換に失敗\n    at main (file:///x.mjs:1:1)")
+        report.alerts.append("100% の店")
+        with mock.patch.object(v, "run_v3_validation", return_value=report), \
+                mock.patch.object(sys, "argv", ["validate_data.py", "--stage", "v3", "--repair"]), \
+                mock.patch("builtins.print") as printed:
+            self.assertEqual(v.main(), 0)
+        lines = [call.args[0] for call in printed.call_args_list]
+        self.assertIn("::error::v3/kan: 変換に失敗%0A    at main (file:///x.mjs:1:1)", lines)
+        self.assertIn("::error::100%25 の店", lines)
+        self.assertFalse(any("\n" in line for line in lines), lines)
 
     def test_broken_body_is_left_to_publish_v3_which_keeps_the_previous_entry(self):
         (self.build / "kan.jsonl").write_text('{"format":3,"id_type":"str","kind":"prices","name":"maneki","schema":1}\n',
@@ -546,6 +661,10 @@ class MonitorV3Tests(unittest.TestCase):
     def issues(self):
         return monitor.inspect_v3(self.dist, NOW)
 
+    def notices(self) -> tuple[list, list]:
+        notices: list = []
+        return monitor.inspect_v3(self.dist, NOW, notices=notices), notices
+
     def test_healthy_v3_is_accepted(self):
         self.assertEqual(self.issues(), [])
 
@@ -624,31 +743,78 @@ class MonitorV3Tests(unittest.TestCase):
         self.manifest["files"][name].update(sha256=body.sha256, size=body.size, xz=len(data), count=body.count)
         self.save()
 
-    def test_published_chain_without_prices_is_reported(self):
-        # M1SILENT-01: 配っている本体が金額なしに崩れていたら、前日と比べずに知らせる
+    def test_published_chain_without_prices_is_a_notice_not_a_failure(self):
+        # M1SILENT-01・POLICY-02: 配っている本体が金額なしに崩れていたら、前日と比べずに知らせる。ただし検査が意図して
+        # 公開した本体（P2 (a)。特別期間の間ずっと続きうる）なので、失敗（issues）にはせず知らせ（notices）にする
         self.replace_body("jankara", lambda rows: [{"id": row["id"], "status": "unknown", "reason": "period_undatable"}
                                                    for row in rows])
-        issues = self.issues()
-        self.assertTrue(any(i.startswith("v3/jankara: 金額のある店がありません") for i in issues), issues)
-        self.assertEqual(len(issues), 1, issues)
+        issues, notices = self.notices()
+        self.assertEqual(issues, [])
+        self.assertTrue(any(i.startswith("v3/jankara: 金額のある店がありません") for i in notices), notices)
+        self.assertFalse(any("崩れています" in i for i in notices), notices)
+        self.assertEqual(self.issues(), [], "notices を渡さなければ何も返さない")
 
-    def test_published_chain_far_below_v2_is_reported(self):
+    def test_published_chain_far_below_v2_is_a_notice(self):
         files = {"jankara": {"checked_at": NOW - 3600, "count": 2}, "bigecho": {"checked_at": NOW - 3600, "count": 40}}
         (self.dist / "manifest.json").write_text(json.dumps({"schema_version": 2, "files": files}), encoding="utf-8")
-        issues = self.issues()
-        self.assertEqual([i for i in issues if not i.startswith("v3/bigecho: 金額のある店が v2 の公開より大きく少ない")], [],
-                         issues)
-        self.assertEqual(len(issues), 1, issues)
+        issues, notices = self.notices()
+        self.assertEqual(issues, [])
+        self.assertEqual(len(notices), 1, notices)
+        self.assertTrue(notices[0].startswith("v3/bigecho: 金額のある店が v2 の公開より大きく少ない"), notices)
 
-    def test_published_chain_with_many_converter_errors_is_reported(self):
-        # M1SILENT-01: 変換が conversion_error にした店が多すぎる本体は、期間の理由の店が多くても見逃さない
+    def test_published_chain_with_many_converter_errors_is_a_notice(self):
+        # M1SILENT-01: 変換が conversion_error にした店が多すぎる本体は、期間の理由の店が多くても見逃さない（知らせ）
         self.replace_body("bigecho", lambda rows: [{"id": row["id"], "status": "unknown", "reason": "conversion_error",
                                                     "detail": "x"} for row in rows])
         with mock.patch.object(monitor, "V3_REPAIR_LIMIT", (1, 0)):
-            issues = self.issues()
-        self.assertTrue(any(i.startswith("v3/bigecho: 変換が conversion_error にした店が多すぎます（2 / 2 店") for i in issues),
-                        issues)
-        self.assertFalse(any("conversion_error にした店が多すぎます" in i for i in self.issues()), "上限（10 店）以下なら言わない")
+            issues, notices = self.notices()
+        self.assertEqual(issues, [])
+        self.assertTrue(any(i.startswith("v3/bigecho: 変換が conversion_error にした店が多すぎます（2 / 2 店") for i in notices),
+                        notices)
+        self.assertFalse(any("conversion_error にした店が多すぎます" in i for i in self.notices()[1]),
+                         "上限（10 店）以下なら言わない")
+
+    def test_previous_entry_kept_for_days_is_a_failure(self):
+        # POLICY-02: 新しい本体が何日も作れず、publish_v3 が前回の項目を残し続けている（checked_at が進まない）のは失敗
+        self.manifest["files"]["jankara"]["checked_at"] = NOW - 4 * 86400  # v2 の jankara は NOW - 3600
+        self.manifest["files"]["maneki"]["checked_at"] = NOW - 4 * 86400   # v2 に無い名前は今と比べる
+        self.manifest["files"]["kan"]["checked_at"] = NOW - 30 * 86400     # 館は変わったときだけ読むので比べない
+        self.save()
+        issues = self.issues()
+        self.assertTrue(any(i.startswith("v3/jankara: 確認日時") and "v2 の確認" in i and "前回の項目を残し続けて" in i
+                            for i in issues), issues)
+        self.assertTrue(any(i.startswith("v3/maneki: 確認日時") for i in issues), issues)
+        self.assertFalse(any(i.startswith("v3/kan:") for i in issues), issues)
+        self.assertEqual(len(issues), 2, issues)
+        self.manifest["files"]["jankara"]["checked_at"] = NOW - 3600 - 71 * 3600  # 72 時間以内ならまだ
+        self.manifest["files"]["maneki"]["checked_at"] = NOW - 7200
+        self.save()
+        self.assertEqual(self.issues(), [])
+        self.write_v2(NOW - 10 * 86400)  # v2 も止まっているなら、v2 の検査（inspect）が知らせる。v3 は v2 と比べて遅れていない
+        self.manifest["files"]["jankara"]["checked_at"] = NOW - 10 * 86400
+        self.save()
+        self.assertFalse(any(i.startswith("v3/jankara: 確認日時") for i in self.issues()), self.issues())
+
+    def test_main_prints_notices_as_warnings_and_passes(self):
+        # POLICY-02: 知らせだけなら終了コード 0（freshness を失敗にしない）。v2 の異常と v3 の異常は分けて数える
+        self.replace_body("jankara", lambda rows: [{"id": row["id"], "status": "unknown", "reason": "period_undatable"}
+                                                   for row in rows])
+        with mock.patch.object(monitor, "inspect", return_value=[]), \
+                mock.patch.object(monitor.time, "time", return_value=NOW), \
+                mock.patch.object(sys, "argv", ["monitor_freshness.py", "--dist", str(self.dist)]), \
+                mock.patch("builtins.print") as printed:
+            self.assertEqual(monitor.main(), 0)
+        lines = [str(call.args[0]) for call in printed.call_args_list]
+        self.assertTrue(any(line.startswith("::warning::v3 の知らせ") and "金額のある店がありません" in line for line in lines),
+                        lines)
+        self.assertFalse(any(line.startswith("::error::") for line in lines), lines)
+        with mock.patch.object(monitor, "inspect", return_value=["jankara: 最終正常確認が80.0時間前（上限72時間）"]), \
+                mock.patch.object(monitor.time, "time", return_value=NOW), \
+                mock.patch.object(sys, "argv", ["monitor_freshness.py", "--dist", str(self.dist)]), \
+                mock.patch("builtins.print") as printed:
+            self.assertEqual(monitor.main(), 1)
+        lines = [str(call.args[0]) for call in printed.call_args_list]
+        self.assertIn("::error::配信の異常: v2 1 件・v3 0 件", lines)
 
     def add_jankara_delta(self) -> tuple[str, dict]:
         """jankara を次の版にし、前の版からの差分を d に載せる。(差分のパス, 項目)。"""
@@ -701,6 +867,7 @@ class MonitorV3Tests(unittest.TestCase):
             self.assertEqual(monitor.main(), 1)
 
 
+@unittest.skipUnless((ROOT / ".github").is_dir(), "ワークフローの写しが要ります（毎日の関門の写しには無い）")
 class WorkflowTextTests(unittest.TestCase):
     def test_push_data_publishes_v3_after_v2_and_keeps_v2_tests_apart(self):
         # PIPE-02: v2 を commit・push してから v3 を作る（v3 が止まっても殺されても v2 は公開済み）
@@ -884,6 +1051,7 @@ if sys.argv[0].endswith("publish_v3.py"):
 
 
 @unittest.skipUnless(BASH and GIT and NODE, "bash・git・node が要ります")
+@unittest.skipIf(os.environ.get("V3_GATE"), "push_data.sh 自身を動かす遅い試験は、毎日の関門（V3_GATE）では流さない（data-safety で流す）")
 class PushDataRunTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -899,7 +1067,17 @@ class PushDataRunTests(unittest.TestCase):
             "scripts/v3/publish_v3.py": STUB_PY,
             "scripts/convert.mjs": "",
             "scripts/v3/convert_v3.mjs": ("process.exitCode = { fail: 1, partial: 2 }[process.env.STUB_V3_CONVERT] ?? 0;\n"
-                                          "if (process.env.STUB_V3_CONVERT === 'hang') setInterval(() => {}, 1000);\n"),
+                                          "if (process.env.STUB_V3_CONVERT === 'hang') setInterval(() => {}, 1000);\n"
+                                          # v3 の段（bash -c build_v3）がほかから殺された回（メモリ不足の SIGKILL など）
+                                          "if (process.env.STUB_V3_CONVERT === 'kill') process.kill(process.ppid, 'SIGKILL');\n"
+                                          "if (process.env.STUB_V3_CONVERT === 'term') process.kill(process.ppid, 'SIGTERM');\n"),
+            # python の固定データの試験（関門。POLICY-07）。写し（実データの無い所）で、V3_GATE を付けて流れることを確かめる
+            "tests/test_v3_stub.py": ("import os, pathlib, unittest\n"
+                                      "class T(unittest.TestCase):\n"
+                                      "    def test_gate(self):\n"
+                                      "        self.assertEqual(os.environ.get('V3_GATE'), '1')\n"
+                                      "        self.assertFalse(pathlib.Path('source').exists(), '実データの無い写しで流す')\n"
+                                      "        self.assertNotEqual(os.environ.get('STUB_V3_PYTEST'), 'fail')\n"),
             "tests/a.test.mjs": "import test from 'node:test';\ntest('v2', () => {});\n",
             # 固定データの試験（関門）と、実データ（source/）が無ければ飛ばす試験（知らせるだけ）。P1
             "tests/v3_a.test.mjs": ("import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
@@ -994,6 +1172,39 @@ class PushDataRunTests(unittest.TestCase):
                 self.assertEqual(self.state(), "v3=partial")
                 self.assertEqual(self.reasons(), reason)
         self.assertIn("::warning::v3: 実データ", self.run_push(STUB_V3_REAL="fail").stdout)
+
+    def test_fixed_python_tests_are_part_of_the_gate(self):
+        # POLICY-07: validate・publish_v3 の回帰を捕まえる python の v3 の試験も、写しで流して関門にする
+        proc = self.run_push(STUB_V3_PYTEST="fail")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("::error::v3: 固定データの試験（python）に通りません", proc.stdout)
+        self.assertEqual(self.state(), "v3=failed")
+        self.assertEqual(self.reasons(), "固定データの試験")
+        self.git("fetch", "-q", "origin")
+        self.assertEqual(self.published("dist/manifest.json"), self.v2, "v2 は公開済み")
+        self.assertEqual(self.published("dist/v3/manifest.json"), "v3 old\n")
+
+    @unittest.skipIf(sys.platform == "win32", "process.kill の SIGKILL・SIGTERM を親の bash に送れるのは POSIX だけ")
+    def test_unexpected_exit_of_the_v3_stage_is_reported_with_a_reason(self):
+        # POLICY-06: 想定外の終了コードでも v3_reasons を書く。時間の上限の前の 137 は「時間の上限」としない
+        for mode, reason in (("kill", "強制終了（終了コード 137）"), ("term", "想定外の終了（終了コード 143）")):
+            with self.subTest(mode=mode):
+                self.output.unlink(missing_ok=True)
+                proc = self.run_push(STUB_V3_CONVERT=mode)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(self.state(), "v3=failed")
+                self.assertEqual(self.reasons(), reason)
+                self.assertNotIn("時間の上限", proc.stdout)
+                self.git("fetch", "-q", "origin")
+                self.assertEqual(self.published("dist/v3/manifest.json"), "v3 old\n")
+
+    def test_exit_codes_of_the_v3_stage_all_have_a_reason(self):
+        # POLICY-06: 終了コードの分け方（文で確かめる。上の試験は POSIX でしか動かない）
+        text = (ROOT / "scripts" / "push_data.sh").read_text(encoding="utf-8")
+        loop = text.split('timeout -k 30 "$left" bash -c build_v3', 1)[1].split("esac", 1)[0]
+        self.assertIn('if [ "$code" = 137 ] && [ "$SECONDS" -ge "$deadline" ]; then code=124; fi', loop)
+        self.assertIn('v3_reason "強制終了（終了コード 137）"', loop)
+        self.assertIn('v3_reason "想定外の終了（終了コード $code）"', loop)
 
     def test_fixed_data_tests_run_without_real_data(self):
         # P1: 固定データの試験は実データの無い写しで流す。実データの試験はそこでは飛ばされ、作業場でだけ流れる

@@ -121,33 +121,65 @@ const RESUME_SENTENCE = /\d{1,2}月\d{1,2}日.*通常料金/;
 
 // 日付を含む文（「12月24日」「12/24」「12月の金土日」）。料金・告知の語が無くても捨てない（CONV2-01）
 const DATED = /\d{1,2}月|\d{1,2}\/\d{1,2}/;
-// 料金・告知の語の無い日付つきの文で、その日の料金・プランが通常と同じか決まらない日の名前（期間の label になる）
+// 料金・告知の語の無い日付つきの文で、その日の料金・プランが通常と同じか決まらない日の名前（期間の label になる）。
+// この名前の日は、期間タブの表にかかわらず "?"（休止中のプラン・短い営業時間は表から読めない。STABLE-01）
 const DATED_NAME = '告知のある日';
-// 「※1月4日以降は通常営業となります。」: 日付はあるが、通常に戻る日を言うだけで特別な日を作らない（RESUME_SENTENCE と同じ扱い）
-const RESUME_PLAIN = /^※?\d{1,2}月\d{1,2}日(?:\([月火水木金土日祝]\))?(?:以降|から)は?通常(?:営業|どおり|通り)/;
+// 曜日の括弧（「(木)」「（土・日）」）
+const WEEKDAY_PAREN = /[(（][月火水木金土日祝・]+[)）]/g;
+// 「※1月4日以降は通常営業となります。」「1/4より通常営業」: 日付はあるが、通常に戻る日を言うだけで特別な日を作らない。
+// 前置きに数字が無く、日付がその 1 つだけの文に限る（「12月31日は22時閉店、1月4日以降は通常営業」を読み捨てない。STABLE-04）
+const RESUME_PLAIN = /^[^\d]*(?:\d{1,2}月\d{1,2}日|\d{1,2}\/\d{1,2})(?:以降|から|より)は?通常(?:営業|どおり|通り|料金)[^\d]*$/;
+const dateTokens = (text) => (text.match(/\d{1,2}月|\d{1,2}\/\d{1,2}/g) ?? []).length;
 
-// 料金・告知の語の無い日付つきの文（「12月24日・25日はフリータイムのご利用を休止いたします。」「12月31日（木）は22:00閉店となります。」）
-// → {name, items}。読める型: 「<日付>(、<日付>)*は…」。日付は「M月D日」「D日」（前の月）「M月D日～(N月)E日」「M/D」「M/D～(N/)E」
-// 「N月の<曜日>」。曜日の括弧（「（木）」）は除く。型に当たらなければ null（呼び出し側が店を unknown にする。推測しない）
+// 通常に戻る日だけを言う文（期間を作らない）。告知の語のある文は除く
+function isResumeSentence(text) {
+  const t = text.replace(/^※+/, '').replace(WEEKDAY_PAREN, '');
+  if (ALERT_WORDS.test(t) || dateTokens(t) !== 1) return false;
+  return RESUME_SENTENCE.test(t) || RESUME_PLAIN.test(t);
+}
+
+// 日付の並び（文の頭か、数字も「年」も無い前置きの後）。項目は「M月D日」「D日」（前の月）「M月D日～(N月)E日」「M/D」「M/D～(N/)E」
+// 「D」（前が M/D のとき）「N月の<曜日>」。区切りは「・」「、」「および」
+const DATE_ITEM = String.raw`(?:\d{1,2}月の(?:[月火水木金土日]・?)+(?:曜日)?|(?:\d{1,2}月)?\d{1,2}日(?:[~〜～ー−-](?:\d{1,2}月)?\d{1,2}日)?|\d{1,2}\/\d{1,2}(?:[~〜～ー−-](?:\d{1,2}\/)?\d{1,2})?|\d{1,2}(?![\d月日/]))`;
+const DATE_LIST = new RegExp(String.raw`^${DATE_ITEM}(?:(?:[、,，・]|および|及び)${DATE_ITEM})*`);
+
+// 料金・告知の語の無い日付つきの文（「12月24日・25日はフリータイムのご利用を休止いたします。」「12月31日（木）は22:00閉店となります。」
+// 「12月31日の営業時間は22:00まで」「12/24・25は…」「12月20日～1月5日の期間は…」「誠に勝手ながら、12月31日は…」）→ {name, items}。
+// 読める型: 「<前置き><日付の並び>(は|の<数字の無い語>は)<日付の無い残り>」。前置きは数字と「年」を含まない語（「来年」「2026年」は読まない）。
+// 曜日の括弧（「（木）」）は除く。型に当たらなければ null（呼び出し側が店を unknown にする。推測しない）。
+// 「12月24日頃は」「12月24日より」「12月下旬」・残りに別の日付のある文（「12月31日は…、1月1日は…」）は読まない
 export function parseDatedSentence(sentence) {
-  const text = compact(sentence).replace(/^※+/, '').replace(/[。.]+$/, '');
-  const at = text.indexOf('は');
-  if (at <= 0) return null;
-  const head = text.slice(0, at).replace(/[(（][月火水木金土日祝・]+[)）]/g, '');
+  const text = compact(sentence).replace(/^※+/, '').replace(/[。.]+$/, '').replace(WEEKDAY_PAREN, '');
+  const start = text.search(/\d/);
+  if (start < 0 || text.slice(0, start).includes('年')) return null;
+  const listMatch = DATE_LIST.exec(text.slice(start));
+  if (!listMatch) return null;
+  const after = text.slice(start + listMatch[0].length);
+  const link = /^(?:は|の[^\d]*?は)/.exec(after);
+  if (!link) return null;
+  if (/\d{1,2}月|\d{1,2}\/\d{1,2}|\d{1,2}日/.test(after.slice(link[0].length))) return null;
+  const head = listMatch[0];
   const items = [];
   let month = null;
+  let slash = false; // 前の項目が M/D の書き方か（「12/24・25」の 25 は前の月）
   const dateRe = /^(?:(\d{1,2})月)?(\d{1,2})日(?:[~〜～ー−-](?:(\d{1,2})月)?(\d{1,2})日)?$/;
   const slashRe = /^(\d{1,2})\/(\d{1,2})(?:[~〜～ー−-](?:(\d{1,2})\/)?(\d{1,2}))?$/;
+  const bareRe = /^()(\d{1,2})$/;
   for (const piece of head.split(/[、,，]|および|及び/)) {
     const week = /^(\d{1,2})月の((?:[月火水木金土日]・?)+)(?:曜日)?$/.exec(piece);
     if (week) {
       month = Number(week[1]);
+      slash = false;
       items.push({ type: 'weekdays', month, days: new Set([...week[2].replace(/・/g, '')].map((k) => KANJI_WEEK[k])) });
       continue;
     }
     for (const raw of piece.split('・')) {
-      const m = dateRe.exec(raw) ?? slashRe.exec(raw);
+      let m = dateRe.exec(raw);
+      if (m) slash = false;
+      else if ((m = slashRe.exec(raw))) slash = true;
+      else if (slash) m = bareRe.exec(raw);
       if (!m) return null;
+      if (m[1] === '') m[1] = undefined;
       if (m[1] !== undefined) month = Number(m[1]);
       if (month === null) return null;
       const m1 = month;
@@ -186,9 +218,9 @@ export function readSeasons(shop, readDate) {
     const text = compact(sentence);
     if (!text) continue;
     if (/^[、，,]|[、，,]$/.test(text)) throw new Problem('period_undatable', short(`告知の文が途中で切れている: ${sentence}`));
-    if (RESUME_SENTENCE.test(text) && !ALERT_WORDS.test(text)) continue;
+    if (isResumeSentence(text)) continue;
     if (ALERT_WORDS.test(text) || text.includes('料金')) sentences.push(sentence);
-    else if (DATED.test(text) && !RESUME_PLAIN.test(text)) dated.push(sentence);
+    else if (DATED.test(text)) dated.push(sentence);
   }
   if (!sentences.length && !dated.length) {
     if (alerts.length) throw new Problem('period_undatable', short(`告知の語 ${alerts.join('・')} があるが、告知の文が残っていない`));
@@ -200,7 +232,8 @@ export function readSeasons(shop, readDate) {
     const parsed = sentences.includes(sentence) ? parseNoticeSentence(sentence) : parseDatedSentence(sentence);
     const resolved = parsed && resolveNotice(parsed, readDate);
     if (!resolved) throw new Problem('period_undatable', short(`告知の日付を読めない: ${sentence}`));
-    for (const date of resolved.dates) if (!days.has(date)) days.set(date, parsed.name);
+    // 告知のある日（日付つきの文）の印は、同じ日の料金の名前より優先する（料金の名前で消すと、タブの表で確定にしてしまう。STABLE-01）
+    for (const date of resolved.dates) if (parsed.name === DATED_NAME || !days.has(date)) days.set(date, parsed.name);
     notices.push({ text: String(sentence).trim().replace(/(?:いたします|致します|します)?。?$/, ''), from: resolved.from, to: resolved.to });
   }
   for (const word of alerts) {
@@ -474,16 +507,20 @@ export function parseHours(text) {
 
 // 期間の中の年末年始など、注記の日の扱いを決めて期間に分ける。
 // tabs: [{from, to, label}]、tables: タブごとの表の番号か "?"、runs: 注記の日の連続（runsOf）。
-// 注記の無い期間の表（ref）と同じ表なら、注記の日は "?"。違う表ならその表を使う（06 §2）。ref が無ければ "?"
+// 料金の告知の日: 注記の無い期間の表（ref）と同じ表なら "?"。違う表ならその表を使う（06 §2）。ref が無ければ "?"。
+// 告知のある日（料金以外の日付つきの告知。name が DATED_NAME）: タブの表にかかわらず "?"（休止中のプラン・短い営業時間は
+// 表から読めない。SPEC 5.11。STABLE-01）
 export function splitTabs(tabs, tables, runs) {
   const overlaps = (tab, run) => (tab.to === null || run.from <= tab.to) && (tab.from === null || run.to >= tab.from);
   const reference = new Set(tabs.flatMap((tab, i) => (tables[i] !== '?' && !runs.some((run) => overlaps(tab, run)) ? [tables[i]] : [])));
   const pieces = [];
   tabs.forEach((tab, i) => {
     const table = tables[i];
-    const hit = runs.filter((run) => overlaps(tab, run));
+    // 表が ref と違うタブでは、料金の告知の日はタブの表のまま。告知のある日だけを切る
+    const special = reference.size && !reference.has(table);
+    const hit = runs.filter((run) => overlaps(tab, run) && (!special || run.name === DATED_NAME));
     const normal = (from, to) => ({ from, to, table, label: tab.label, ...(table === '?' ? { reason: 'period_unknown' } : {}) });
-    if (table === '?' || !hit.length || (reference.size && !reference.has(table))) {
+    if (table === '?' || !hit.length) {
       pieces.push(normal(tab.from, tab.to));
       return;
     }
@@ -597,7 +634,7 @@ export function readDateOf(shop, { updatedAt = null, today = null } = {}) {
   return today;
 }
 
-// 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ unreadable。
+// 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ conversion_error。
 // 想定外の例外（元データの形の崩れなど）は、その店だけ conversion_error にする（1 店のせいで必須の jankara 全体を落とさない。CONVA-07）
 // today は変換する日。店を読んだ日が分からない（checked_at も updatedAt も無い）ときだけ使う
 export function convertShop(shop, { today, updatedAt = null }) {
@@ -610,8 +647,9 @@ export function convertShop(shop, { today, updatedAt = null }) {
     if (error instanceof Problem) return unknownRow(shop, error.reason, error.detail);
     return unknownRow(shop, 'conversion_error', `${error?.name ?? 'Error'}: ${error?.message ?? error}`);
   }
+  // 検査に通らない行は変換の誤り（SPEC 2.4・5.9・11 章。writeLines が置き換えるのと同じ理由）
   const errors = validateRow(row, { name: 'jankara', idType: 'int' });
-  if (errors.length) return unknownRow(shop, 'unreadable', `検査に通らない: ${errors[0]}`);
+  if (errors.length) return unknownRow(shop, 'conversion_error', `検査に通らない: ${errors[0]}`);
   return row;
 }
 

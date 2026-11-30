@@ -58,14 +58,17 @@ jobs:
         run: node --test tests/*.test.mjs
 
       # 毎日の v3 の関門（push_data.sh）と同じ: 実データ（source/・build/・dist/・chains.json）を含まない写しで
-      # v3 の試験を流す。実データが無いと飛ばす試験はここでは飛ばされ、残りの固定データの試験が通ることを確かめる
-      # （schema/v3/SPEC.md 2.4 の P1）
+      # v3 の試験（node と python。python は V3_GATE で push_data.sh 自身を動かす遅い試験を飛ばす）を流す。実データが
+      # 無いと飛ばす試験はここでは飛ばされ、残りの固定データの試験が通ることを確かめる（schema/v3/SPEC.md 2.4 の P1）
       - name: v3 fixed-data tests (without real data)
+        env:
+          JANKARA_TESTING: '1'
         run: |
           sandbox=$(mktemp -d)
           cp -R scripts tests schema data "$sandbox"/
           cd "$sandbox"
-          node --test --test-timeout=120000 tests/v3_*.test.mjs
+          V3_GATE=1 node --test --test-timeout=120000 tests/v3_*.test.mjs
+          V3_GATE=1 python -m unittest discover -s tests -p "test_v3_*.py"
 
       - name: Validate source and published data against main
         run: |

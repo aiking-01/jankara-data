@@ -743,46 +743,106 @@ class FreshnessTest(PublishTestCase):
 
 
 class CollapseTest(PublishTestCase):
-    """P2（SPEC 2.4）: 2 回目以降の公開でジャンカラが全店不明に崩れた回。検査（validate_data --stage v3 --repair）と
-    publish_v3 を続けて動かし、崩れの主な原因で前回の項目を残すか・新しい本体を公開するかが分かれることを確かめる。"""
+    """P2（SPEC 2.4）: 2 回目以降の公開で料金の本体が金額なしに崩れた回。検査（validate_data --stage v3 --repair）と
+    publish_v3 を続けて動かす。本体が作れて形の検査に通った名前は、崩れの原因が何でも新しい本体を公開する（前回の通常料金を
+    出し続けない）。前回の項目を残すのは、新しい本体が作れなかった名前だけ。"""
 
-    def collapse(self, reason):
+    def validate(self, previous_manifest=None):
         import validate_data  # noqa: E402  scripts/validate_data.py
-        first = self.assertPublished(self.fx.publish())
-        header, rows = read_lines(self.fx.build / "jankara.jsonl")
-        rows = [{**{key: row[key] for key in validate_data.V3_INFO_FIELDS if key in row},
-                 "id": row["id"], "status": "unknown", "reason": reason, "detail": f"試験: {reason}"} for row in rows]
-        write_lines(self.fx.build / "jankara.jsonl", header, rows)
 
         def body(name):
-            entry = first["files"][name]
+            entry = previous_manifest["files"][name]
             return v3.load((self.fx.out / publish_v3.file_path(name, entry["seq"])).read_bytes(), name,
                            sha256=entry["sha256"], size=entry["size"])
-        report = validate_data.run_v3_validation("HEAD", datetime(2026, 11, 30).date(), repair=True, root=self.fx.root,
-                                                 previous={"manifest": first, "body": body})
+        previous = {"manifest": previous_manifest, "body": body} if previous_manifest else None
+        return validate_data.run_v3_validation("HEAD", datetime(2026, 11, 30).date(), repair=True, root=self.fx.root,
+                                               previous=previous)
+
+    def blank_all(self, name, reason, ids=None):
+        import validate_data  # noqa: E402
+        header, rows = read_lines(self.fx.build / f"{name}.jsonl")
+        rows = [{**{key: row[key] for key in validate_data.V3_INFO_FIELDS if key in row},
+                 "id": row["id"], "status": "unknown", "reason": reason, "detail": f"試験: {reason}"}
+                if ids is None or row["id"] in ids else row for row in rows]
+        write_lines(self.fx.build / f"{name}.jsonl", header, rows)
+
+    def collapse(self, reason):
+        first = self.assertPublished(self.fx.publish())
+        self.blank_all("jankara", reason)
+        report = self.validate(first)
         self.assertEqual(report.fatal, [])
         result = self.fx.publish(NOW + 60)
         return first["files"]["jankara"], self.assertPublished(result), report, result
 
+    def published_rows(self, manifest, name):
+        entry = manifest["files"][name]
+        return v3.load((self.fx.out / publish_v3.file_path(name, entry["seq"])).read_bytes(), name).rows
+
     def test_collapse_by_period_notices_publishes_the_new_body(self):
-        # (a) 全店 period_undatable: 新しい本体（不明の店）を公開し、前回の金額は残らない。検査が知らせる（partial）
+        # (1) 全店 period_undatable: 新しい本体（不明の店）を公開し、前回の金額は残らない。検査が知らせる（partial）
         old, manifest, report, result = self.collapse("period_undatable")
         entry = manifest["files"]["jankara"]
         self.assertEqual(entry["seq"], NOW + 60)
         self.assertNotEqual(entry["sha256"], old["sha256"])
         self.assertEqual(result.kept, [])
-        path = self.fx.out / publish_v3.file_path("jankara", entry["seq"])
-        rows = v3.load(path.read_bytes(), "jankara").rows
+        rows = self.published_rows(manifest, "jankara")
         self.assertEqual({(row["status"], row["reason"]) for row in rows}, {("unknown", "period_undatable")})
         self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") for m in report.alerts), report.alerts)
 
-    def test_collapse_by_broken_rows_keeps_the_previous_entry(self):
-        # (b) 全店 conversion_error: 前回の項目（金額のある本体）を残す。publish_v3 が ::error:: で知らせる（partial）
+    def test_collapse_by_broken_rows_publishes_the_new_body_without_the_previous_prices(self):
+        # (2) 全店 conversion_error（新しい告知の書き方で変換が店ごとに落ちた回など）: 前回の項目に差し替えない。
+        # 新しい本体（不明の店）を公開し、前回の金額は残らない。検査が「主な理由は壊れ」と知らせる（partial）
         old, manifest, report, result = self.collapse("conversion_error")
-        self.assertEqual(manifest["files"]["jankara"], old)
+        entry = manifest["files"]["jankara"]
+        self.assertEqual(entry["seq"], NOW + 60)
+        self.assertNotEqual(entry["sha256"], old["sha256"])
+        self.assertEqual((result.kept, report.held), ([], {}))
+        rows = self.published_rows(manifest, "jankara")
+        self.assertEqual({row["status"] for row in rows}, {"unknown"})
+        self.assertFalse(any("tables" in row for row in rows), "前回の金額は残らない")
+        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") and "主な理由は壊れによる不明" in m
+                            for m in report.alerts), report.alerts)
+
+    def test_body_that_could_not_be_made_keeps_the_previous_entry(self):
+        # (3) ジャンカラの本体が作れなかった（変換の例外・時間切れ・出力なし）: 前回の項目を残す。知らせに、何日前に
+        # 確かめた項目か・この間に出た告知は反映されていないことを書く
+        first = self.assertPublished(self.fx.publish())
+        (self.fx.build / "jankara.jsonl").unlink()
+        self.fx.write_json("build/v3/convert.json", {"failed": {"jankara": "例外: boom"}})
+        report = self.validate(first)
+        self.assertEqual(report.fatal, [])
+        self.assertTrue(any(m.startswith("v3/jankara: 変換に失敗したので") for m in report.deferred), report.deferred)
+        result = self.fx.publish(NOW + 3 * DAY)
+        manifest = self.assertPublished(result)
+        self.assertEqual(manifest["files"]["jankara"], first["files"]["jankara"])
         self.assertEqual(result.kept, ["jankara"])
-        self.assertTrue(any(m.startswith("jankara: 金額のある店がありません") for m in result.errors), result.errors)
-        self.assertIn("jankara", report.held)
+        kept = next(m for m in result.errors if m.startswith("jankara: 前回の項目"))
+        self.assertIn("日前に確かめた項目で、この間に出た告知・料金の変更は反映されていません", kept)
+        self.assertIn(f"{publish_v3.STALE_DAYS} 日で古いと判定", kept)
+
+    def test_chain_with_many_unknown_shops_falling_into_period_notices_publishes_the_new_body(self):
+        # (4) まねきねこ（不明の店がもともと半分を超える）で、金額のある店が期間・告知の不明に変わった: 新しい本体を公開する
+        header, rows = read_lines(self.fx.build / "maneki.jsonl")
+        extra = [{"id": f"mn-u{i}", "status": "unknown", "reason": "unreadable", "detail": "試験: 読めない"} for i in range(3)]
+        write_lines(self.fx.build / "maneki.jsonl", header, sorted(rows + extra, key=lambda row: row["id"]))
+        first = self.assertPublished(self.fx.publish())
+        self.blank_all("maneki", "notice_unclear", ids={"mn-example"})
+        report = self.validate(first)
+        self.assertEqual((report.fatal, report.held), ([], {}))
+        self.assertTrue(any(m.startswith("v3/maneki: 金額のある店がありません") and "主な理由は期間・告知による不明" in m
+                            for m in report.alerts), report.alerts)
+        manifest = self.assertPublished(self.fx.publish(NOW + 60))
+        self.assertEqual(manifest["files"]["maneki"]["seq"], NOW + 60)
+        self.assertEqual({row["id"]: row.get("reason") for row in self.published_rows(manifest, "maneki")}["mn-example"],
+                         "notice_unclear")
+
+    def test_first_publish_without_prices_in_a_required_name_is_not_published(self):
+        # (5) 最初の公開（前回の v3 が無い）で、必須の jankara に金額のある店が 0: 検査が止め、v3 を公開しない
+        self.blank_all("jankara", "period_undatable")
+        report = self.validate()
+        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") and "前回の公開もありません" in m
+                            for m in report.fatal), report.fatal)
+        self.assertFalse((self.fx.out / "manifest.json").exists())
 
 
 class ChainsTest(unittest.TestCase):
@@ -793,6 +853,7 @@ class ChainsTest(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8")
         return proc, output
 
+    @unittest.skipUnless((ROOT / "chains.json").exists(), "実データ（chains.json）が要ります（毎日の関門の写しには無い）")
     def test_real_chains_match_v2_values(self):
         with tempfile.TemporaryDirectory() as temp:
             proc, output = self.run_chains(json.loads((ROOT / "chains.json").read_text(encoding="utf-8")), temp)

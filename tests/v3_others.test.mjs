@@ -951,6 +951,43 @@ test('ILIFE2-03: seen.json（最後に確かめた日時）で本体が変わる
   assert.deepEqual(mbRow(jst('2026-12-01T09:00')), mbRow(jst('2027-01-20T09:00')));
 });
 
+test('STABLE-03: ほかの店から借りる期間は、借りる側の店を読んだ日の前日より前に終わっていれば当てない（古い告知を残した店の取り直しで本体が揺れない）', () => {
+  const hasBorrowNote = (row) => (row.notes ?? []).includes(MB.BORROWED_NOTE);
+  // メガビッグ: 告知（12/4～1/3）を残したままの店 noticed と、告知の無い店 other
+  const notice = '12月4日(金)～1月3日(日)は年末年始特別料金を導入させていただいております。';
+  const mbRows = (noticedAt, otherAt) => byId(MB.megabigRows({
+    noticed: withNotice('mb-0907', notice, noticedAt),
+    other: { ...copy(mbShops['mb-0937']), checked_at: jst(`${otherAt}T12:00`) },
+  }, { today: TODAY }));
+  // noticed を other より後に取り直しても（告知を見た日時が other を越えても）、other の行は変わらない
+  const before = mbRows('2027-01-18', '2027-01-19').other;
+  const after = mbRows('2027-01-20', '2027-01-19').other;
+  assert.deepEqual(after, before);
+  assert.deepEqual(after.schedule.regular.periods, []);
+  assert.equal(hasBorrowNote(after), false);
+  // 読んだ日の前日に終わった期間は、まだ当てる（最後の日の深夜 5 時までの続き。STABLE-02 と同じ向き）
+  const nextMorning = mbRows('2027-01-20', '2027-01-04').other;
+  assert.deepEqual(nextMorning.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [['2026-12-04', '2027-01-03', '?']]);
+  assert.equal(hasBorrowNote(nextMorning), true);
+  assert.equal(hasBorrowNote(mbRows('2027-01-20', '2027-01-05').other), false);
+  // 自分の告知の期間は、終わっても残す（CONV2-02）
+  const own = mbRows('2027-01-20', '2027-01-19').noticed;
+  assert.ok(own.schedule.regular.periods.some((p) => p.from === '2026-12-04' && p.to === '2027-01-03'), JSON.stringify(own.schedule.regular.periods));
+  // まだ終わっていない期間は、今までどおり当てる
+  assert.equal(hasBorrowNote(mbRows('2026-12-02', '2026-12-01').other), true);
+  // 歌広場も同じ部品（borrowPeriods）: 告知 2026-12-04～2027-01-08 を残した店 a と、告知の無い店 b
+  const uhRows = (aAt, bAt) => {
+    const a = { ...copy(uhShops['uh-1']), checked_at: jst(`${aAt}T12:00`) };
+    const b = { ...copy(uhShops['uh-1']), notices: [], checked_at: jst(`${bAt}T12:00`) };
+    return byId(UH.utahiroRows({ a, b }, { today: TODAY }));
+  };
+  const uhAfter = uhRows('2027-01-20', '2027-01-19').b;
+  assert.deepEqual(uhAfter, uhRows('2027-01-18', '2027-01-19').b);
+  assert.equal(hasBorrowNote(uhAfter), false);
+  assert.equal(hasBorrowNote(uhRows('2027-01-20', '2027-01-09').b), true);
+  assert.equal(hasBorrowNote(uhRows('2027-01-20', '2027-01-10').b), false);
+});
+
 // ---- 実データ: 全チェーンの変換の、変換する日（today）と確認日時（checked_at・seen.json）に対する安定性 ----
 // 作業用の写し（scripts・source・data・schema・chains.json）で convert_v3.mjs を 3 回動かし、build/v3/<name>.jsonl を比べる。
 // 確かめるのは K3 の担当（ビッグエコー・メガビッグ・歌広場・JOYSOUND・JOYJOY）。ほかの名前は変わった店と欄を diagnostic に出すだけ。

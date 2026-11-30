@@ -392,7 +392,9 @@ test('優先 [["hol"], 曜日] と [["pre_hol"], ["hol"], 曜日] の宣言（20
 
 // ---- 文書との食い違い ----
 
-test('実ファイル: POLICIES.md が policies.json の全チェーンと全規則に触れている', () => {
+const GATE_SKIP = process.env.V3_GATE ? '毎日の関門では、実ファイルと文書の一致で v3 の公開を止めない（data-safety で流す。POLICY-05）' : false;
+
+test('実ファイル: POLICIES.md が policies.json の全チェーンと全規則に触れている', { skip: GATE_SKIP }, () => {
   const md = readFileSync(POLICIES_MD, 'utf8');
   for (const [name, chain] of Object.entries(realPolicies().chains)) {
     assert.ok(md.includes(chain.label), `${chain.label}（${name}）が POLICIES.md に無い`);
@@ -400,7 +402,7 @@ test('実ファイル: POLICIES.md が policies.json の全チェーンと全規
   for (const key of [...C.RULE_KEYS, 'expires', '公式で確かめること']) assert.ok(md.includes(key), `${key} が POLICIES.md に無い`);
 });
 
-test('実ファイル: POLICIES.md 2 章の表の規則の状態（確定・unknown）が policies.json と同じ', () => {
+test('実ファイル: POLICIES.md 2 章の表の規則の状態（確定・unknown）が policies.json と同じ', { skip: GATE_SKIP }, () => {
   // 規則を確定から unknown に戻した（または確定にした）のに、文書の表が古いまま、を見つける。値そのものは縛らない
   const md = readFileSync(POLICIES_MD, 'utf8');
   const section = md.slice(md.indexOf('## 2. '), md.indexOf('### 2.1'));

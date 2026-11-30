@@ -14,9 +14,9 @@ dist/v3/f/<name>.<from>-<to>.d.xz（差分）（schema/v3/SPEC.md 2 章）。
    - 次の名前も同じく前回の項目を残す（前回が無ければ載せない）。どちらも ::error:: で、前回の確認から何日たつかも書く。
      必須の common・chains・jankara でも同じ（P2。前回の項目を残してほかの名前は公開する）。
      - 変換が落ちた名前（build/v3/convert.json の failed にあり、本体が無い）。一時的な失敗で端末から消さない。
-     - validate_data.py --stage v3 --repair が残すと決めた名前（build/v3/hold.json。行の数の急な減り・異常な店が多すぎる・
-       壊れによる金額なしへの崩れなど、その名前だけの異常。v3 全体は止めない。期間・告知による崩れは検査が残さず、ここでは
-       新しい本体を公開する。SPEC 2.4 の P2）。
+     - validate_data.py --stage v3 --repair が残すと決めた名前（build/v3/hold.json。行の数の急な減りなど、新しい本体を
+       信用できない名前。v3 全体は止めない。SPEC 2.4 の P2）。本体が作れて形の検査に通った名前は、金額なしに崩れていても、
+       conversion_error・unreadable の店が多くても、検査は残さず、ここでは新しい本体を公開する（前回の通常料金を出し続けない）。
    - 前回の項目を残すのは、前回の本体が f/ にあり、xz の大きさ・解いた大きさ・sha256 が前回の項目と合うときだけ（DELTA-02）。
      d のうち、差分のファイルが無いか、大きさ・1 行目（name・from・to・to_sha256）が合わないものは外す。
    - 必須の common・chains・jankara がそろわなければ（前回の項目でも埋められなければ）、manifest を書かずに失敗する。
@@ -75,6 +75,8 @@ RETIRED_FILE = "retired.json"
 # build/v3 の、前回の項目を残す名前の記録（convert_v3.mjs と validate_data.py --stage v3 --repair が書く）
 CONVERT_FILE = "convert.json"
 HOLD_FILE = "hold.json"
+# 端末が店の金額を古い（stale）とみなす日数（SPEC 6.1 の stale_days の初期値）。前回の項目を残すときの知らせに書く
+STALE_DAYS = 14
 FILE_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})\.jsonl\.xz$")
 DELTA_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})-([1-9][0-9]{0,15})\.d\.xz$")
 # 名前ごとに、manifest が指したことのある seq（新しい順に HISTORY_KEEP 個。今の seq を含む）。差分の基点と、残す本体を決める
@@ -314,8 +316,9 @@ def held_names(build: Path) -> tuple[dict, dict]:
 def _kept_age(entry: dict, now: int) -> str:
     checked_at = entry.get("checked_at")
     if _is_int(checked_at) and 0 < checked_at <= now:
-        return f"。{(now - checked_at) // 86400} 日前に確かめた項目です"
-    return ""
+        return (f"。{(now - checked_at) // 86400} 日前に確かめた項目で、この間に出た告知・料金の変更は反映されていません"
+                f"（fresh が進まないので、端末は確認から {STALE_DAYS} 日で古いと判定します）")
+    return "。確認日時の分からない項目で、この間に出た告知・料金の変更は反映されていません"
 
 
 def _previous_file_ok(out: Path, name: str, entry: dict) -> bool:

@@ -548,7 +548,8 @@ export function convertShop(id, shop, { today, precedence }) {
   };
   if (droppedFixed(shop)) row.notes = [UNREAD_PLAN_NOTE];
   const errors = validateRow(row, { name: 'bigecho', idType: 'str', precedence });
-  if (errors.length) return unknownRow(id, 'unreadable', `v3:${errors[0]}`, { ...hours, ...noticeField });
+  // 行の検査に落ちた店は conversion_error（SPEC 5.9。公式の表が読めない unreadable とは分ける）
+  if (errors.length) return unknownRow(id, 'conversion_error', `v3:${errors[0]}`, { ...hours, ...noticeField });
   return row;
 }
 

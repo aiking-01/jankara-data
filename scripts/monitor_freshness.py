@@ -5,7 +5,9 @@
 OCRのkanは変更を検出したときだけ読み直すため鮮度閾値からは除外するが、
 ハッシュ・サイズの完全性確認は全ファイルに行う。
 v3（dist/v3）は、manifest と本体・差分の完全性と、v2 が進んだのに v3 の rev が 24 時間以上進まないことと、
-料金の本体が金額なしに崩れていない（v2 の公開の店数と比べる。conversion_error の店が多すぎない）ことを確かめる。
+v3 の料金の本体の確認日時が v2 より何日も遅れていない（新しい本体が作れず前回の項目を残し続けていない）ことを確かめる。
+料金の本体が金額なしに崩れている（v2 の公開の店数と比べる。conversion_error の店が多い）ことは知らせ（::warning::）に
+するだけで、失敗にしない（validate_data.py --stage v3 が意図して公開した本体。SPEC 2.4 の P2。POLICY-02）。
 """
 from __future__ import annotations
 
@@ -127,12 +129,19 @@ V3_MAX_XZ = 8 << 20
 # manifest の fresh: 店の行に 1 文字ずつ（schema/v3/SPEC.md 2.3。common・chains は空）
 V3_FRESH = re.compile(r"^[0-9a-z-]*$")
 # 配っている料金の本体が金額なしに崩れていないか（M1SILENT-01。validate_data.py の V3_PRICED_FLOOR・V3_EXPECTED_UNKNOWN と同じ）。
-# 前日の公開とは比べない（崩れた翌日から知らせが消えるため）。比べる元は v2 の公開の店数
+# 前日の公開とは比べない（崩れた翌日から知らせが消えるため）。比べる元は v2 の公開の店数。
+# 崩れた本体は、新しい本体が作れて形の検査に通ったので検査が意図して公開したもの（不明の店は不明のまま配る。特別期間の告知で
+# 何週間も続くことがある）。知らせ（notices。::warning::）にするだけで、失敗（終了コード 1）にはしない。v2 の鮮度の異常が
+# 同じ失敗に埋もれないように
 V3_PRICED_FLOOR = (0.5, 5)
 V3_EXPECTED_UNKNOWN = frozenset({"period_no_table", "contact_only", "price_hint_only", "closed", "tax_excluded"})
 # 変換が conversion_error にした店の数の上限: max(この数, 行の数 × この割合)（validate_data.py の V3_REPAIR_LIMIT と同じ。
 # 期間の理由の店が多いチェーンでは、金額のある店がまとめて conversion_error に落ちても上の数え方では見つからない）
 V3_REPAIR_LIMIT = (10, 0.25)
+# 料金の本体の checked_at（店の確認日時の最大）が、同じ名前の v2 の checked_at（v2 に無ければ今）よりこの時間より遅れていたら
+# 失敗にする。publish_v3 が前回の項目を残すと checked_at・fresh は前回のまま進まない（SPEC 2.4）。前回を何日も残し続けて
+# いるのは、新しい本体が作れない状態が続いているということ（この間に出た告知は v3 に反映されない）
+V3_HELD_HOURS = 72
 
 
 def _int(value) -> bool:
@@ -140,7 +149,8 @@ def _int(value) -> bool:
 
 
 def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count) -> str | None:
-    """料金の本体で、金額のある店（と決まった理由で金額の無い店）が 0、または v2 の公開の店数より大きく少ないとき。"""
+    """料金の本体で、金額のある店（と決まった理由で金額の無い店）が 0、または v2 の公開の店数より大きく少ないとき。
+    返した文は知らせ（notices）にする。本体の行を読めないときだけは異常（呼ぶ側で分ける）。"""
     if header.get("kind") != "prices":
         return None
     rows = []
@@ -158,12 +168,12 @@ def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count) -> st
     limit = max(V3_REPAIR_LIMIT[0], int(len(rows) * V3_REPAIR_LIMIT[1]))
     if converted > limit:
         return (f"v3/{name}: 変換が conversion_error にした店が多すぎます（{converted} / {len(rows)} 店、上限 {limit}）。"
-                "変換が崩れています")
+                "変換の崩れを疑ってください")
     priced = sum(1 for row in rows if row.get("status") == "priced")
     usable = priced + sum(1 for row in rows
                           if row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN)
     if usable == 0:
-        return f"v3/{name}: 金額のある店がありません（{len(rows)} 店すべて不明）。変換か元データが崩れています"
+        return f"v3/{name}: 金額のある店がありません（{len(rows)} 店すべて不明）"
     ratio, least = V3_PRICED_FLOOR
     if _int(v2_count) and v2_count >= least and usable < v2_count * ratio:
         return f"v3/{name}: 金額のある店が v2 の公開より大きく少ない（{usable} / v2 {v2_count} 店、金額あり {priced}）"
@@ -210,8 +220,27 @@ def _v3_delta_issues(folder: Path, name: str, entry: dict) -> list[str]:
     return issues
 
 
-def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> list[str]:
-    """dist/v3 の manifest と本体の完全性と、v3 が v2 より遅れていないかを確かめる。v3 がまだ無ければ何もしない。"""
+def _v3_held_issue(name: str, checked_at, v2_entry, now: int) -> str | None:
+    """料金の本体の確認日時が、v2（同じ名前が無ければ今）より V3_HELD_HOURS 以上遅れているとき。"""
+    if name not in REFRESHED or not _int(checked_at) or checked_at <= 0:
+        return None
+    v2_checked = v2_entry.get("checked_at") if isinstance(v2_entry, dict) else None
+    if _int(v2_checked) and 0 < v2_checked <= now + 3600:
+        base, label = v2_checked, f"v2 の確認 {_utc(v2_checked)}"
+    else:
+        base, label = now, "今"
+    late = base - checked_at
+    if late <= V3_HELD_HOURS * 3600:
+        return None
+    return (f"v3/{name}: 確認日時 {_utc(checked_at)} が{label}より {late / 86400:.1f} 日遅れています（上限 "
+            f"{V3_HELD_HOURS / 24:g} 日）。新しい本体が作れず前回の項目を残し続けているか、元データの巡回が止まっています。"
+            "この間に出た告知は v3 に反映されていません（端末は確認から 14 日で古いと判定します）")
+
+
+def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS,
+               notices: list[str] | None = None) -> list[str]:
+    """dist/v3 の manifest と本体の完全性と、v3 が v2 より遅れていないかを確かめる。v3 がまだ無ければ何もしない。
+    失敗にしない知らせ（金額なしへの崩れ・conversion_error の多い本体）は notices に足す。"""
     folder = dist / "v3"
     path = folder / "manifest.json"
     if not path.exists():
@@ -284,8 +313,13 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> lis
             v2_entry = v2.get(name)
             problem = _v3_price_issue(name, header, lines,
                                       v2_entry.get("count") if isinstance(v2_entry, dict) else None)
-            if problem:
+            if problem and problem.endswith("本体の行を読めません"):
                 issues.append(problem)
+            elif problem and notices is not None:
+                notices.append(problem)
+            held = _v3_held_issue(name, checked_at, v2_entry, now) if header.get("kind") == "prices" else None
+            if held:
+                issues.append(held)
     # v2 が進んだのに v3 が止まっていないか（v2 の料金の最新の確認日時と、v3 を最後に公開した時刻を比べる）
     v2_latest = max((entry.get("checked_at") for name, entry in v2.items()
                      if name in REFRESHED and isinstance(entry, dict) and _int(entry.get("checked_at"))
@@ -306,10 +340,16 @@ def main() -> int:
     if not 0 < args.max_hours <= 24 * 30:
         parser.error("--max-hours must be between 0 and 720")
     now = int(time.time())
-    issues = inspect(args.dist, now, args.max_hours) + inspect_v3(args.dist, now)
-    if issues:
-        for issue in issues:
+    notices: list[str] = []
+    v2_issues = inspect(args.dist, now, args.max_hours)
+    v3_issues = inspect_v3(args.dist, now, notices=notices)
+    # v3 の知らせは失敗にしない（POLICY-02）。v2 の異常と v3 の異常は分けて数える（どちらの異常かを見分ける）
+    for notice in notices:
+        print(f"::warning::v3 の知らせ（失敗にはしません）: {notice}", flush=True)
+    if v2_issues or v3_issues:
+        for issue in v2_issues + v3_issues:
             print(f"::error::{issue}", flush=True)
+        print(f"::error::配信の異常: v2 {len(v2_issues)} 件・v3 {len(v3_issues)} 件", flush=True)
         return 1
     print("配信manifest/XZと正常確認日時は正常です", flush=True)
     return 0

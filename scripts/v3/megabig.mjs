@@ -265,16 +265,22 @@ export function sightedPeriods(records, { today, blocksOf = (shop) => shop.notic
 
 // ほかの店の告知の期間（sightedPeriods）のうち、この店に当てるもの borrowed と、この店の表をその期間の中で取ったか inside。
 // 最後に確かめた日時は、元データの checked_at と lastSeen（source/seen.json）の新しいほう。自分の告知にある期間（analysis.sighted）、
-// 自分の期間（analysis.periods）にすっぽり入る期間は当てない。終わった期間も当てたまま（変換する日で本体を変えない。CONV2-02）。
-// 当てた期間が外れるのは、この店を告知を見た日時（p.at）より後に確かめたとき（checked_at か seen.json が進んだとき）の 1 回だけ。
-// today は使わない（呼び出しの形を変えないために受け取るだけ）
+// 自分の期間（analysis.periods）にすっぽり入る期間は当てない。
+// この店を最後に確かめた日（checkedDay）の前日より前に終わった期間は当てない（STABLE-03）。過去の期間を当てても先の日の金額は
+// 変わらず、告知を残した店が取り直されるたびに p.at が進んで、当てる・当てないが入れ替わり本体だけが揺れるため。前日に終わった期間は
+// 当てる（最後の日の深夜 5 時までの続き）。自分の告知の期間（analysis.periods）は、終わっても読み直すまで残す（CONV2-02。呼び出し側）。
+// 期間を当てるかは、この店の確かめた日時（checked_at か seen.json）と、ほかの店の告知を見た日時（p.at）・期間の終わりだけで決まり、
+// 変換する日に依らない。当てた期間が外れるのは、(1) この店を p.at より後に確かめたとき、(2) この店を期間の終わりの翌々日以後に
+// 確かめたとき。まだ終わっていない期間は、告知のある店が取り直されて p.at が進むと、その前に確かめた店に再び当たることがある
+// （特別期間に通常の表を出さない側）。today は使わない（呼び出しの形を変えないために受け取るだけ）
 export function borrowPeriods(others, { checkedAt, lastSeen = 0, analysis }) {
   const checked = Math.max(stamp(checkedAt), stamp(lastSeen));
+  const checkedDay = checked ? jstDate(checked) : null;
   const ownKeys = new Set(analysis.sighted.map((p) => `${p.from}|${p.to}`));
   const inOwn = (p) => analysis.periods.some((o) => (o.from === null || (p.from !== null && o.from <= p.from))
     && (o.to === null || (p.to !== null && p.to <= o.to)));
-  const borrowed = others.filter((p) => checked < p.at && !ownKeys.has(`${p.from}|${p.to}`) && !inOwn(p));
-  const checkedDay = checked ? jstDate(checked) : null;
+  const ended = (p) => checkedDay !== null && p.to !== null && p.to < addDays(checkedDay, -1);
+  const borrowed = others.filter((p) => checked < p.at && !ended(p) && !ownKeys.has(`${p.from}|${p.to}`) && !inOwn(p));
   const inside = borrowed.find((p) => checkedDay === null || (checkedDay >= p.from && (p.to === null || checkedDay <= p.to))) ?? null;
   return { borrowed, inside };
 }

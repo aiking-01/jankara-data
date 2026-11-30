@@ -550,9 +550,9 @@ test('書き出しの検査の優先は common の規則と同じ（policies.jso
   const shop = shops['be-1457'];
   assert.equal(V.convertShop('be-1457', shop, { today: TODAY }).status, 'priced');
   const bad = V.convertShop('be-1457', shop, { today: TODAY, precedence: [['pre_hol', 'sat'], ['mon', 'tue', 'wed', 'thu', 'fri', 'sun']] });
-  assert.deepEqual([bad.status, bad.reason], ['unknown', 'unreadable']);
+  assert.deepEqual([bad.status, bad.reason], ['unknown', 'conversion_error']);
   assert.match(bad.detail, /^v3:/);
-  assert.equal(V.convertAll({ shops: { 'be-1457': shop } }, { today: TODAY, precedence: [['pre_hol', 'sat'], ['mon', 'tue', 'wed', 'thu', 'fri', 'sun']] })[0].reason, 'unreadable');
+  assert.equal(V.convertAll({ shops: { 'be-1457': shop } }, { today: TODAY, precedence: [['pre_hol', 'sat'], ['mon', 'tue', 'wed', 'thu', 'fri', 'sun']] })[0].reason, 'conversion_error');
 });
 
 test('コマンド: 書き出しの検査に使う優先（common の規則）を知らせる。--policies で元の規則を選べる', () => {

@@ -64,8 +64,10 @@ test('実データ: v2 が配る店はすべて v3 でも配り、金額が同�
   const byId = new Map(rows.map((row) => [row.id, row]));
   let cells = 0;
   let v2 = 0;
+  let kanShops = 0;
   for (const [id, shop] of Object.entries(source.shops)) {
     if (shop.chain !== 'カラオケ館') continue;
+    kanShops += 1;
     assert.equal(typeof lastSeen[id], 'number');
     const old = convertKanShop(shop, { today: TODAY, now: source.updated_at });
     if (old.reason) continue;
@@ -97,7 +99,10 @@ test('実データ: v2 が配る店はすべて v3 でも配り、金額が同�
       assert.equal(row.schedule.solo?.base, row.schedule.regular.base, `${id}: 1 名様は通常と同じ`);
     }
   }
-  assert.ok(v2 >= 124 && cells > 2000);
+  // POLICY-03: 今の件数ちょうどには縛らない（店の増減・読み取りの増減で毎日落ちないように）。空振りの試験にならないことと、
+  // v2 が配る店が館の店の半分を下回る大きな崩れだけを見る
+  assert.ok(v2 > 0 && v2 * 2 >= kanShops, `v2 が配る店 ${v2} が館の店 ${kanShops} の半分未満`);
+  assert.ok(cells >= v2, `比べた金額のマス ${cells} が店の数 ${v2} より少ない`);
   const priced = rows.filter((row) => row.status === 'priced').length;
   assert.ok(priced >= v2, `v3 の店数 ${priced} が v2 の ${v2} より少ない`);
   const dir = mkdtempSync(join(tmpdir(), 'kan3-'));

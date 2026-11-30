@@ -710,7 +710,7 @@ test('ref（読んだ日）か today は YYYY-MM-DD で渡す', () => {
 
 // ---- 今の元データ（あれば） ----
 
-test('今の元データ: 78 店すべてが検査に通り、カレンダーの店は期間の最後が終わりなし', { skip: !existsSync(SOURCE) }, () => {
+test('今の元データ: 全店が検査に通り、カレンダーの店は期間の最後が終わりなし', { skip: !existsSync(SOURCE) }, () => {
   const source = JSON.parse(readFileSync(SOURCE, 'utf8'));
   const chainIds = Object.keys(source.shops);
   const { rows, report } = convertCotedazur(source, { today: TODAY, chainIds });
@@ -723,7 +723,8 @@ test('今の元データ: 78 店すべてが検査に通り、カレンダーの
   }
   const priced = rows.filter((row) => row.status === 'priced');
   assert.equal(priced.length, report.priced);
-  assert.ok(priced.length >= 70, `配る店が少なすぎる: ${priced.length}`);
+  // POLICY-03: 今の件数ちょうどには縛らない。配る店が 8 割を下回る大きな崩れだけを見る
+  assert.ok(priced.length * 10 >= chainIds.length * 8, `配る店が少なすぎる: ${priced.length} / ${chainIds.length}`);
   for (const row of priced) {
     assert.ok(row.tables.length <= 64);
     for (const [name, part] of Object.entries(row.schedule)) {
@@ -734,8 +735,10 @@ test('今の元データ: 78 店すべてが検査に通り、カレンダーの
       if (last.table === '?') assert.equal(last.reason, 'calendar_end', `${row.id} ${name}`);
     }
   }
-  // 公式の JSON が読めない店は 1 店（高砂店）だけで、理由は not_collected
-  assert.deepEqual(report.unknown, { not_collected: 1 });
+  // 金額の無い店の理由は、取得していない（not_collected。2026-11-30 は高砂店の 1 店）か、期間・告知・閉店の決まった理由だけ。
+  // 店の数には縛らない（POLICY-03）。読めない・変換の誤りは変換か公式の JSON の崩れなので落とす
+  const expected = new Set(['not_collected', 'period_undatable', 'notice_unclear', 'period_no_table', 'closed']);
+  for (const reason of Object.keys(report.unknown)) assert.ok(expected.has(reason), `想定外の理由: ${reason}`);
 });
 
 test('注記を 32 件で黙って切らない（表の notes も店の notes も。多すぎる店は lib の検査でその店だけ conversion_error）', () => {

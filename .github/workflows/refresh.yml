@@ -58,8 +58,8 @@ jobs:
 
       # v2 の関門（落ちると巡回も v2 の公開もしない）。v3 の試験（tests/test_v3_*.py）は入れない: v3 の失敗や、v3 の試験が
       # 縛られている実データ（chains.json など）の変化で、巡回と v2 の公開を止めない。v3 の試験は data-safety.yml が PR と
-      # コードの変更で流し、毎日の v3 の段は push_data.sh（v2 の push の後）が node の試験を流す（固定データの試験は関門、
-      # 実データの試験は知らせるだけ。schema/v3/SPEC.md 2.4）
+      # コードの変更で流し、毎日の v3 の段は push_data.sh（v2 の push の後）が流す（実データの無い写しで node と python の
+      # v3 の試験を流す固定データの試験は関門、作業場で流し直す node の試験は知らせるだけ。schema/v3/SPEC.md 2.4）
       - name: Test parsers
         env:
           JANKARA_TESTING: '1'
