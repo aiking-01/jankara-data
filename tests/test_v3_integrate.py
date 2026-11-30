@@ -1393,7 +1393,9 @@ class PushDataRunTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual(self.state(), "v3=failed")
                 self.assertEqual(self.reasons(), reason)
-                self.assertNotIn("時間の上限", proc.stdout)
+                # 知らせの文は「時間の上限の前に強制終了されました」と書くので、語そのものではなく、時間切れの文が出ていないことを確かめる
+                self.assertNotIn("を超えて止めた", proc.stdout)
+                self.assertNotIn("を使い切った", proc.stdout)
                 self.git("fetch", "-q", "origin")
                 self.assertEqual(self.published("dist/v3/manifest.json"), "v3 old\n")
 
