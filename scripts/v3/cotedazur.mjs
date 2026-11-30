@@ -198,16 +198,30 @@ function parseAsakara(raw) {
 
 // ---------------------------------------------------------------- 飲み物の条件・注記
 
-// 金額に足さない。1 ドリンク制は one_drink、ドリンクバー無料は条件なし、それ以外は other（表示のみ）
+// 注文の義務（SPEC.md 5.9）。「1ドリンクオーダー」は one_order、ほかの 1 ドリンク制は one_drink、ドリンクバー無料は義務なし、
+// 飲み物の条件が無いものは unknown、それ以外は other（表示のみ。最低額が分からないので見方 minimum では不明）
 function drinkRequirement(plan, key) {
   const drink = plan[`${key}_drink`]?.[0];
   const type = norm(drink?.drink_type);
   const extra = norm(drink?.drink_type_text);
-  if (!drink || (!type && !extra)) return { code: 'other', text: '飲み物の条件は公式の料金表で確認' };
+  if (!drink || (!type && !extra)) return { code: 'unknown', text: '飲み物の条件は公式の料金表で確認' };
   const text = clip(extra ? `${type}${type ? '（' : ''}${extra}${type ? '）' : ''}` : type);
-  if (/1ドリンク|1オーダー|ワンオーダー|ワンドリンク/.test(type)) return { code: 'one_drink', text };
+  if (/1ドリンク|1オーダー|ワンオーダー|ワンドリンク/.test(type)) return { code: /オーダー/.test(type) ? 'one_order' : 'one_drink', text };
   if (/ドリンクバー無料/.test(type) && (!extra || /^ソフトクリーム付き?ドリンクバー$/.test(extra))) return null;
   return { code: 'other', text };
+}
+
+// ソフトドリンクの飲み放題が金額に込みか（jankara/docs/report/07-drink-display.md §5。公式 JSON の drink_type と drink_type_text）。
+// 「ドリンクバー無料」は true、1 ドリンク制は false。区分によって違う（「学生会員はドリンクバー無料」）・ドリンクバー無料と言いながら
+// ドリンクバーに追加料金が書いてある・飲み物の条件が無いものは "?"
+export function drinkBarOf(plan, key) {
+  const drink = plan[`${key}_drink`]?.[0];
+  const type = norm(drink?.drink_type).replace(/\s+/g, '');
+  const extra = norm(drink?.drink_type_text).replace(/\s+/g, '');
+  if (!drink || (!type && !extra)) return '?';
+  if (/1ドリンク|1オーダー|ワンオーダー|ワンドリンク/.test(type)) return /学生.*無料/.test(extra) ? '?' : false;
+  if (/ドリンクバー無料/.test(type)) return /ドリンクバー\+\d/.test(extra) ? '?' : true;
+  return '?';
 }
 
 const noteLines = (...values) => {
@@ -313,13 +327,13 @@ function withOptional(plan, extra) {
 // 昼または夜 1 つ分のプラン。持たなかったものは tally に数える
 function plansForDaypart(plan, prefix, dp, specs, tally) {
   const drink = drinkRequirement(plan, dp.key);
-  const orderRequirements = drink ? [drink] : undefined;
+  const drinkExtra = { order_requirements: drink ? [drink] : undefined, drink_bar: drinkBarOf(plan, dp.key) };
   const out = [];
   const band = dp.key === 'noon' ? 0 : 1;
   const slotRows = rowsFor(specs, (spec) => cellsOf(spec.g, SLOT_FIELDS));
   out.push(withOptional({
     kind: 'unit', name: '30分', category: 'slot', band, unit: 30, group: dp.name, rows: slotRows,
-  }, { order_requirements: orderRequirements }));
+  }, drinkExtra));
 
   // フリータイム・3 時間パック（freetime1・freetime2）
   const entries = new Map(); // 識別 → {ident, perSpec: [cells|null]}
@@ -369,7 +383,7 @@ function plansForDaypart(plan, prefix, dp, specs, tally) {
   });
   for (const { ident, perSpec } of entries.values()) {
     const rows = specs.map((spec, i) => ({ label: spec.label, days: spec.days, prices: perSpec[i] ?? Array(CUSTOMERS.length).fill(null) }));
-    out.push(freePlan(ident, rows, dp, orderRequirements));
+    out.push(freePlan(ident, rows, dp, drinkExtra));
   }
 
   // 朝カラ（noon の group だけ。3 時間＋ドリンクの形のものだけ）
@@ -397,13 +411,13 @@ function plansForDaypart(plan, prefix, dp, specs, tally) {
     });
     for (const { ident, perSpec } of asakara.values()) {
       const rows = specs.map((spec, i) => ({ label: spec.label, days: spec.days, prices: perSpec[i] ?? Array(CUSTOMERS.length).fill(null) }));
-      out.push(freePlan(ident, rows, dp, orderRequirements));
+      out.push(freePlan(ident, rows, dp, drinkExtra));
     }
   }
   return out;
 }
 
-function freePlan(ident, rows, dp, orderRequirements) {
+function freePlan(ident, rows, dp, drinkExtra) {
   const pack = ident.kind === 'pack';
   let prices = rows;
   // パックは「受付の終わり＋時間 = 窓の終わり」でなければ、窓で切る数え方と合わない。金額を出さない
@@ -421,8 +435,7 @@ function freePlan(ident, rows, dp, orderRequirements) {
   if (pack) plan.minutes = ident.minutes;
   if (ident.last_entry !== undefined) plan.last_entry = ident.last_entry;
   if (ident.qualifier) plan.conditions = [{ code: 'other', text: ident.qualifier }];
-  if (orderRequirements) plan.order_requirements = orderRequirements;
-  return plan;
+  return withOptional(plan, drinkExtra);
 }
 
 // 切り替え時刻（昼は開店から、夜は閉店まで。v2 と同じく 15:00〜21:30 だけ読む）

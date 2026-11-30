@@ -388,3 +388,46 @@ test('壊れた店 1 つで全店を止めない（conversion_error の行にす
   assert.equal(result.find((r) => r.id === 'be-0117').status, 'priced');
   assert.equal(result.find((r) => r.id === 'be-bad').status, 'unknown');
 });
+
+// ---- 飲み物（jankara/docs/report/07-drink-display.md §5）----
+
+test('飲み物: 「ドリンクバー付」は drink_bar true・義務なし、「1ドリンク別」は false と one_drink、区分で違う・書いていないものは "?"', () => {
+  const seen = { true: 0, false: 0, '?': 0 };
+  for (const r of rows.values()) {
+    if (r.status !== 'priced') continue;
+    assert.deepEqual(L.validateRow(r, { name: 'bigecho', idType: 'str', precedence: V.PRECEDENCE }), [], r.id);
+    assert.equal(r.drink_bar, undefined, r.id); // プランごとに書く
+    for (const table of r.tables) {
+      for (const plan of table.plans) {
+        const values = new Set([plan.drink ?? '', ...Object.values(plan.drink_for ?? {})]);
+        const codes = (plan.order_requirements ?? []).map((item) => item.code);
+        seen[String(plan.drink_bar)] += 1;
+        if (plan.drink_bar === true) {
+          assert.deepEqual([...values], ['ドリンクバー付'], `${r.id} ${plan.name}`);
+          assert.deepEqual(codes, []);
+        } else if (plan.drink_bar === false) {
+          assert.deepEqual([...values], ['1ドリンク別'], `${r.id} ${plan.name}`);
+          assert.deepEqual(codes, ['one_drink']);
+        } else {
+          assert.equal(plan.drink_bar, '?', `${r.id} ${plan.name}`);
+          assert.ok(values.size > 1 || !['ドリンクバー付', '1ドリンク別'].includes([...values][0]), `${r.id} ${plan.name}`);
+          assert.equal(codes.length, 1);
+          assert.ok(['one_drink', 'unknown'].includes(codes[0]));
+        }
+      }
+    }
+  }
+  assert.ok(seen.true > 0 && seen.false > 0, JSON.stringify(seen));
+});
+
+test('飲み物: 学生だけドリンクバー付のプランは "?"（1 つのプランに区分ごとの値は書けない）、飲み物の書いていないプランは "?" と unknown', () => {
+  const table = V.tableFromV2([{ band: '30分', plans: [
+    { name: '30分', hours: 'OPEN~19:00', drink: '1ドリンク別', student_drink: 'ドリンクバー付', senior_drink: '', days: [{ day: '全日', prices: { 会員: 300, 学生: 200 } }] },
+    { name: '30分', hours: '19:00~CLOSE', drink: '', student_drink: '', senior_drink: '', days: [{ day: '全日', prices: { 会員: 400, 学生: 300 } }] },
+  ] }]);
+  const [mixed, blank] = table.plans;
+  assert.equal(mixed.drink_bar, '?');
+  assert.deepEqual(mixed.order_requirements.map((item) => item.code), ['one_drink']);
+  assert.equal(blank.drink_bar, '?');
+  assert.deepEqual(blank.order_requirements, [{ code: 'unknown', text: '注文の条件は公式の表で確認' }]);
+});

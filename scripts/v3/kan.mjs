@@ -23,7 +23,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { convertKanShop, todayJst, withoutPeriods } from '../web/ocr.js';
-import { CUSTOMERS, dedupeTables, labelToDays, parseWindow, writeLines } from './lib.mjs';
+import { CUSTOMERS, dedupeTables, labelToDays, parseWindow, unknownOrder, writeLines } from './lib.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const NAME = 'kan';
@@ -626,6 +626,7 @@ function plansFor(table, band, mode, change, shopClasses) {
     return [{
       kind: 'unit', name: '30分', category: 'slot', band, unit: 30, group, customers: shopClasses, drink: UNKNOWN_DRINK,
       rows: [{ label: '読み取れません', days: ['rest'], prices: shopClasses.map(() => '?') }],
+      drink_bar: '?', order_requirements: unknownOrder(),
     }];
   }
   const rowsFor = (classes) => table.rows.map((row) => {
@@ -638,9 +639,12 @@ function plansFor(table, band, mode, change, shopClasses) {
     const one = classesOf(table, (attr) => ['one', 'or'].includes(attr?.kind));
     const bar = classesOf(table, (attr) => ['incl', 'or', 'req'].includes(attr?.kind));
     if (one.length) {
-      plans.push({ ...base, course: COURSE_ONE, customers: one, order_requirements: [{ code: 'one_drink', text: COURSE_ONE }], rows: rowsFor(one) });
+      plans.push({
+        ...base, course: COURSE_ONE, customers: one, order_requirements: [{ code: 'one_drink', text: COURSE_ONE }], rows: rowsFor(one), drink_bar: false,
+      });
     }
-    if (bar.length) plans.push({ ...base, course: COURSE_BAR, customers: bar, rows: rowsFor(bar) });
+    // ドリンクバー付きのコースは、追加料金（fees の course）を足した後の金額にドリンクバーが込み（07 §5）
+    if (bar.length) plans.push({ ...base, course: COURSE_BAR, customers: bar, rows: rowsFor(bar), drink_bar: true });
     return plans;
   }
   const every = classesOf(table);
@@ -650,6 +654,12 @@ function plansFor(table, band, mode, change, shopClasses) {
   if (Object.keys(labels).length) plan.drink_for = Object.fromEntries(ordered(Object.keys(labels)).map((name) => [name, labels[name]]));
   if (Object.keys(labels).length < every.length) plan.drink = UNKNOWN_DRINK;
   if (table.attrs.every((attr) => attr?.kind === 'one')) plan.order_requirements = [{ code: 'one_drink', text: COURSE_ONE }];
+  // ソフトドリンクの飲み放題が込みか（07 §5）。全部の列が 1ドリンク制なら false、全部の列がドリンクバー付・ソフトドリンク飲み放題なら true。
+  // 列によって違う・見出しを掛けられない列があるときは "?"（1 つのプランに区分ごとの値は書けない）。1ドリンク制とも決まらなければ注文の義務も分からない
+  if (table.attrs.length && table.attrs.every((attr) => attr?.kind === 'one')) plan.drink_bar = false;
+  else if (table.attrs.length && table.attrs.every((attr) => attr?.kind === 'incl')) plan.drink_bar = true;
+  else plan.drink_bar = '?';
+  if (!plan.order_requirements && plan.drink_bar !== true) plan.order_requirements = unknownOrder();
   return [plan];
 }
 

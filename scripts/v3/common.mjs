@@ -19,9 +19,9 @@ const ROOT = join(HERE, '..', '..');
 export const POLICIES_PATH = join(ROOT, 'data', 'v3', 'policies.json');
 export const COMMON_PATH = join(ROOT, 'build', 'v3', 'common.jsonl');
 
-// 規則の名前（SPEC.md 6.4）。horizon_days は任意
+// 規則の名前（SPEC.md 6.4）。horizon_days・order_min_yen は任意
 export const RULE_KEYS = Object.freeze(['customers', 'solo', 'unit_boundary', 'overnight_day', 'period_day', 'day_precedence', 'after_plan']);
-const OPTIONAL_RULE_KEYS = Object.freeze(['horizon_days']);
+const OPTIONAL_RULE_KEYS = Object.freeze(['horizon_days', 'order_min_yen']);
 const MAX_EXPIRY_DAYS = 366; // 根拠の期限は、確かめた日から 1 年以内
 
 // ---- 祝日 ----

@@ -63,6 +63,7 @@ def compact_shop(shop: dict, updated_at: int) -> dict:
     shop.pop("period_tables", None)
     shop.pop("unperiod_tables", None)
     shop.pop("alert_texts", None)  # v3 の変換が読む告知の原文。配信 v2 には出さない
+    shop.pop("soft_drink_included", None)  # v3 の変換が読むソフトドリンク飲み放題の文の有無。配信 v2 には出さない
     if shop.get("checked_at", 0) >= updated_at - RUN_SECONDS:
         shop.pop("checked_at", None)
     for key in ("lat", "lng"):

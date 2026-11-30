@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ATTRS, CUSTOMERS, UNITS, WEEK,
   addDays, canonicalJson, categoryOf, clockToMinutes, completeRows, dedupeTables, isDate, jstDate, mergePeriods,
-  minutesToClock, parseClock, parseLastEntry, parseWindow, rowsFromV2, validateRow, weekdayOf, writeLines,
+  minutesToClock, parseClock, parseLastEntry, parseWindow, rowsFromV2, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -464,11 +464,19 @@ function pricedRow(shop, today) {
       schedule[part] = { base: remap(parts[part]), periods: seasonPieces(runs) };
     }
   }
-  const row = { ...shopInfo(shop), status: 'priced', tables, schedule };
+  const row = { ...shopInfo(shop), status: 'priced', tables, schedule, ...drinkOf(shop) };
   const hours = parseHours(shop.hours);
   if (hours) row.hours = hours;
   if (seasons) row.notices = seasons.notices;
   return row;
+}
+
+// 飲み物（jankara/docs/report/07-drink-display.md §5）。店のページに「全プランでソフトドリンクが無料飲み放題」の文がある店
+// （update_prices.py の soft_drink_included が true）は、全プランがドリンクバー込みで注文の義務なし（同じ文に「ルーム料金のみで
+// ご利用いただける」とある）。文が無い店・まだ記録の無い店は、込みかどうかも注文の義務も分からない
+export function drinkOf(shop) {
+  if (shop.soft_drink_included === true) return { drink_bar: true };
+  return { drink_bar: '?', order_requirements: unknownOrder() };
 }
 
 // 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ unreadable

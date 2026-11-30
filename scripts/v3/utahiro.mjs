@@ -172,7 +172,8 @@ export function utahiroRow(id, shop, { today }) {
   if ((shop.tail ?? []).some((text) => /混雑時、フリータイムのご利用は制限/.test(norm(text).replace(/\s/g, '')))) {
     notes.push('混雑時、フリータイムのご利用は制限される場合があります');
   }
-  const row = { id, status: 'priced', tables: unique, schedule };
+  // 載せるのはソフトドリンク飲み放題のコース（SOFT）の料金だけなので、全プランがドリンクバー込みで注文の義務なし（07 §5）
+  const row = { id, status: 'priced', tables: unique, schedule, drink_bar: true };
   const hoursField = { text: cut(norm(shop.hours).replace(/\n/g, ' / '), 2000), week };
   if (analysis.hours.length) hoursField.overrides = overridesFromEvents(analysis.hours, (event) => hoursOfEvent(event, week));
   row.hours = hoursField;

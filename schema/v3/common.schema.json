@@ -109,7 +109,10 @@
             "after_plan": {
               "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_after_plan" }]
             },
-            "horizon_days": { "$ref": "#/$defs/rule_horizon" }
+            "horizon_days": { "$ref": "#/$defs/rule_horizon" },
+            "order_min_yen": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_order_min_yen" }]
+            }
           }
         },
         "labels": {
@@ -223,6 +226,19 @@
       "additionalProperties": false,
       "properties": {
         "v": { "enum": ["unit_price"] },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    },
+    "rule_order_min_yen": {
+      "description": "min_yen の無い注文の義務を満たす最低額（税込・1 人あたり）。null は分からない",
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "type": ["integer", "null"], "minimum": 0, "maximum": 10000 },
         "basis": true,
         "src": true,
         "checked": true

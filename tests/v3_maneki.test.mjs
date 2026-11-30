@@ -548,3 +548,33 @@ test('実データ: カレンダーを座標でも文字の並びでも読める
   }
   assert.ok(compared > 0);
 });
+
+// ---- 飲み物（jankara/docs/report/07-drink-display.md §5）----
+
+test('飲み物: 1ドリンク別・ワンドリンクオーダー制は drink_bar false（最低額は common の 451 円なので min_yen を書かない）', () => {
+  for (const id of [GOTEMBA, ASAKUSABASHI]) {
+    const row = convert(id);
+    assertValid(row);
+    assert.equal(row.drink_bar, false, id);
+    assert.deepEqual(row.order_requirements, [ONE_DRINK], id);
+    assert.equal(row.order_requirements[0].min_yen, undefined, id);
+  }
+});
+
+test('飲み物: 表題の「ワンドリンク(N円以上のドリンク)制」は min_yen N。条件の書いていない表は "?" と unknown、オプション制は "?"', () => {
+  const retitle = (text) => editPattern((raw) => { tokenOf(raw, '※ワンドリンクオーダー制')[0] = text; });
+  const priced = convert(GOTEMBA, retitle('※ワンドリンク(470円以上のドリンク)制'));
+  assertValid(priced);
+  assert.equal(priced.drink_bar, false);
+  assert.deepEqual(priced.order_requirements, [{ code: 'one_drink', text: 'ワンドリンク制（470円以上のドリンクの注文が必要）', min_yen: 470 }]);
+
+  const silent = convert(GOTEMBA, retitle(''));
+  assertValid(silent);
+  assert.equal(silent.drink_bar, '?');
+  assert.deepEqual(silent.order_requirements, [{ code: 'unknown', text: '注文の条件は公式の表で確認' }]);
+
+  assert.equal(convert('mn-shinjuku-higashiguchi-store').drink_bar, '?'); // ドリンクオプション制
+  const oizumi = convert('mn-oizumi-gakuen-store'); // ドリンクバーオプション制（金額 "?" の fees）
+  assert.equal(oizumi.drink_bar, '?');
+  assert.equal(oizumi.order_requirements, undefined);
+});

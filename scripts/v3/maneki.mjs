@@ -12,7 +12,8 @@
 //
 // 載せるのは 30 分の単位料金（古い形は v2 と同じ帯、新しい形は「昼 通常」「夜 通常」）だけ。朝うた・フリータイム・パック・ZEROカラ・
 // 小中学生コース・まふは載せない（v2 と同じ。最終受付やコースの決まりが表から読めないため）。
-// 1ドリンク制は order_requirements（金額に足さない。06 §2）。一律価格は fees。
+// 1ドリンク制は order_requirements（最低額は表の題の「N円以上」の min_yen か、common の order_min_yen の 451 円）と drink_bar: false。
+// 飲み物の条件が読めない店は drink_bar: "?" と code unknown（jankara/docs/report/07-drink-display.md §5）。一律価格は fees。
 //
 // 使い方: node scripts/v3/maneki.mjs [--today YYYY-MM-DD] [--out build/v3/maneki.jsonl] [--report YYYY-MM-DD,…]
 
@@ -23,7 +24,7 @@ import { commonLooks, convertManeki, EXTRACT_VERSION } from '../web/maneki.js';
 import { implausiblePrice } from '../plausible.mjs';
 import {
   addDays, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, parseLastEntry, parseWindow, periodsFromDays,
-  pickRows, presentCustomers, rowsFromV2, validateRow, WEEK, writeLines,
+  pickRows, presentCustomers, rowsFromV2, unknownOrder, validateRow, WEEK, writeLines,
 } from './lib.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -241,7 +242,8 @@ export function readPatternTable(raw) {
   if (/ドリンクバーオプション制/.test(titleText)) requirement = { fee: { code: 'other', text: 'ドリンクバーオプション制（金額は公式の表に無い）', per: 'person_visit', amount: '?' } };
   else if (/ドリンクオプション制/.test(titleText)) requirement = { order: { code: 'other', text: 'ドリンクオプション制' } };
   else if (/ワンドリンク\((\d+)円以上のドリンク\)制/.test(titleText)) {
-    requirement = { order: { code: 'one_drink', text: `ワンドリンク制（${/\((\d+)円以上/.exec(titleText)[1]}円以上のドリンクの注文が必要）` } };
+    const yen = Number(/\((\d+)円以上/.exec(titleText)[1]);
+    requirement = { order: { code: 'one_drink', text: `ワンドリンク制（${yen}円以上のドリンクの注文が必要）`, min_yen: yen } };
   } else if (/ワンドリンクオーダー制/.test(titleText)) requirement = { order: ONE_DRINK };
   const kind = /お1人様利用|1人カラオケ|お1人様用|お一人様料金|お1人様料金|おひとり様料金|1名様料金/.test(titleText) ? 'solo' : /2名様以上/.test(titleText) ? 'group' : 'all';
   const knownTitle = titleText.replace(/パターンごと料金|\(2名様以上\)|\(お1人様利用\)|1人カラオケ|お一人様料金|お1人様料金|おひとり様料金|1名様料金|お1人様用|※ワンドリンクオーダー制|※ドリンク(?:バー)?オプション制|※ワンドリンク\(\d+円以上のドリンク\)制/g, '');
@@ -738,7 +740,14 @@ function rowFromV2(id, shop, converted, today) {
     row.fees = fees;
     if (fees.length > 1) row.fee_overlap = '?';
   }
-  if (converted.regular[0].plans.some((plan) => plan.drink === '1ドリンク別')) row.order_requirements = [ONE_DRINK];
+  // v2 の drink は店の表全体の文（ワンドリンクオーダー制）から決まり、全プランで同じ
+  if (converted.regular[0].plans.some((plan) => plan.drink === '1ドリンク別')) {
+    row.order_requirements = [{ ...ONE_DRINK }];
+    row.drink_bar = false;
+  } else {
+    row.order_requirements = unknownOrder();
+    row.drink_bar = '?';
+  }
   if (converted.minStay) row.min_stay = converted.minStay;
   if (notice.notices.length) row.notices = notice.notices;
   return row;
@@ -852,6 +861,9 @@ function rowFromCalendar(id, shop, today) {
   const requirement = requirements[0];
   if (requirement?.order) row.order_requirements = [requirement.order];
   if (requirement?.fee) row.fees = [requirement.fee];
+  // ワンドリンク制は false。ドリンク（バー）オプション制・条件の書いていない表は "?"。義務も料金も書いていなければ注文の義務も分からない
+  row.drink_bar = ['one_drink', 'one_order'].includes(requirement?.order?.code) ? false : '?';
+  if (!requirement?.order && !requirement?.fee) row.order_requirements = unknownOrder();
   const minStay = Math.max(group.minStay, merged.solo?.minStay ?? 0);
   if (minStay) row.min_stay = minStay;
   row.notices = [{ text: shown(calendarNotice?.text ?? '特別料金表カレンダー'), from: calendar.days[0].date, to: calendar.days.at(-1).date }];

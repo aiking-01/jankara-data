@@ -586,3 +586,57 @@ test('実データ: メガビッグ・歌広場の v3 は、v2 が配る店の�
     assert.equal(rows[id].status, 'priced', `${id}: v2 が配る店は v3 でも priced`);
   }
 });
+
+// ---- 飲み物（jankara/docs/report/07-drink-display.md §5）----
+
+const drinkTally = (rows, name) => {
+  const out = {};
+  for (const row of rows) {
+    if (row.status !== 'priced') continue;
+    assert.deepEqual(L.validateRow(row, { name, idType: 'str' }), [], row.id);
+    for (const table of row.tables) {
+      for (const plan of table.plans) {
+        const key = `${plan.drink_bar ?? row.drink_bar ?? '(なし)'}|${(plan.order_requirements ?? row.order_requirements ?? []).map((item) => item.code).join(',')}|${plan.drink ?? ''}`;
+        out[key] = (out[key] ?? 0) + 1;
+      }
+    }
+  }
+  return out;
+};
+
+test('飲み物: メガビッグの「飲み放題込み」は drink_bar true・義務なし。金額の読めないプラン（"?"）は込みかも不明', () => {
+  const tally = drinkTally(MB.megabigRows(mbShops, { today: TODAY }), 'megabig');
+  assert.ok(tally['true||飲み放題込み'] > 0, JSON.stringify(tally));
+  assert.deepEqual(Object.keys(tally).sort(), ['(なし)||', 'true||飲み放題込み'], JSON.stringify(tally));
+});
+
+test('飲み物: 歌広場はソフトドリンク飲み放題のコースだけを載せるので、店の行が drink_bar true・義務なし', () => {
+  const rows = UH.utahiroRows(uhShops, { today: TODAY });
+  const priced = rows.filter((row) => row.status === 'priced');
+  assert.ok(priced.length > 0);
+  for (const row of priced) {
+    assert.equal(row.drink_bar, true, row.id);
+    assert.equal(row.order_requirements, undefined, row.id);
+  }
+  assert.deepEqual(Object.keys(drinkTally(rows, 'utahiro')), ['true||ドリンクバー付']);
+});
+
+test('飲み物: JOYSOUND の「ドリンクバー付」は true、「1ドリンク別」は false と one_drink', () => {
+  const tally = drinkTally(JS.joysoundRows(jsShops, { today: '2027-01-20' }), 'joysound');
+  assert.deepEqual(Object.keys(tally).sort(), ['false|one_drink|1ドリンク別', 'true||ドリンクバー付'], JSON.stringify(tally));
+});
+
+test('飲み物: 共通の表づくり（tableFromV2）は、区分で違う・書いていないプランを "?" にし、書いていなければ注文の義務も unknown', () => {
+  const day = (prices) => [{ day: '全日', prices }];
+  const { table } = MB.tableFromV2([{ band: 'フリータイム', plans: [
+    { name: 'A', hours: '11:00~18:00', drink: '飲み放題込み', student_drink: '1ドリンク別', days: day({ 学生会員: 500, 会員: 600 }) },
+    { name: 'B', hours: '11:00~18:00', drink: '', days: day({ 会員: 600 }) },
+    { name: 'C', hours: '11:00~18:00', drink: '1ドリンク別', days: day({ 会員: 600 }) },
+  ] }]);
+  const plan = (name) => table.plans.find((p) => p.name === name);
+  assert.equal(plan('A').drink_bar, '?');
+  assert.deepEqual(plan('A').order_requirements.map((item) => item.code), ['one_drink']);
+  assert.equal(plan('B').drink_bar, '?');
+  assert.deepEqual(plan('B').order_requirements, [{ code: 'unknown', text: '注文の条件は公式の表で確認' }]);
+  assert.equal(plan('C').drink_bar, false);
+});

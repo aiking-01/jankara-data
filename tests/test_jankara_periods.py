@@ -150,6 +150,27 @@ class PeriodTabsTest(unittest.TestCase):
         self.assertEqual(publish.encode(publish.compact({"updated_at": 0, "shops": [shop]})),
                          publish.encode(publish.compact({"updated_at": 0, "shops": [without]})))
 
+    def test_soft_drink_included_reads_the_sentence(self):
+        # 「全プランでソフトドリンクが無料飲み放題」の文がある店は True（v3 の変換が drink_bar: true にする。07 §5）
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        self.assertIs(shop["soft_drink_included"], True)
+        other = (ROOT / "tests" / "fixtures" / "jankara_shop226_two_ldjson_20261130.html").read_text(encoding="utf-8")
+        self.assertIs(u.parse_shop(226, other, date(2026, 11, 30))["soft_drink_included"], True)
+        # 文の途中に改行・タグがあっても読む。文が無い店は False
+        broken = self.html.replace("全プランでソフトドリンクが", "全プランで<br>\n ソフトドリンクが")
+        self.assertIs(u.parse_shop(4, broken, date(2026, 11, 30))["soft_drink_included"], True)
+        plain = self.html.replace("全プランでソフトドリンクが無料飲み放題", "")
+        self.assertIs(u.parse_shop(4, plain, date(2026, 11, 30))["soft_drink_included"], False)
+
+    def test_soft_drink_included_does_not_change_the_v2_output(self):
+        # 配信 v2 の出力は、soft_drink_included があってもなくてもバイト単位で同じ
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        shop.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+        without = {key: value for key, value in shop.items() if key != "soft_drink_included"}
+        self.assertNotIn("soft_drink_included", publish.compact_shop(shop, 0))
+        self.assertEqual(publish.encode(publish.compact({"updated_at": 0, "shops": [shop]})),
+                         publish.encode(publish.compact({"updated_at": 0, "shops": [without]})))
+
 
 if __name__ == "__main__":
     unittest.main()

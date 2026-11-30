@@ -38,7 +38,14 @@
           "checked": "2026-11-30",
           "expires": "2027-05-31"
         },
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "ジャンカラの注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "bigecho": {
@@ -62,7 +69,14 @@
           "checked": "2026-11-02",
           "expires": "2027-05-31"
         },
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "ビッグエコーの注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "megabig": {
@@ -86,7 +100,14 @@
           "checked": "2026-11-30",
           "expires": "2027-05-31"
         },
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "メガビッグの注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "maneki": {
@@ -110,7 +131,14 @@
           "checked": "2026-11-30",
           "expires": "2027-05-31"
         },
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": 451,
+          "basis": "まねきねこの料金 PDF の全店共通の注記「ワンドリンクオーダー制は、室料とは別に451円(税込)以上のドリンクを1品ご注文いただきます。」（取得側 scripts/update_maneki_prices.py の STANDARD_REMARKS に入っている文。取得済みの PDF の文と同じ）。この文が変わると取得側は知らない注記として告知に残し、値は人が確かめて直す。パターンの表の題に「ワンドリンク(N円以上のドリンク)制」とある店は、行の min_yen（N）が優先する。",
+          "src": "jankara-data scripts/update_maneki_prices.py の STANDARD_REMARKS、source/maneki_prices.json（取得済みの PDF）、jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "kan": {
@@ -140,7 +168,14 @@
           "checked": "2026-11-30",
           "expires": "2027-05-31"
         },
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "カラオケ館の注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "cotedazur": {
@@ -153,7 +188,14 @@
         "overnight_day": "unknown",
         "period_day": "unknown",
         "day_precedence": "unknown",
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "コート・ダジュールの注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "joyjoy": {
@@ -165,7 +207,14 @@
         "overnight_day": "unknown",
         "period_day": "unknown",
         "day_precedence": "unknown",
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "JOYJOYの注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "joysound": {
@@ -177,7 +226,14 @@
         "overnight_day": "unknown",
         "period_day": "unknown",
         "day_precedence": "unknown",
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "JOYSOUNDの注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "utahiro": {
@@ -189,7 +245,14 @@
         "overnight_day": "unknown",
         "period_day": "unknown",
         "day_precedence": "unknown",
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "歌広場の注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "round1": {
@@ -201,7 +264,14 @@
         "overnight_day": "unknown",
         "period_day": "unknown",
         "day_precedence": "unknown",
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "ROUND1の注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     },
     "banban": {
@@ -213,7 +283,14 @@
         "overnight_day": "unknown",
         "period_day": "unknown",
         "day_precedence": "unknown",
-        "after_plan": "unknown"
+        "after_plan": "unknown",
+        "order_min_yen": {
+          "v": null,
+          "basis": "BanBanの注文の義務を満たす最低額は、公式の文で確かめていない（07 §1）。値は置かない（null は分からない）。",
+          "src": "jankara/docs/report/07-drink-display.md §1",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        }
       }
     }
   }

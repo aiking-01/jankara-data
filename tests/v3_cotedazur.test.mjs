@@ -369,13 +369,30 @@ test('3時間＋ドリンクの形でない朝の料金は、金額が "?" の�
   assert.equal(tally.asakaraUnread.length, 1);
 });
 
-test('飲み物: 1 ドリンクオーダーは order_requirements（金額に足さない）、ドリンクバー無料は書かない', () => {
+test('飲み物: 1 ドリンクオーダーは one_order と drink_bar false、ドリンクバー無料は義務なしと drink_bar true（07 §5）', () => {
   const one = rowOf(shopOf([item('12月4日')])).tables[0];
-  assert.deepEqual(one.plans[0].order_requirements, [{ code: 'one_drink', text: '1ドリンクオーダー（ソフトクリーム付ドリンクバー）' }]);
+  assert.deepEqual(one.plans[0].order_requirements, [{ code: 'one_order', text: '1ドリンクオーダー（ソフトクリーム付ドリンクバー）' }]);
+  for (const plan of one.plans) assert.equal(plan.drink_bar, false, plan.name);
   const free = rowOf(shopOf([item('12月4日', { drink: FREE_DRINK })])).tables[0];
   assert.equal(free.plans[0].order_requirements, undefined);
+  for (const plan of free.plans) assert.equal(plan.drink_bar, true, plan.name);
+  // ドリンクバー無料と言いながらドリンクバーに追加料金がある: 義務は other（表示のみ）、込みかは "?"
   const odd = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: 'ソフトクリーム付ドリンクバー無料', drink_type_text: 'ドリンクバー＋590円\n学生会員は無料', drink_type_tax: '' }] })])).tables[0];
   assert.equal(odd.plans[0].order_requirements[0].code, 'other');
+  assert.equal(odd.plans[0].drink_bar, '?');
+  // 学生会員だけドリンクバー無料（区分で違う）は "?"、ソフトクリームだけ有料のドリンクバー無料は true
+  const student = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: '1ドリンクオーダー', drink_type_text: 'ソフトクリーム付ドリンクバー＋590円\n学生会員はドリンクバー無料', drink_type_tax: '' }] })])).tables[0];
+  assert.equal(student.plans[0].drink_bar, '?');
+  assert.equal(student.plans[0].order_requirements[0].code, 'one_order');
+  const cream = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: 'ドリンクバー無料・ソフトクリーム有料', drink_type_text: 'ソフトクリーム食べ放題＋100円', drink_type_tax: '' }] })])).tables[0];
+  assert.equal(cream.plans[0].drink_bar, true);
+  // 飲み物の条件が無い: 込みかも注文の義務も分からない
+  const none = rowOf(shopOf([item('12月4日', { drink: [] })])).tables[0];
+  assert.equal(none.plans[0].drink_bar, '?');
+  assert.equal(none.plans[0].order_requirements[0].code, 'unknown');
+  for (const table of [one, free, odd, student, cream, none]) {
+    assert.deepEqual(L.validateRow({ id: 'cd-1', status: 'priced', tables: [table], schedule: { regular: { base: 0, periods: [] } } }), []);
+  }
   // 金額は足さない: 30 分の金額は公式のまま
   assert.deepEqual(one.plans[0].rows[0].prices, [250, 350, 450]);
 });

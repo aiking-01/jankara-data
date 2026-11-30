@@ -20,7 +20,7 @@ import { convertMegabig, noticeWindows, parseMegabigHours } from '../web/megabig
 import { dayLabels, parseDays, parseTimeRange } from '../web/bigecho.js';
 import {
   CUSTOMERS, WEEK, addDays, categoryOf, clockToMinutes, completeRows, dayNumber, dedupeTables, fromDayNumber, jstDate,
-  minutesToClock, parseLastEntry, parseWindow, presentCustomers, rowsFromV2, validateRow, writeLines,
+  minutesToClock, parseLastEntry, parseWindow, presentCustomers, rowsFromV2, validateRow, writeLines, unknownOrder,
 } from './lib.mjs';
 
 export const NAME = 'megabig';
@@ -229,6 +229,8 @@ export function weekFromV2(week, text) {
   return out;
 }
 
+const INCLUDED_DRINK = new Set(['飲み放題込み', 'ドリンクバー付']);
+
 const drinkFields = (plan, customers) => {
   const out = {};
   const base = plan.drink ?? '';
@@ -244,6 +246,14 @@ const drinkFields = (plan, customers) => {
       : `${needs.join('・')}は1ドリンク別（ワンドリンクの注文が必要）`;
     out.order_requirements = [{ code: 'one_drink', text }];
   }
+  // ソフトドリンクの飲み放題が金額に込みか（jankara/docs/report/07-drink-display.md §5）。「飲み放題込み」（メガビッグ）・「ドリンクバー付」
+  // （JOYSOUND）は true、「1ドリンク別」は false。区分によって違う・書いていないプランは決められないので "?"。込みでも 1ドリンク別でもない
+  // プランは、注文の義務も分からない（code unknown）
+  const values = new Set(customers.map((customer) => forMap[customer] ?? base));
+  if (values.size && [...values].every((value) => INCLUDED_DRINK.has(value))) out.drink_bar = true;
+  else if (values.size === 1 && values.has('1ドリンク別')) out.drink_bar = false;
+  else out.drink_bar = '?';
+  if (!out.order_requirements && out.drink_bar !== true) out.order_requirements = unknownOrder();
   return out;
 };
 

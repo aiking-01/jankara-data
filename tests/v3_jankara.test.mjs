@@ -518,3 +518,32 @@ test('出力は元データの店の情報（名前・住所・位置）を丸�
 function writeCheck(row) {
   return L.validateRow(row, { name: 'jankara', idType: 'int' }).length === 0;
 }
+
+// ---- 飲み物（jankara/docs/report/07-drink-display.md §5）----
+
+test('飲み物: 「全プランでソフトドリンクが無料飲み放題」の文がある店は drink_bar true・注文の義務なし。無い・記録の無い店は "?" と unknown', () => {
+  // 公式ページの 4 番・226 番（どちらも文がある。fixture は update_prices.parse_shop の出力）
+  for (const id of ['4', '226']) {
+    assert.equal(tabbed[id].soft_drink_included, true, id);
+    const row = priced(tabbed[id]);
+    assert.equal(row.drink_bar, true, id);
+    assert.equal(row.order_requirements, undefined, id);
+    for (const table of row.tables) for (const plan of table.plans) assert.equal(plan.drink_bar, undefined, `${id} ${plan.name}`);
+  }
+  // 文が無い店（false）と、まだ記録の無い店（欄が無い）
+  for (const value of [false, undefined]) {
+    const shop = baseShop();
+    if (value === undefined) delete shop.soft_drink_included;
+    else shop.soft_drink_included = value;
+    const row = priced(shop);
+    assert.equal(row.drink_bar, '?', String(value));
+    assert.deepEqual(row.order_requirements, [{ code: 'unknown', text: '注文の条件は公式の表で確認' }], String(value));
+    assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+  }
+  // true 以外の値（文字列など）を込みと読まない
+  assert.equal(J.drinkOf({ soft_drink_included: 'true' }).drink_bar, '?');
+  // 金額の読めない店（unknown の行）には書かない
+  const closed = convert({ ...baseShop(), soft_drink_included: true, closed: true });
+  assert.equal(closed.status, 'unknown');
+  assert.equal(closed.drink_bar, undefined);
+});

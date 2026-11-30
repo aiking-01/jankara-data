@@ -502,6 +502,58 @@ test('誤った行を見つける: 店の情報・id・欄・料金', () => {
   assert.deepEqual(errorsOf(rowOf('bigecho', 'be-example2')), []);
 });
 
+test('飲み物の欄（SPEC.md 5.9）: drink_bar は true・false・"?"、min_yen は整数、code unknown は最低額なしで 1 つだけ', () => {
+  const plan0 = (row) => row.tables[0].plans[0];
+  // 書ける形
+  let row = priced();
+  row.drink_bar = '?';
+  row.order_requirements = [{ code: 'unknown', text: '注文の条件は公式の表で確認' }];
+  plan0(row).drink_bar = false;
+  plan0(row).order_requirements = [{ code: 'one_drink', text: 'ワンドリンク制（451円以上）', min_yen: 451 }];
+  assert.deepEqual(errorsOf(row), []);
+  row = priced();
+  row.drink_bar = true;
+  assert.deepEqual(errorsOf(row), []);
+  // 型の誤り
+  for (const value of ['true', 'yes', null, 1]) {
+    row = priced();
+    row.drink_bar = value;
+    assert.ok(errorsOf(row).length > 0, String(value));
+    row = priced();
+    plan0(row).drink_bar = value;
+    assert.ok(errorsOf(row).length > 0, String(value));
+  }
+  for (const value of [451.5, -1, '451', null]) {
+    row = priced();
+    row.order_requirements = [{ code: 'one_drink', text: '1ドリンク', min_yen: value }];
+    assert.ok(errorsOf(row).length > 0, String(value));
+  }
+  row = priced();
+  row.order_requirements = [{ code: 'free_drink', text: '?' }];
+  assert.ok(errorsOf(row).length > 0);
+  // unknown は最低額を持たず、ほかの義務と並べない
+  row = priced();
+  row.order_requirements = [{ code: 'unknown', text: '確認', min_yen: 0 }];
+  assert.ok(hasError(errorsOf(row), /code unknown の義務に最低額は書きません/));
+  row = priced();
+  plan0(row).order_requirements = [{ code: 'unknown', text: '確認' }, { code: 'one_drink', text: '1ドリンク' }];
+  assert.ok(hasError(errorsOf(row), /code unknown の義務は 1 つだけ/));
+  // ドリンクバー込みのプランに、プラン自身の 1 ドリンクの義務（店の行の既定が true のときも）
+  for (const where of ['plan', 'row']) {
+    row = priced();
+    if (where === 'plan') plan0(row).drink_bar = true;
+    else row.drink_bar = true;
+    plan0(row).order_requirements = [{ code: 'one_order', text: '1オーダー' }];
+    assert.ok(hasError(errorsOf(row), /drink_bar が true のプランに 1 ドリンクの注文の義務/), where);
+  }
+  // プランの false は店の行の true より優先する
+  row = priced();
+  row.drink_bar = true;
+  plan0(row).drink_bar = false;
+  plan0(row).order_requirements = [{ code: 'one_drink', text: '1ドリンク' }];
+  assert.deepEqual(errorsOf(row), []);
+});
+
 test('本体の検査: 並び・改行・見出し', () => {
   const text = readExample('bigecho');
   const lines = text.trimEnd().split('\n');

@@ -27,6 +27,9 @@ export const CATEGORIES = Object.freeze(['slot', 'free', 'night', 'endless', 'pa
 export const LIMITS = Object.freeze({ lineBytes: 1 << 20, size: 32 << 20, xz: 8 << 20, count: 100000 });
 // 営業日の時計で、開店・閉店が分からないときに使う区切り（v2 の engine.js と同じ 5:00）
 export const DAY_BOUNDARY = 300;
+// 注文の義務を公式で確かめていない店・プランに置く義務（SPEC.md 5.9）。呼ぶ側は写して使う
+export const UNKNOWN_ORDER = Object.freeze({ code: 'unknown', text: '注文の条件は公式の表で確認' });
+export const unknownOrder = () => [{ ...UNKNOWN_ORDER }];
 
 // 理由コード。scope: shop は行の reason、period は期間の reason、quote はエンジンが見積りに付けるもの。
 // certainty: unknown（不明）・range（幅）・note（注記。確かさを変えない）。text は既定の文（画面の文はアプリが持つ）
@@ -721,6 +724,15 @@ function checkHours(hours, path, err) {
   }
 }
 
+// 注文の義務（SPEC.md 5.9）: code unknown は最低額を持たない。unknown と、ほかの義務を並べない（分からないなら 1 つ）
+function checkRequirements(list, path, err) {
+  if (!list) return;
+  list.forEach((item, i) => {
+    if (item.code === 'unknown' && item.min_yen !== undefined) err(`${path}[${i}].min_yen`, 'code unknown の義務に最低額は書きません');
+  });
+  if (list.length > 1 && list.some((item) => item.code === 'unknown')) err(path, 'code unknown の義務は 1 つだけで書きます');
+}
+
 const INFO_REQUIRED = ['name', 'url', 'prefecture', 'address', 'lat', 'lng'];
 const INFO_FIELDS = [...INFO_REQUIRED, 'access', 'closed'];
 
@@ -745,6 +757,16 @@ export function validateRow(row, { name, idType, precedence = DEFAULT_PRECEDENCE
   checkSchedule(row.schedule.regular, 'schedule.regular', err, row.tables.length, used);
   if (row.schedule.solo) checkSchedule(row.schedule.solo, 'schedule.solo', err, row.tables.length, used);
   row.tables.forEach((_, i) => { if (!used.has(i)) err(`tables[${i}]`, 'どの schedule からも指されていません'); });
+  checkRequirements(row.order_requirements, 'order_requirements', err);
+  row.tables.forEach((table, i) => table.plans.forEach((plan, j) => {
+    const at = `tables[${i}].plans[${j}]`;
+    checkRequirements(plan.order_requirements, `${at}.order_requirements`, err);
+    // ドリンクバー込みのプランに、プラン自身の飲み物の注文の義務は書かない（どちらかの読み違い）
+    if ((plan.drink_bar ?? row.drink_bar) === true
+        && (plan.order_requirements ?? []).some((item) => item.code === 'one_drink' || item.code === 'one_order')) {
+      err(at, 'drink_bar が true のプランに 1 ドリンクの注文の義務があります');
+    }
+  }));
   (row.fees ?? []).forEach((fee, i) => {
     if (fee.per === 'person_unit' && (fee.applies_to ?? ['unit', 'free', 'pack']).some((kind) => kind !== 'unit')) {
       err(`fees[${i}]`, 'person_unit（単位ごと）の料金は applies_to: ["unit"] にします');

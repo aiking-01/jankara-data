@@ -10,7 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
 import { convertKanShop } from '../scripts/web/ocr.js';
-import { checkLines, readLines, writeLines } from '../scripts/v3/lib.mjs';
+import { checkLines, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import { buildRow, convertKan, convertShop, kanLastSeen, readOne, readShop } from '../scripts/v3/kan.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -310,4 +310,40 @@ test('v3 の本体: 理由のコードは lib の理由、id は文字列、検�
   assert.equal(rows[0].reason, 'unreadable');
   assert.equal(reasons['reads-differ'], 1);
   assert.equal(checkLines(`${JSON.stringify({ format: 3, id_type: 'str', kind: 'prices', name: 'kan', schema: 1 })}\n${JSON.stringify(unknown[0])}\n`, { name: 'kan' }).errors.length, 0);
+});
+
+// ---- 飲み物（jankara/docs/report/07-drink-display.md §5）----
+
+test('飲み物: 1ドリンク制のコースは drink_bar false と one_drink、ドリンクバー付きのコースは true（追加料金は fees の course）', () => {
+  const regular = tableOf(shopOf('kan-121'));
+  const one = planOf(regular, 0, '1ドリンク制');
+  const bar = planOf(regular, 0, 'ドリンクバー付き');
+  assert.equal(one.drink_bar, false);
+  assert.equal(bar.drink_bar, true);
+  assert.equal(bar.order_requirements, undefined);
+  assert.equal(planOf(regular, 1, '1ドリンク制').drink_bar, false);
+});
+
+test('飲み物: 見本の全店で、drink_bar は見出しの読みと合う（決められない列があれば "?" と注文の義務）。出力は検査に通る', () => {
+  const seen = { true: 0, false: 0, '?': 0 };
+  for (const id of Object.keys(fixtures)) {
+    const { row } = convertShop(id, fixtures[id], { today: TODAY });
+    if (row.status !== 'priced') continue;
+    assert.deepEqual(validateRow(row, { name: 'kan', idType: 'str' }), [], id);
+    for (const table of row.tables) {
+      for (const plan of table.plans) {
+        seen[String(plan.drink_bar)] += 1;
+        const codes = (plan.order_requirements ?? []).map((item) => item.code);
+        if (plan.drink_bar === true) assert.deepEqual(codes, [], `${id} ${plan.group}`);
+        else if (plan.drink_bar === false) assert.deepEqual(codes, ['one_drink'], `${id} ${plan.group}`);
+        else {
+          assert.equal(plan.drink_bar, '?', `${id} ${plan.group}`);
+          assert.equal(codes.length, 1, `${id} ${plan.group}`);
+          // 1ドリンク制の列だけ分かっていない（見出しを掛けられない列がある）なら unknown
+          if (!codes.includes('one_drink')) assert.deepEqual(codes, ['unknown']);
+        }
+      }
+    }
+  }
+  assert.ok(seen.true > 0 && seen.false > 0 && seen['?'] > 0, JSON.stringify(seen));
 });

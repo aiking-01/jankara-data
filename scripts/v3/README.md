@@ -98,7 +98,7 @@ writeLines('build/v3/bigecho.jsonl', 'bigecho', rows, { precedence: CHAIN_PRECED
 6. **1 名様:** 公式に 1 名様の料金があれば `schedule.solo` に完全な表を作る（1 名様の欄に載る時間帯だけを差し替え、ほかは通常の表を写す）。
    店に 1 名様の料金があるのに、ある期間のタブに 1 名様の欄が無ければ、その期間の `solo` は `"?"`。
 7. **料金と注文の条件:** 金額が決まっていて必ず掛かるもの（一律価格など）は `fees`。1ドリンク制・1ドリンク別は `order_requirements`
-   （金額に足さない）。クーポン・アプリ・予約限定などは `conditions`（見積りに使わない）。
+   （最低額は `min_yen` か common の `order_min_yen`。エンジンが見方 `minimum` のとき足す）。飲み物の込みは `drink_bar`（SPEC.md 5.9）。クーポン・アプリ・予約限定などは `conditions`（見積りに使わない）。
 8. **注記:** `notes` は表示だけ。金額に関わる注記は、変換が `"?"`・期間・店の `unknown`（`notice_unclear`）に直してから入れる。
 9. **店の情報**（名前・住所・緯度経度など）はジャンカラの行だけに書く。ほかのチェーンは `chains` にある。
 

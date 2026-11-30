@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as B from '../web/bigecho.js';
 import {
   CUSTOMERS, addDays, categoryOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, labelToDays, minutesToClock,
-  parseLastEntry, parseWindow, periodsFromDays, pickRows, presentCustomers, pricesArray, validateRow, weekdayOf, writeLines,
+  parseLastEntry, parseWindow, periodsFromDays, pickRows, presentCustomers, pricesArray, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -286,6 +286,14 @@ function drinkParts(plan, customers) {
       : ONE_DRINK_TEXT;
     out.order_requirements = [{ code: 'one_drink', text }];
   }
+  // ソフトドリンクの飲み放題が金額に込みか（jankara/docs/report/07-drink-display.md §5）。「ドリンクバー付」は true、「1ドリンク別」は false。
+  // 区分によって違う（学生だけドリンクバー付など）・書いていないプランは決められないので "?"。込みでなく 1ドリンク別とも書いていないプランは、
+  // 注文の義務も分からない（code unknown）
+  const values = new Set([plan.drink ?? '', ...Object.values(drinkFor)]);
+  if (values.size === 1 && values.has('ドリンクバー付')) out.drink_bar = true;
+  else if (values.size === 1 && values.has('1ドリンク別')) out.drink_bar = false;
+  else out.drink_bar = '?';
+  if (!out.order_requirements && out.drink_bar !== true) out.order_requirements = unknownOrder();
   return out;
 }
 

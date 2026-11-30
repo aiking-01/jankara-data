@@ -47,6 +47,9 @@ ALERT_WORDS = re.compile("特別料金|年末年始|お盆|GW|ゴールデンウ
 # 特別料金の期間を言う文に続けて書かれる「N 月 M 日以降は通常料金です」も残す（v3 の変換が期間を読む）
 RESUME_SENTENCE = re.compile(r"\d{1,2}月\d{1,2}日.*通常料金")
 ALERT_TEXT_LIMIT = 300
+# 店のページの「全プランでソフトドリンクが無料飲み放題となっております。ルーム料金のみでご利用いただける…」。
+# v3 の変換（scripts/v3/jankara.mjs）が、この文のある店をドリンクバー込み・注文の義務なしにする（jankara/docs/report/07-drink-display.md §5）
+SOFT_DRINK_SENTENCE = re.compile("全プランでソフトドリンクが無料飲み放題")
 # 料金比較に関わる項目。ここが変わったら「料金変更」とみなす
 PRICE_KEYS = ("regular", "solo", "period_tables")
 
@@ -304,6 +307,9 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
         lines = [clean(s) for s in address.stripped_strings]
         access = lines[-1] if len(lines) >= 3 else ""
 
+    # 空白を除いて探す（文の途中に <br> や改行が入っても読めるように）。表や告知の処理で soup を変える前に読む
+    soft_drink_included = bool(SOFT_DRINK_SENTENCE.search(re.sub(r"\s+", "", soup.get_text())))
+
     periods = parse_period_tabs(soup, today)
     regular, solo = [], []
     for table in soup.select("table.price_table"):
@@ -343,6 +349,8 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
         "alerts": alerts,
         # alerts の語を含む告知の原文（期間の日付は v3 の変換が読む）。配信 v2 では外す
         "alert_texts": alert_texts,
+        # 「全プランでソフトドリンクが無料飲み放題」の文があるか（v3 の変換が読む）。配信 v2 では外す
+        "soft_drink_included": soft_drink_included,
         "regular": regular,
         "solo": solo,
         # 期間ごとの料金タブ（「12/3まで」「12/4〜12/17」など）。タブのない店は None。

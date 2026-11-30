@@ -181,6 +181,7 @@ build/v3/<name>.jsonl                   変換の出力（xz にしていない�
 
 - 変換はチェーンの全店を書く。行の無い店は `not_collected` として扱う（画面は「料金不明（取得していません）」）。
 - 両方に任意で `changed_at`（その店の本体の中身が最後に変わった UNIX 秒）。
+- `priced` に任意で `order_requirements`（5.9）・`drink_bar`（5.9。その店のプランの既定。省くと `"?"`）。
 
 ### 5.2 店の情報（ジャンカラの行だけ）
 
@@ -211,7 +212,7 @@ build/v3/<name>.jsonl                   変換の出力（xz にしていない�
   「ナイトパック」→ `night`、「時間パック」→ `pack`、それ以外 → `free`。
 - 共通の任意の欄: `group`（表示の欄の名前）、`customers`、`course`（「1ドリンク制」「ドリンクバー付き」など、利用者が選ぶもの）、
   `last_entry`（5.7）、`people_min`（2〜30。満たさなければプランを作らない）、`conditions`、`drink`・`drink_for`（表示）、
-  `order_requirements`（5.9）。
+  `order_requirements`・`drink_bar`（5.9。`drink_bar` を省くと店の行の値）。
 - 単位料金で、同じ `band` と同じ `course` のプランは 1 つ。同じ `band` に `course` のあるプランと無いプランを並べない
   （コースの区別のない重なりは変換で止める。04 §2）。
 
@@ -287,7 +288,23 @@ build/v3/<name>.jsonl                   変換の出力（xz にしていない�
   - `when`: すべて満たすときだけ掛かる。`people`（人数がちょうど）、`people_min`（以上）、`customers`（選んだ区分がこの中）、`course`（プランのコース）。
   - `applies_to`: `unit`・`free`・`pack` のどれに掛かるか（書かなければ全部）。
 - `fee_overlap`: 2 つ以上の `fees` が当てはまるとき。`sum` は全部足す。`"?"`（書かないときも）は不明（`fee_overlap`）。
-- `order_requirements`（店と プランの両方に書ける）: `{code: one_drink|one_order|other, text}`。**金額に足さない。** 必ず表示する（06 §2）。
+- `order_requirements`（店とプランの両方に書ける）: `{code: one_drink|one_order|other|unknown, text, min_yen?}`。必ず表示する（06 §2）。
+  - `min_yen`: 義務を満たす最低額（整数、税込・1 人あたり）。公式に書いてあるときだけ。無ければ common の `order_min_yen`（6.4）。
+  - **エンジンは見方 `minimum`（既定）のとき、室料に最低額を足す**（1 人分。義務が複数あれば最も高い 1 つ。同じ 1 品で満たせるため）。
+    最低額の決まらない義務（`min_yen` も `order_min_yen` も無い）か `code: "unknown"` があれば、その選択肢は不明
+    （`drink_price_unknown`・`order_unknown`。jankara/docs/report/07-drink-display.md §5.1）。見方 `drink_bar` では足さない。
+  - 義務が無いと書けるのは、**義務が無いと公式で確かめたときだけ**。確かめていない店・プランは
+    `[{"code": "unknown", "text": "注文の条件は公式の表で確認"}]` を置く。`unknown` は `min_yen` を持たず、同じ並びにほかの義務と並べない（lib が確かめる）。
+- `drink_bar`（店の行とプラン）: `true`・`false`・`"?"`。そのプランの金額（当てはまる `fees` を足した後）にソフトドリンクの飲み放題が
+  含まれるか。プランで省くと店の行の値、店の行で省くと `"?"`。読めない・決められない（区分によって違う、など）ものは `"?"`。推測で `true` にしない。
+  `true` のプランに、プラン自身の `one_drink`・`one_order` の義務を書かない（lib が確かめる）。
+  エンジンは見方 `drink_bar` のとき `true` の選択肢だけを候補にし、`"?"` は不明（`drink_bar_unknown`）、`false` は候補から外す。
+  - チェーンごとの書き方（07 §5）: ジャンカラは店のページに「全プランでソフトドリンクが無料飲み放題」の文があれば店の行を `true`・義務なし、
+    文が無い・記録が無い店は `"?"` と `unknown`。メガビッグ（飲み放題込み）・歌広場（ソフトドリンク飲み放題のコース）は `true`・義務なし。
+    ビッグエコー・JOYSOUND は「ドリンクバー付」のプランが `true`、「1ドリンク別」が `false` と `one_drink`。カラオケ館はドリンクバー付きの
+    コース（追加料金は `fees` の course）が `true`、1ドリンク制が `false` と `one_drink`。コート・ダジュールは「ドリンクバー無料」が `true`、
+    「1ドリンクオーダー」が `false` と `one_order`。まねきねこは「1ドリンク別」が `false` と `one_drink`（最低額は common の 451、表の題に
+    「N円以上」があれば `min_yen`）。飲み物の条件が書いていないプランは `"?"` と `unknown`。JOYJOY は金額を出さない（店の行が `unknown`）。
 - `conditions`（プラン）: `{code: coupon|app|reservation|campaign|other, text}`。条件のあるプランは見積りに使わない
   （今の「条件付きプラン（見積り対象外）」に出す。04 §2.11）。
 
@@ -307,7 +324,7 @@ build/v3/<name>.jsonl                   変換の出力（xz にしていない�
 ### 5.12 lib の `validateRow` が確かめること
 
 schema に合う / id の型（見出しの `id_type`）/ ジャンカラだけ店の情報 / 日付の実在と `from ≤ to` / 期間の並びと重なり・`null` の位置 /
-表の番号の範囲 / 指されない表 / `reason` は `"?"` の期間だけ / 時間帯の並び・重なり・`OPEN`・`CLOSE` の位置 / 窓の向きと長さ /
+表の番号の範囲 / 指されない表 / `reason` は `"?"` の期間だけ / 注文の義務の `unknown`（最低額なし・1 つだけ）/ `drink_bar: true` のプランの 1 ドリンクの義務 / 時間帯の並び・重なり・`OPEN`・`CLOSE` の位置 / 窓の向きと長さ /
 パックの長さ / `band` の範囲 / 同じ時間帯・コースの単位料金 / セルの数（区分の数と同じ）/ `first` と `first_minutes` /
 `rest` の書き方・行の覆い方・同じ優先の段での食い違い / 最終受付が窓の中 / `person_unit` の `applies_to` / 営業時間の向き。
 本体全体（`checkLines`）: 見出し、id の順と重なり、改行・BOM、1 行の大きさ、common の必須の行と祝日の年の続き。
@@ -353,6 +370,7 @@ schema に合う / id の型（見出しの `id_type`）/ ジャンカラだけ�
 | `day_precedence` | 属性の段の配列 | 9.3 の優先 | 既定 `[["hol"], ["mon",…,"sun"]]`（04 §5.3） |
 | `after_plan` | `unit_price` | フリータイム・パックの後の滞在は単位料金（9.7）で足す | 足さない。`covers_stay: false`、「X 時まで」 |
 | `horizon_days`（任意） | 日数 | settings の `horizon_days` の代わり | settings の値 |
+| `order_min_yen`（任意） | 整数（税込・1 人あたり）か `null` | `min_yen` の無い注文の義務（5.9）の最低額。まねきねこ 451（全店共通の注記）、ほかは `null` | `null`・`unknown`・書かないときは最低額が分からない（見方 `minimum` でその選択肢は不明） |
 
 - `customers.map` は、そのチェーンの**全店の表にその区分の列が無い**と言えるときだけ書く（学生の列が無いチェーンで学生は一般、など）。
   列が店によってあったり無かったりするなら書かない（06 §2）。lib はキーが `classes` に無いこと・値が `classes` にあることを確かめる。
@@ -513,7 +531,8 @@ while t < entry + stay:
 
 - 当てはまる `fees`（5.9）を足す。`room_visit` は ÷ 人数（並べ替えは割った値、表示は円未満を切り上げ）。
   `amount: "?"` に当たれば `fee_unknown`、2 つ以上当たり `fee_overlap` が `sum` でなければ `fee_overlap`。
-- `order_requirements`（店とプラン）は足さず、選択肢に入れて表示する。
+- `order_requirements`（店とプラン）は選択肢に入れて表示する。見方 `minimum`（既定）では最低額（5.9）を足し、決まらなければ不明。
+  見方 `drink_bar` では足さず、`drink_bar`（5.9）で候補を選ぶ（07 §5.1）。
 
 ### 9.10 幅の組み合わせ
 
@@ -620,7 +639,7 @@ while t < entry + stay:
 - 期間: 11-28〜12-18 通常、12-19〜20 A、12-21〜23 通常、12-24〜25 B、12-26〜01-03 A、01-04〜01-17 通常、
   `{"from":"2027-01-18","to":null,"table":"?","reason":"calendar_end"}`。`base: "?"`。
 - `fees`: 一律価格 330 円（1 人のとき）と 330 円（一般のとき）、どちらも `applies_to: ["unit"]`、`fee_overlap: "?"`（1 人の一般は不明）。
-- `min_stay: 60`、`order_requirements: [{"code":"one_drink","text":"1ドリンク別（ワンドリンクの注文が必要）"}]`（足さない）。
+- `min_stay: 60`、`drink_bar: false`、`order_requirements: [{"code":"one_drink","text":"1ドリンク別（ワンドリンクの注文が必要）"}]`（見方 `minimum` で common の `order_min_yen` 451 円を足す）。
 
 ### 10.5 カラオケ館（1 名様 +50 円）
 

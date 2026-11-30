@@ -28,6 +28,7 @@
           "enum": ["sum", "?"]
         },
         "order_requirements": { "$ref": "#/$defs/requirements" },
+        "drink_bar": { "$ref": "#/$defs/drink_bar" },
         "hours": { "$ref": "#/$defs/hours" },
         "min_stay": { "type": "integer", "minimum": 1, "maximum": 720 },
         "last_entry": { "$ref": "#/$defs/shop_last_entry" },
@@ -135,7 +136,8 @@
         "conditions": { "$ref": "#/$defs/conditions" },
         "drink": { "$ref": "defs.schema.json#/$defs/short_text" },
         "drink_for": { "$ref": "#/$defs/drink_for" },
-        "order_requirements": { "$ref": "#/$defs/requirements" }
+        "order_requirements": { "$ref": "#/$defs/requirements" },
+        "drink_bar": { "$ref": "#/$defs/drink_bar" }
       }
     },
     "free_plan": {
@@ -156,7 +158,8 @@
         "conditions": { "$ref": "#/$defs/conditions" },
         "drink": { "$ref": "defs.schema.json#/$defs/short_text" },
         "drink_for": { "$ref": "#/$defs/drink_for" },
-        "order_requirements": { "$ref": "#/$defs/requirements" }
+        "order_requirements": { "$ref": "#/$defs/requirements" },
+        "drink_bar": { "$ref": "#/$defs/drink_bar" }
       }
     },
     "pack_plan": {
@@ -178,7 +181,8 @@
         "conditions": { "$ref": "#/$defs/conditions" },
         "drink": { "$ref": "defs.schema.json#/$defs/short_text" },
         "drink_for": { "$ref": "#/$defs/drink_for" },
-        "order_requirements": { "$ref": "#/$defs/requirements" }
+        "order_requirements": { "$ref": "#/$defs/requirements" },
+        "drink_bar": { "$ref": "#/$defs/drink_bar" }
       }
     },
     "rows": {
@@ -341,10 +345,20 @@
         "required": ["code", "text"],
         "additionalProperties": false,
         "properties": {
-          "code": { "enum": ["one_drink", "one_order", "other"] },
-          "text": { "$ref": "defs.schema.json#/$defs/short_text" }
+          "code": { "enum": ["one_drink", "one_order", "other", "unknown"] },
+          "text": { "$ref": "defs.schema.json#/$defs/short_text" },
+          "min_yen": {
+            "description": "注文の義務を満たす最低額（税込・1 人あたり）。公式に書いてあるときだけ。無ければ common の order_min_yen",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          }
         }
       }
+    },
+    "drink_bar": {
+      "description": "金額（当てはまる fees を足した後）にソフトドリンクの飲み放題が含まれるか。\"?\" は分からない。プランで省くと店の行の値、店の行で省くと \"?\"",
+      "enum": [true, false, "?"]
     },
     "conditions": {
       "type": "array",

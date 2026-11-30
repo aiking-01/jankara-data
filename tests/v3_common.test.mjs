@@ -267,8 +267,34 @@ test('推測・公式の根拠が無いものは unknown（単位のまたぎ・
   assert.equal(rulesOf('bigecho').solo, 'unknown', '1 名様の表が会員の分だけで、1 人・一般は不明');
   assert.equal(rulesOf('megabig').solo, 'unknown');
   for (const name of ['cotedazur', 'joyjoy', 'joysound', 'utahiro', 'round1', 'banban']) {
-    assert.ok(Object.values(rulesOf(name)).every((rule) => rule === 'unknown'), name);
+    const { order_min_yen: orderMin, ...rest } = rulesOf(name);
+    assert.ok(Object.values(rest).every((rule) => rule === 'unknown'), name);
+    assert.equal(orderMin.v, null, `${name}.order_min_yen`);
   }
+});
+
+test('注文の義務の最低額（order_min_yen）: まねきねこだけ 451 円（全店共通の注記）、ほかは null。根拠つきで common に出る', () => {
+  for (const [name, chain] of Object.entries(policies().chains)) {
+    const rule = chain.rules.order_min_yen;
+    assert.ok(rule && rule !== 'unknown', name);
+    assert.equal(rule.v, name === 'maneki' ? 451 : null, name);
+    assert.ok(rule.basis && rule.src && rule.checked && rule.expires, name);
+  }
+  assert.match(rulesOf('maneki').order_min_yen.basis, /451円\(税込\)以上のドリンクを1品/);
+  const { rows } = C.buildCommonRows(policies(), { today: '2026-11-30' });
+  const maneki = rows.find((row) => row.id === 'chain/maneki');
+  assert.equal(maneki.rules.order_min_yen.v, 451);
+  assert.equal(maneki.rules.order_min_yen.expires, undefined);
+  for (const row of rows) assert.deepEqual(L.validateCommonLine(row), [], row.id);
+  // 形の誤り: 小数・負・文字列は書けない。null と "unknown" は書ける
+  const line = (rule) => ({ ...maneki, rules: { ...maneki.rules, order_min_yen: rule } });
+  const base = maneki.rules.order_min_yen;
+  for (const v of [451.5, -1, '451']) assert.notDeepEqual(L.validateCommonLine(line({ ...base, v })), [], String(v));
+  assert.deepEqual(L.validateCommonLine(line({ ...base, v: null })), []);
+  assert.deepEqual(L.validateCommonLine(line('unknown')), []);
+  // 期限を過ぎた根拠は unknown にする（ほかの規則と同じ）
+  const late = C.buildCommonRows(policies(), { today: '2027-06-01' }).rows.find((row) => row.id === 'chain/maneki');
+  assert.equal(late.rules.order_min_yen, 'unknown');
 });
 
 test('照合済みの規則: ジャンカラ solo=overlay、ビッグエコーの優先は祝前→祝→曜日、まねきねこ・カラオケ館 solo=same', () => {
