@@ -264,17 +264,27 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
 
     prefecture = street = ""
     lat = lng = None
+    # 構造化データが 2 つある店がある（西中洲店: 1 つ目の streetAddress は都道府県と市区町村がない）。
+    # 都道府県から始まる住所を優先し、なければ都道府県・市区町村を前に付ける
+    found = []
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             info = json.loads(script.string or "")
         except json.JSONDecodeError:
             continue
         if isinstance(info, dict) and isinstance(info.get("address"), dict):
-            prefecture = info["address"].get("addressRegion", "")
-            street = info["address"].get("streetAddress", "")
-            geo = info.get("geo") or {}
-            lat, lng = geo.get("latitude"), geo.get("longitude")
-            break
+            found.append(info)
+    if found:
+        best = next((i for i in found if i["address"].get("addressRegion")
+                     and i["address"].get("streetAddress", "").startswith(i["address"]["addressRegion"])),
+                    found[0])
+        prefecture = best["address"].get("addressRegion", "")
+        street = best["address"].get("streetAddress", "")
+        locality = best["address"].get("addressLocality", "")
+        if prefecture and not street.startswith(prefecture):
+            street = prefecture + ("" if street.startswith(locality) else locality) + street
+        geo = next((i.get("geo") for i in [best] + found if i.get("geo")), None) or {}
+        lat, lng = geo.get("latitude"), geo.get("longitude")
 
     access = ""
     if address:

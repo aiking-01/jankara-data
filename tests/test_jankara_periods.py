@@ -81,5 +81,16 @@ class PeriodTabsTest(unittest.TestCase):
         self.assertIn("4.period_tables[1]: 通常料金がすべて欠損", issues)
 
 
+    def test_address_prefers_full_ldjson(self):
+        html = (ROOT / "tests" / "fixtures" / "jankara_shop226_two_ldjson_20261130.html").read_text(encoding="utf-8")
+        shop = u.parse_shop(226, html, date(2026, 11, 30))
+        self.assertEqual(shop["prefecture"], "福岡県")
+        self.assertTrue(shop["address"].startswith("福岡県福岡市中央区西中洲11-5"), shop["address"])
+        self.assertIsNotNone(shop["lat"])
+        issues = []
+        validate_data._location(shop, "226", issues)
+        self.assertEqual(issues, [])
+
+
 if __name__ == "__main__":
     unittest.main()
