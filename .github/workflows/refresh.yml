@@ -8,6 +8,10 @@ on:
         description: '全店を取り直す（締め切りまで、古い順に）'
         type: boolean
         default: false
+      v3_accept_drop:
+        description: 'v3 で、行数の急な減少を正しい減少として受け入れる名前（カンマ区切り。例: maneki）。この回だけ効く'
+        type: string
+        default: ''
   schedule:
     # Daily 04:10 JST (previous day 19:10 UTC)
     - cron: '10 19 * * *'
@@ -54,7 +58,8 @@ jobs:
 
       # v2 の関門（落ちると巡回も v2 の公開もしない）。v3 の試験（tests/test_v3_*.py）は入れない: v3 の失敗や、v3 の試験が
       # 縛られている実データ（chains.json など）の変化で、巡回と v2 の公開を止めない。v3 の試験は data-safety.yml が PR と
-      # コードの変更で流し、毎日の v3 の段は push_data.sh（v2 の push の後）が node の試験を流す
+      # コードの変更で流し、毎日の v3 の段は push_data.sh（v2 の push の後）が node の試験を流す（固定データの試験は関門、
+      # 実データの試験は知らせるだけ。schema/v3/SPEC.md 2.4）
       - name: Test parsers
         env:
           JANKARA_TESTING: '1'
@@ -173,11 +178,15 @@ jobs:
 
       # 元データを先に積み、最新の main の上で金額への変換、確認、圧縮をしてプッシュする。
       # ocr.yml と同時に動いて main が先に進んでも、dist を作り直して再試行するので結果を失わない。
-      # v3（dist/v3）は v2 の公開の後に作る。v3 が失敗しても v2 は公開し、出力 v3（ok・partial・failed）で知らせる
+      # v3（dist/v3）は v2 の公開の後に作る。v3 が失敗しても v2 は公開し、出力 v3（ok・partial・failed・skipped）と
+      # v3_reasons（理由）で知らせる。skipped は v2 を公開できず v3 の段に進まなかった回（この手順は失敗になる）
       - name: Publish data
         id: publish
         continue-on-error: true
         shell: bash
+        env:
+          # 手で動かしたときだけ。行数の急な減少を受け入れる名前（validate_data.py --stage v3。SPEC 2.4）
+          V3_ACCEPT_DROP: ${{ inputs.v3_accept_drop }}
         run: |
           set -euo pipefail
           # 確かめた日時を先に移す。select_changes.py が日時だけの変更を戻すと、確かめたことが分からなくなる
@@ -197,6 +206,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          V3_REASONS: ${{ steps.publish.outputs.v3_reasons }}
         shell: bash
         run: |
           set -euo pipefail
@@ -210,13 +220,22 @@ jobs:
           # v3 だけが失敗した回（v2 は公開できた）も知らせる。v3 は前回のまま配られ続ける
           v3='${{ steps.publish.outputs.v3 }}'
           if [[ "${{ steps.publish.outcome }}" == "success" && "$v3" != "ok" ]]; then failed=1; fi
+          # v3 の結果の読み方（ocr.yml と同じ）
+          case "$v3" in
+            ok) v3_note='' ;;
+            '') v3_note='v3 の結果がありません（publish が途中で止まりました。v3 の失敗とは限りません。publish のログを見てください）' ;;
+            skipped) v3_note='v2 を公開できなかったので、v3 の段に進んでいません' ;;
+            partial) v3_note='v3 は公開しましたが、知らせることがあります（前回のまま残した名前・実データの試験・規則の期限など。publish のログの ::error::・::warning:: を見てください）' ;;
+            *) v3_note='v2 は公開できましたが、v3 の公開に失敗しました（v3 は前回のまま配られ続けます）' ;;
+          esac
+          if [[ -n "${V3_REASONS:-}" ]]; then v3_note="${v3_note}"$'\n'"v3 の理由: ${V3_REASONS}"; fi
           title='[Data CI] Refresh requires attention'
           current="$(gh issue list --state open --limit 100 --json number,title \
             --jq '.[] | select(.title=="[Data CI] Refresh requires attention") | .number' | head -n 1)"
           if [[ "$failed" == 1 ]]; then
-            body="$(printf 'Refreshの失敗・配信鮮度の異常を検出しました。\n\n実行ログ: %s\n\npublish=%s / v3=%s / manifest=%s\n\n個別ステップの結果と公開manifestを確認してください。古い正常データは残し、検査を無効化しないでください。\n' \
+            body="$(printf 'Refreshの失敗・配信鮮度の異常を検出しました。\n\n実行ログ: %s\n\npublish=%s / v3=%s / manifest=%s\n%s\n\n個別ステップの結果と公開manifestを確認してください。古い正常データは残し、検査を無効化しないでください。\n' \
               "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              "${{ steps.publish.outcome }}" "${v3:-none}" "${{ steps.freshness.outcome }}")"
+              "${{ steps.publish.outcome }}" "${v3:-none}" "${{ steps.freshness.outcome }}" "$v3_note")"
             if [[ -z "$current" ]]; then
               gh issue create --title "$title" --body "$body"
             else

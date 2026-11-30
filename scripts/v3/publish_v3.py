@@ -8,14 +8,18 @@ dist/v3/f/<name>.<from>-<to>.d.xz（差分）（schema/v3/SPEC.md 2 章）。
 手順:
 1. build/v3/<name>.jsonl を決まった書き方に組み直し（format.py）、lib.mjs の checkLines で確かめる。
    チェーンの day_precedence は、公開する common の chain/<name> の規則を渡す。
-   - 店が 0 の名前、build/v3 に無い名前は manifest に載せない（端末から消える）。消えるのは、変換の一覧
-     （convert_v3.mjs の CONVERTERS）から外した名前だけ。
+   - manifest から外す（端末から消える）のは 2 つだけ: build/v3 に無く、変換の失敗（convert.json の failed）にも無い名前
+     （変換の一覧＝convert_v3.mjs の CONVERTERS から外した名前）と、店が 0 行の名前。
    - 検査に通らない名前は、前回の項目をそのまま残し（seq・sha256・checked_at・fresh も前回のまま）、::error:: で知らせる。
    - 次の名前も同じく前回の項目を残す（前回が無ければ載せない）。どちらも ::error:: で、前回の確認から何日たつかも書く。
+     必須の common・chains・jankara でも同じ（P2。前回の項目を残してほかの名前は公開する）。
      - 変換が落ちた名前（build/v3/convert.json の failed にあり、本体が無い）。一時的な失敗で端末から消さない。
-     - validate_data.py --stage v3 --repair が残すと決めた名前（build/v3/hold.json。行の数の急な減り・異常な店が多すぎる
-       など、そのチェーンだけの異常。v3 全体は止めない）。
-   - 必須の common・chains・jankara がそろわなければ、何も書かずに失敗する。
+     - validate_data.py --stage v3 --repair が残すと決めた名前（build/v3/hold.json。行の数の急な減り・異常な店が多すぎる・
+       壊れによる金額なしへの崩れなど、その名前だけの異常。v3 全体は止めない。期間・告知による崩れは検査が残さず、ここでは
+       新しい本体を公開する。SPEC 2.4 の P2）。
+   - 前回の項目を残すのは、前回の本体が f/ にあり、xz の大きさ・解いた大きさ・sha256 が前回の項目と合うときだけ（DELTA-02）。
+     d のうち、差分のファイルが無いか、大きさ・1 行目（name・from・to・to_sha256）が合わないものは外す。
+   - 必須の common・chains・jankara がそろわなければ（前回の項目でも埋められなければ）、manifest を書かずに失敗する。
 2. 店ごとの確認日時から checked_at と fresh を決める（2.3）。fresh は本体の店の行の順に 1 文字ずつ: 店の確認日（日本時間）が
    checked_at の日より何日前かを 36 進の 1 文字（35 日以上は z）、確認日時の無い店は "-"。common・chains は ""。
    - source/seen.json で追うチェーン（ジャンカラを含む）は、seen の最終確認日時と元データの checked_at の新しい方
@@ -31,14 +35,19 @@ dist/v3/f/<name>.<from>-<to>.d.xz（差分）（schema/v3/SPEC.md 2 章）。
    files が前回とまったく同じなら manifest を書き直さない（新しい rev を出さない）。
 4. 古い f/ を片付ける。今の manifest が指す本体と差分、history.json の版の本体（差分の基点）、manifest から外れて 24 時間以内のものは残す。
    外れた時刻は dist/v3/retired.json（{"f/<file>": 外れた UNIX 秒}）に残す。記録の無いファイルは、見つけた時刻から数える。
+   時刻は前の manifest の rev より前にしない（実行機の時計が戻った回に、24 時間を待たずに消さない。IFAIL2-02）。
 
 使い方: python scripts/v3/publish_v3.py [--root <jankara-data>] [--now <UNIX 秒>]
 終了コード: 0 は manifest が正しい組を指している（検査に通らず前回のまま残した名前があっても 0。::error:: で知らせる）。
-1 は何も書き換えていない（必須の名前がそろわない、前の manifest が読めない、同じパスに違う中身、lib を動かせない）。
+1 は manifest を書き換えていない（前回の manifest が指す組はそのまま。必須の名前がそろわない、前の manifest が読めない、
+同じパスに違う中身、lib を動かせない、書いた f/ を読み直せない）。f/ に書いた新しいファイルは残りうるが、manifest から
+指されないので、片付けが 24 時間後に消す（CI では push_data.sh が dist/v3 を前回に戻す）。manifest を書いた後の
+history.json・retired.json の書き込みで止まった回も、manifest は正しい組を指している（次の回が前の manifest から作り直す）。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -68,7 +77,6 @@ CONVERT_FILE = "convert.json"
 HOLD_FILE = "hold.json"
 FILE_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})\.jsonl\.xz$")
 DELTA_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})-([1-9][0-9]{0,15})\.d\.xz$")
-ENTRY_KEYS = ("seq", "schema", "sha256", "size", "xz", "count", "checked_at", "fresh", "d")
 # 名前ごとに、manifest が指したことのある seq（新しい順に HISTORY_KEEP 個。今の seq を含む）。差分の基点と、残す本体を決める
 HISTORY_FILE = "history.json"
 DELTA_BASES = 7                   # 差分を作る前の版の数
@@ -311,8 +319,17 @@ def _kept_age(entry: dict, now: int) -> str:
 
 
 def _previous_file_ok(out: Path, name: str, entry: dict) -> bool:
+    """前の版の本体が前回の項目どおりか: xz の大きさ、解いた大きさ、sha256（DELTA-02。同じ大きさの別のバイト列を
+    指し続けない。壊れていれば、同じ中身でも新しい seq で書き直し、残す項目としては使わない）。"""
     path = out / file_path(name, entry["seq"])
-    return path.is_file() and path.stat().st_size == entry["xz"]
+    try:
+        if not path.is_file() or path.stat().st_size != entry["xz"]:
+            return False
+        payload = v3.decompress(path.read_bytes())
+    except (OSError, v3.FormatError):
+        return False
+    size = entry.get("size")
+    return (size is None or len(payload) == size) and hashlib.sha256(payload).hexdigest() == entry["sha256"]
 
 
 def _previous_common(out: Path, entry: dict | None) -> v3.Body | None:
@@ -369,11 +386,22 @@ def _write_history(out: Path, history: dict) -> None:
 
 
 def _existing_deltas(out: Path, name: str, entry: dict) -> dict:
-    """項目の d のうち、差分のファイルがあり大きさの合うもの。"""
+    """項目の d のうち、差分のファイルがあり、xz の大きさ・解いた大きさ・1 行目（name・from・to・to_sha256）が合うもの
+    （DELTA-02。合わない差分は外す。端末は丸ごと取る）。"""
     kept = {}
     for base, info in entry.get("d", {}).items():
         path = out / delta_path(name, int(base), entry["seq"])
-        if isinstance(info, dict) and path.is_file() and path.stat().st_size == info.get("xz"):
+        if not (isinstance(info, dict) and _is_int(info.get("size")) and path.is_file()
+                and path.stat().st_size == info.get("xz")):
+            continue
+        try:
+            delta = v3.decompress(path.read_bytes(), limit=info["size"])
+            meta = json.loads(delta.split(b"\n", 1)[0])
+        except (OSError, v3.FormatError, ValueError):
+            continue
+        if (len(delta) == info["size"] and isinstance(meta, dict) and meta.get("name") == name
+                and meta.get("from") == int(base) and meta.get("to") == entry["seq"]
+                and meta.get("to_sha256") == entry["sha256"]):
             kept[base] = info
     return kept
 
@@ -410,8 +438,10 @@ def make_deltas(out: Path, name: str, body: v3.Body, body_xz: int, seq: int, bas
     return d, writes
 
 
-def collect_garbage(out: Path, current: set, previous: set, now: int, result: Result) -> None:
-    """current（referenced）に無い f/ の本体と差分を、外れてから 24 時間たったら消す。"""
+def collect_garbage(out: Path, current: set, previous: set, now: int, result: Result, floor: int = 0) -> None:
+    """current（referenced）に無い f/ の本体と差分を、外れてから 24 時間たったら消す。
+    外れた時刻は floor（前の manifest の rev）より前にしない（時計が戻った回に早く消さない。IFAIL2-02）。"""
+    stamp = max(now, floor)
     retired_path = out / RETIRED_FILE
     retired: dict = {}
     broken = False
@@ -425,7 +455,7 @@ def collect_garbage(out: Path, current: set, previous: set, now: int, result: Re
             result.warnings.append(f"{RETIRED_FILE} を読めないので、manifest の外のファイルは今から 24 時間残します")
     before = dict(retired)
     for path in previous - current:
-        retired.setdefault(path, now)
+        retired.setdefault(path, stamp)
     for path in current:
         retired.pop(path, None)
     folder = out / "f"
@@ -437,7 +467,7 @@ def collect_garbage(out: Path, current: set, previous: set, now: int, result: Re
                 continue
             if not (FILE_RE.match(file.name) or DELTA_RE.match(file.name)) or rel in current:
                 continue
-            since = retired.setdefault(rel, now)  # 記録の無いファイル（中断した公開の残りなど）は今から数える
+            since = retired.setdefault(rel, stamp)  # 記録の無いファイル（中断した公開の残りなど）は今から数える
             if now - since >= RETIRE_SECONDS:
                 file.unlink()
                 retired.pop(rel)
@@ -584,7 +614,7 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
         result.manifest = previous
         new_history = next_history(history, files)
         _write_history(out, new_history)
-        collect_garbage(out, referenced(files, new_history), previous_paths, now, result)
+        collect_garbage(out, referenced(files, new_history), previous_paths, now, result, previous["rev"])
         return
     rev = max((previous["rev"] if previous else 0) + 1, now)
     writes, delta_writes = {}, {}
@@ -629,7 +659,8 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
     result.manifest, result.written = manifest, True
     new_history = next_history(history, files)
     _write_history(out, new_history)
-    collect_garbage(out, referenced(files, new_history), previous_paths, now, result)
+    collect_garbage(out, referenced(files, new_history), previous_paths, now, result,
+                    previous["rev"] if previous else 0)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
 import { convertKanShop } from '../scripts/web/ocr.js';
 import { checkLines, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
-import { buildRow, convertKan, convertShop, kanLastSeen, readOne, readShop } from '../scripts/v3/kan.mjs';
+import { buildRow, convertKan, convertShop, kanLastSeen, readDateOf, readOne, readShop } from '../scripts/v3/kan.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const TODAY = '2026-11-30';
@@ -213,6 +213,24 @@ test('読めない店は unknown にして理由を付ける。2 回の読みが
   const changed = { ...fixtures['kan-1'], latest_key: 'other' };
   assert.deepEqual(convertShop('kan-1', changed, { today: TODAY }).row, { id: 'kan-1', status: 'unknown', reason: 'unreadable', detail: 'image-changed' });
   assert.equal(convertShop('kan-1', { ...fixtures['kan-1'], reads: [fixtures['kan-1'].reads[0]] }, { today: TODAY }).row.detail, 'single-read');
+});
+
+test('変換した日に依らない: 画像の中の期間の告知は、変換する日ではなく画像を確かめた日（kanLastSeen）で終わったかを決める', () => {
+  // kan-1 は 2026-11-29 に確かめた。12/10 まで の告知は確かめた日にまだ終わっていないので、変換する日が過ぎても店は unknown のまま
+  const shop = structuredClone(fixtures['kan-1']);
+  shop.reads = shop.reads.map((html) => `${html}<p>★11/20~12/10は特別料金となります。</p>`);
+  assert.equal(readDateOf(shop), '2026-11-29');
+  const base = convertShop('kan-1', shop, { today: TODAY }).row;
+  assert.equal(base.reason, 'period_undatable');
+  for (const today of ['2026-12-12', '2026-12-31', '2027-03-01']) assert.deepEqual(convertShop('kan-1', shop, { today }).row, base, today);
+  // 期間が終わった後に、画像が変わっていないと確かめた記録なら、告知は終わったものとして表を読む（2 回一致の条件はそのまま）
+  const verified = { ...shop, verified_at: Date.UTC(2026, 11, 12, 3) / 1000 };
+  assert.equal(convertShop('kan-1', verified, { today: TODAY }).row.status, 'priced');
+  assert.equal(convertShop('kan-1', { ...verified, reads: [verified.reads[0]] }, { today: TODAY }).row.detail, 'single-read');
+  // 写した 13 店の出力も、today を 2026-11-30 から 2026-12-31 まで進めてバイト単位で同じ
+  const text = (today) => JSON.stringify(convertKan({ shops: fixtures }, { today }).rows);
+  const first = text(TODAY);
+  for (let day = 1; day <= 31; day += 1) assert.equal(text(`2026-12-${String(day).padStart(2, '0')}`), first, `2026-12-${day}`);
 });
 
 test('確認日時: max(verified_at, checked_at)。確かめた記録のない店は 2026-11-25 22:10 UTC', () => {

@@ -222,27 +222,40 @@ function parseAsakara(raw) {
 }
 
 // 学生グループ限定のフリータイム。「OPEN～20:00（受付18:00まで） ドリンクバー込」「受付：18:00～CLOSE ドリンクバー込み」
-// 返す値: ident（窓・最終受付・飲み物）か null
-const STUDENT_ONLY = /^(?:受付[:：]\s*)?(OPEN|\d{1,2}:\d{2})\s*~\s*(CLOSE|翌?\d{1,2}:\d{2})\s*(?:\(受付(\d{1,2}:\d{2})まで\))?\s*(.*)$/;
+// 「受付：」で始まる範囲は受付の範囲（CONV2-05）: 窓は受付の始まり～閉店、受付の終わり（「翌4:00」）は last_entry。
+// 括弧の中の日の例外（「(9日は23:00～COSE)」）は、その日だけ窓が違う。日付の条件を表せないので qualifier（条件付き。見積りに使わない）
+// 返す値: ident（窓・最終受付・飲み物・qualifier?）か null
+const STUDENT_ONLY = /^(受付[:：]\s*)?(OPEN|\d{1,2}:\d{2})\s*~\s*(CLOSE|翌?\d{1,2}:\d{2})\s*(?:\(受付(\d{1,2}:\d{2})まで\))?\s*(.*)$/;
 export function parseStudentOnly(raw) {
-  const m = STUDENT_ONLY.exec(norm(raw).replace(/[〜～]/g, '~'));
+  const m = STUDENT_ONLY.exec(norm(raw).replace(/[〜～]/g, '~').replace(/COSE/g, 'CLOSE'));
   if (!m) return null;
-  const window = parseWindow(`${m[1]}~${m[2]}`);
+  const entryRange = Boolean(m[1]);
+  if (entryRange && m[4]) return null; // 受付の範囲と「（受付…まで）」の両方: どちらが受付の終わりか決まらない
+  const window = parseWindow(`${m[2]}~${entryRange ? 'CLOSE' : m[3]}`);
   if (!window) return null;
   const ident = { kind: 'free', name: '学生グループ限定フリータイム', window };
-  if (m[3]) {
-    const entry = parseLastEntry(m[3], window);
+  const lastEntry = entryRange ? (m[3] === 'CLOSE' ? null : m[3]) : m[4];
+  if (lastEntry) {
+    const entry = parseLastEntry(lastEntry, window);
     ident.last_entry = entry === undefined || entry === null ? '?' : entry;
   }
-  const rest = m[4].replace(/\s+/g, '');
+  const exceptions = m[5].match(/\([^()]*\)/g);
+  if (exceptions) ident.qualifier = clip(exceptions.join(' ').replace(/~/g, '～'));
+  const rest = m[5].replace(/\([^()]*\)/g, '').replace(/\s+/g, '');
   ident.drink = /^ドリンクバー(?:込み?|付き?)$/.test(rest) ? { drink_bar: true } : UNKNOWN_DRINK();
   return ident;
 }
 
 // ---------------------------------------------------------------- 飲み物の条件・注記
 
-// 注文の義務（SPEC.md 5.9）。「1ドリンクオーダー」は one_order、ほかの 1 ドリンク制は one_drink、ドリンクバー無料は義務なし、
-// 飲み物の条件が無いものは unknown、それ以外は other（表示のみ。最低額が分からないので見方 minimum では不明）
+// 注文の義務（SPEC.md 5.9。公式 JSON の drink_type と drink_type_text）。返す値: 義務 {code, text}、null（義務なし）、
+// {note}（義務なし。任意の追加の案内を店の notes に書く）。飲み物の注文の義務は one_drink・one_order・unknown で書き、other にしない（ENG-01）。
+// - 「1ドリンクオーダー」は one_order、ほかの 1 ドリンク制は one_drink。
+// - 「ドリンクバー無料」（追加の文が無いか「ソフトクリーム付ドリンクバー」）は義務なし。
+// - 「ドリンクバー無料・ソフトクリーム有料」（追加の文が「ソフトクリーム食べ放題＋100円」）: ドリンクバーは込みで、ソフトクリームは
+//   頼まなくてよい追加（drink_bar は true）。飲み物の義務ではないので order_requirements に入れず、文は店の notes に書く。
+// - 「ドリンクバー無料」なのに追加の文に「ドリンクバー＋590円」「学生会員はドリンクバー無料」がある（区分で違う・食い違う）、知らない書き方、
+//   飲み物の条件が無いもの: 注文が要るか・最低額が公式から決まらないので unknown（文は残す）
 function drinkRequirement(plan, key) {
   const drink = plan[`${key}_drink`]?.[0];
   const type = norm(drink?.drink_type);
@@ -251,7 +264,9 @@ function drinkRequirement(plan, key) {
   const text = clip(extra ? `${type}${type ? '（' : ''}${extra}${type ? '）' : ''}` : type);
   if (/1ドリンク|1オーダー|ワンオーダー|ワンドリンク/.test(type)) return { code: /オーダー/.test(type) ? 'one_order' : 'one_drink', text };
   if (/ドリンクバー無料/.test(type) && (!extra || /^ソフトクリーム付き?ドリンクバー$/.test(extra))) return null;
-  return { code: 'other', text };
+  if (/^ドリンクバー無料・ソフトクリーム有料$/.test(type.replace(/\s+/g, ''))
+      && (!extra || /^ソフトクリーム(?:食べ放題)?\+\d+円$/.test(extra.replace(/\s+/g, '')))) return { note: text };
+  return { code: 'unknown', text };
 }
 
 // ソフトドリンクの飲み放題が金額に込みか（jankara/docs/report/07-drink-display.md §5。公式 JSON の drink_type と drink_type_text）。
@@ -391,9 +406,10 @@ function withOptional(plan, extra) {
 // morning: morningLayout の結果（昼だけ）。あれば 30 分の昼の時間帯を朝（OPEN～受付の終わり）とその後に分ける
 function plansForDaypart(plan, prefix, dp, specs, tally, notes, morning = null) {
   const drink = drinkRequirement(plan, dp.key);
-  const drinkExtra = { order_requirements: drink ? [drink] : undefined, drink_bar: drinkBarOf(plan, dp.key) };
+  const drinkExtra = { order_requirements: drink?.code ? [drink] : undefined, drink_bar: drinkBarOf(plan, dp.key) };
   const out = [];
   const note = (text) => { if (!notes.includes(text)) notes.push(text); };
+  if (drink?.note) note(clip(`${dp.name}の飲み物: ${drink.note}`, 500));
   const slot = (band, rows) => withOptional({ kind: 'unit', name: '30分', category: 'slot', band, unit: 30, group: dp.name, rows }, drinkExtra);
   if (dp.key === 'noon' && morning) {
     // 朝の時間帯の 30 分は、朝の料金の文がある曜日の行だけ "?"（昼の金額を当てない）

@@ -528,14 +528,41 @@ test('コマンド: --source --out --today で書き、lib の検査に通る（
   }
 });
 
-test('today が違えば告知の年が変わる（年末年始の後は次の年末年始）', () => {
-  const row = priced(clone(tabbed['4']), '2027-01-02');
-  assert.equal(row.notices[0].to, '2027-01-03');
-  // 期間タブの日付は取得した日の年で読まれている（update_prices）。告知は今日基準の季節だけが期間に効く
-  assert.equal(tableFor(row.schedule.regular, '2026-12-04'), '?');
-  const later = priced(clone(sourceShops.get(262)), '2027-01-10');
-  assert.equal(later.notices[0].from, '2027-12-03');
-  assert.equal(later.schedule.regular.periods[0].from, '2027-12-03');
+test('告知の年は、変換する日ではなく店を読んだ日（checked_at）で決める（読んだ日が年末年始の後なら次の年末年始）', () => {
+  // 4 番は 2026-11-29 に読んだ。変換する日が年末年始の中でも後でも、読んだ日の季節（2026-12〜2027-01-03）のまま
+  for (const today of [TODAY, '2027-01-02', '2027-01-10']) {
+    const row = priced(clone(tabbed['4']), today);
+    assert.equal(row.notices[0].to, '2027-01-03', today);
+    // 期間タブの日付は取得した日の年で読まれている（update_prices）。告知は読んだ日基準の季節だけが期間に効く
+    assert.equal(tableFor(row.schedule.regular, '2026-12-04'), '?', today);
+  }
+  const shop = sourceShops.get(262);
+  const before = priced(clone(shop), TODAY);
+  assert.equal(before.notices[0].from, '2026-12-04');
+  // 変換する日が季節を過ぎても、読み直すまで同じ（変換する日で本体を変えない。SPEC 5.8）
+  assert.deepEqual(priced(clone(shop), '2027-01-10'), before);
+  // 季節の後（2027-01-10）に読み直した記録なら、次の季節
+  const reread = priced({ ...clone(shop), checked_at: Date.UTC(2027, 0, 10, 3) / 1000 }, TODAY);
+  assert.equal(reread.notices[0].from, '2027-12-03');
+  assert.equal(reread.schedule.regular.periods[0].from, '2027-12-03');
+  // 読んだ日が無い記録だけ、元データの updated_at、それも無ければ変換する日で代える
+  const { checked_at: _, ...unread } = clone(shop);
+  assert.equal(J.convertShop(unread, { today: '2027-01-10' }).notices[0].from, '2027-12-03');
+  assert.equal(J.convertShop(unread, { today: '2027-01-10', updatedAt: shop.checked_at }).notices[0].from, '2026-12-04');
+  assert.equal(J.readDateOf(shop), '2026-11-29');
+});
+
+test('変換した日に依らない: 告知の文のある店（4・226 番と 16 店）の出力は、today を 2026-11-30 から 2027-03-31 まで進めてもバイト単位で同じ', () => {
+  const source = readJson(join(FIXTURES, 'source_shops.json'));
+  const text = (today) => JSON.stringify([
+    J.convertJankara(clone(source), { today }).rows,
+    ['4', '226'].map((id) => J.convertShop(clone(tabbed[id]), { today })),
+  ]);
+  const base = text(TODAY);
+  assert.ok(base.includes('年末年始料金'));
+  const changed = [];
+  for (let today = L.addDays(TODAY, 1); today <= '2027-03-31'; today = L.addDays(today, 1)) if (text(today) !== base) changed.push(today);
+  assert.deepEqual(changed, []);
 });
 
 test('出力は元データの店の情報（名前・住所・位置）を丸めて持つ。lat・lng は 5 桁、changed_at は 0 なら書かない', () => {
@@ -625,6 +652,33 @@ test('CONVA-06: 告知の語に無い名前の特別料金（クリスマス料�
   const plain = priced(baseShop({ alerts: [], alert_texts: [RESUME, 'ご予約はお早めにお願いいたします。'] }));
   assert.deepEqual(plain.schedule.regular.periods, []);
   assert.equal(plain.notices, undefined);
+});
+
+test('CONV2-01: 料金・告知の語の無い日付つきの文も捨てない。読めればその日を "?"、読めなければ period_undatable', () => {
+  // 「12月24日・25日はフリータイムのご利用を休止」: プランの有無が変わる日。通常の表のまま確定にしない
+  const rest = priced(baseShop({ alerts: [], alert_texts: ['12月24日・25日はフリータイムのご利用を休止いたします。'] }));
+  assert.deepEqual(seasonDays(rest), [['2026-12-24', '2026-12-25']]);
+  assert.equal(rest.schedule.regular.periods[0].reason, 'period_unknown');
+  assert.equal(rest.notices.length, 1);
+  assert.deepEqual([rest.notices[0].from, rest.notices[0].to], ['2026-12-24', '2026-12-25']);
+  // 営業時間の短縮（「12月31日は22:00閉店」）も、その日を "?"
+  const short = priced(baseShop({ alerts: [], alert_texts: ['12月31日（木）は22:00閉店となります。'] }));
+  assert.deepEqual(seasonDays(short), [['2026-12-31', '2026-12-31']]);
+  // 範囲・月の省略・M/D の書き方
+  const range = priced(baseShop({ alerts: [], alert_texts: ['12月30日～1月2日は全室禁煙となります。', '12/24は深夜フリータイムを休止します。'] }));
+  assert.deepEqual(seasonDays(range), [['2026-12-24', '2026-12-24'], ['2026-12-30', '2027-01-02']]);
+  // 料金の告知と並んでも、両方の日が "?"
+  const both = priced(baseShop({ alerts: ['年末年始'], alert_texts: ['12月29日～1月3日は年末年始料金を適用いたします。', '12月24日は22:00閉店となります。'] }));
+  assert.deepEqual(seasonDays(both), [['2026-12-24', '2026-12-24'], ['2026-12-29', '2027-01-03']]);
+  // 日付はあるが、型に当たらない文は推測せず店ごと不明
+  for (const text of ['12月下旬から1月上旬は混雑が予想されます。', '2026年12月24日より営業時間を変更いたします。', '12月24日頃は混雑が予想されます。']) {
+    const row = convert(baseShop({ alerts: [], alert_texts: [text] }));
+    assert.equal(row.status, 'unknown', text);
+    assert.equal(row.reason, 'period_undatable', text);
+  }
+  // 日付の無い文と、通常に戻る日だけを言う文（「1月4日以降は通常営業」）は今までどおり期間を作らない
+  const plain = priced(baseShop({ alerts: [], alert_texts: ['ご予約はお早めにお願いいたします。', 'フリータイムは混雑時に制限する場合がございます。', '※1月4日以降は通常営業となります。'] }));
+  assert.deepEqual(plain.schedule.regular.periods, []);
 });
 
 test('M1SILENT-02: 告知の欄を読めていない店（alert_texts が null・欄が無い）は、告知の語が無くても period_undatable', () => {

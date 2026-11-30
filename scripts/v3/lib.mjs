@@ -733,11 +733,18 @@ function checkHours(hours, path, err) {
   }
 }
 
-// 注文の義務（SPEC.md 5.9）: code unknown は最低額を持たない。unknown と、ほかの義務を並べない（分からないなら 1 つ）
+// 飲み物の注文を思わせる語（web/engine3.js の DRINK_WORDS と同じ）。code other の文にあれば変換の誤り（ENG-01）
+const ORDER_DRINK_WORDS = /ドリンク|オーダー|注文|飲み放題/;
+
+// 注文の義務（SPEC.md 5.9）: code unknown は最低額を持たない。unknown と、ほかの義務を並べない（分からないなら 1 つ）。
+// 飲み物の注文の義務は one_drink・one_order・unknown で書く。other は金額に関わらない条件（会員証の提示など）だけ（ENG-01）
 function checkRequirements(list, path, err) {
   if (!list) return;
   list.forEach((item, i) => {
     if (item.code === 'unknown' && item.min_yen !== undefined) err(`${path}[${i}].min_yen`, 'code unknown の義務に最低額は書きません');
+    if (item.code === 'other' && ORDER_DRINK_WORDS.test(String(item.text ?? '').normalize('NFKC'))) {
+      err(`${path}[${i}]`, 'code other の義務に飲み物の注文の文があります（one_drink・one_order・unknown で書きます）');
+    }
   });
   if (list.length > 1 && list.some((item) => item.code === 'unknown')) err(path, 'code unknown の義務は 1 つだけで書きます');
 }

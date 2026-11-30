@@ -18,6 +18,10 @@
 // - ほかの店で見つかった料金の告知の期間は、その告知を最初に見た日時より前に確かめた店にも "?" で当てる（歌広場と同じ守り。
 //   3 日に 1 回しか取らないので、全店に出た告知にまだ気づいていないかもしれない。CONVC-01）。v2 にはこの守りが無い。
 // - 注記・告知は 32 件で切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる。
+// - 出力は元データ（店の記録と、店を取った日 checked_at）と source/seen.json だけで決まり、変換する日（today）に依らない（CONV2-02。
+//   コート・ダジュールと同じ考え。同じ元データなら毎日の本体がバイト単位で同じ）。終わった期間も捨てず、元データから告知が
+//   消えたときだけ消える（過去の期間は先の日の金額を変えない）。年の無い日付は、表を取った日に一番近い年に読む。
+//   today を使うのは、店に checked_at が無いときの「取った日」の代わりだけ。
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -77,8 +81,10 @@ const isMoneySentence = (s) => PERIOD_WORDS.test(s) || (PRICE_WORD.test(s) && CH
 const isHoursSentence = (s) => HOURS_WORD.test(s) && /変更|なります|変わ|短縮|延長|休業|のみ|いたします|します|です/.test(s);
 
 // 告知の文章（複数）を読んで、期間・営業時間の変更・注記・店を unknown にする理由に分ける。
-// blocks: 文章の配列（1 つに複数の文があってよい）。today: 'YYYY-MM-DD'（変換する日、日本時間）。
+// blocks: 文章の配列（1 つに複数の文があってよい）。today: 'YYYY-MM-DD'（変換する日、日本時間）。captured も ref も無いときの
+// 年の基準にだけ使う。
 // captured: 表を取った日（日本時間の 'YYYY-MM-DD'）。null なら分からないので、期間があれば期間の中で取ったとみなす。
+// ref: 年の無い日付を読む基準の日（captured が null のときだけ使う。ほかの店に当てる期間を、その店を取った日で読むため）。
 // 戻り値: {
 //   periods: [{from, to, label}]   料金が変わる期間（表は "?"）。to が null は終わりなし。重なりは 1 つにまとめる
 //   hours: [{from, to, text}]      営業時間の変更の告知（to が null は終わりなし）
@@ -86,15 +92,17 @@ const isHoursSentence = (s) => HOURS_WORD.test(s) && /変更|なります|変わ
 //   notes: [文]                    日付のない注意書き（注記）
 //   reason, detail                 店を unknown にする理由（無ければ null）。優先: tax_excluded > period_undatable > period_no_table > notice_unclear
 //   covered: Set<文>               期間・営業時間の変更として読み取った文（v2 の変換に渡す前に取り除く用）
-//   sighted: [{from, to, price}]   料金・プランの告知に読めた期間すべて（取った日・今日で捨てる前。ほかの店に当てる用）。price は料金の語があるか
+//   sighted: [{from, to, price}]   料金・プランの告知に読めた期間すべて（ほかの店に当てる用）。price は料金の語があるか
 // }
 // 料金・営業時間の語が無くても、日付の読める文（「12月24日はフリータイムのご利用はできません」）は、その期間を料金の告知と
 // 同じに扱う（期間 "?"）。日付の無い文でも、プランや割引を止める語（休止・対象外 など）があれば notice_unclear（CONVC-07）。
-// 期間は、最後の日の翌日（前日の夜の続き）まで残す（v2 の notOver と同じ。CONVC-11）。
+// 終わった期間も捨てない（変換する日・取った日で本体を変えない。CONV2-02。期間が終わった後に取った表の古い告知も、過去の期間に残す）。
+// 重なる・隣り合う期間は mergeDatePeriods で 1 つにまとめる（label はまとめた後の範囲。CONV2-03）。
 // strict: true なら、どれにも当たらない文（知らない形の告知）があれば notice_unclear（歌広場。v2 の noticePeriods と同じ守り）
-export function analyzeNotices(blocks, { today, captured = null, strict = false } = {}) {
-  const todayNum = dayNumber(today);
+export function analyzeNotices(blocks, { today, captured = null, ref = null, strict = false } = {}) {
   const capNum = captured ? dayNumber(captured) : null;
+  // 年の無い日付を読む基準の日。表を取った日（無ければ ref、それも無ければ変換する日）
+  const baseNum = capNum ?? dayNumber(ref ?? today);
   const result = { periods: [], hours: [], notices: [], notes: [], reason: null, detail: null, covered: new Set(), sighted: [] };
   const fails = [];
   const fail = (reason, detail) => fails.push({ reason, detail: cut(soft(detail), 120) });
@@ -114,7 +122,7 @@ export function analyzeNotices(blocks, { today, captured = null, strict = false 
       const hours = isHoursSentence(sentence);
       // 営業時間の変更の文の「期間中」は料金の語ではない。料金・価格・金額の語があるときだけ料金の告知としても読む
       const moneyWords = hours ? /料金|価格|金額/.test(sentence) && isMoneySentence(sentence) : isMoneySentence(sentence);
-      const windows = noticeWindows(sentence, todayNum);
+      const windows = noticeWindows(sentence, baseNum);
       // 料金・営業時間の語の無い、日付つきの文は、プランの有無が変わる期間として料金の告知と同じに扱う
       const plain = !moneyWords && !hours;
       const money = moneyWords || (plain && windows.length > 0);
@@ -149,10 +157,10 @@ export function analyzeNotices(blocks, { today, captured = null, strict = false 
           if (money && (moneyWords || PLAN_WORD.test(sentence) || DENY_WORD.test(sentence))) fail('period_undatable', sentence);
           else if (hours && Array.isArray(window)) {
             // 「12月31日まで営業時間を短縮」: 取った日から X まで（CONVC-12）。X が読めなければ注記
-            const end = untilDay(sentence, todayNum);
-            const start = capNum ?? todayNum;
+            const end = untilDay(sentence, baseNum);
+            const start = capNum ?? baseNum;
             if (end === null) result.notes.push(cut(sentence, 500));
-            else if (end >= start && end >= todayNum - 1) {
+            else if (end >= start) { // X を過ぎても捨てない（変換する日で本体を変えない。CONV2-02）
               result.hours.push({ from: start, to: end, text: cut(sentence, 500) });
               result.notices.push({ text: cut(sentence, 500), from: dateOf(start), to: dateOf(end) });
             }
@@ -160,19 +168,17 @@ export function analyzeNotices(blocks, { today, captured = null, strict = false 
           continue;
         }
         const [from, to] = window;
-        // 最後の日の翌日（前日の夜の続き）まで残す
-        const past = to !== Infinity && to < todayNum - 1;
         if (money) result.sighted.push({ from: dateOf(from), to: dateOf(to), price: moneyWords });
         if (money) {
           const inside = capNum === null || (capNum >= from && capNum <= to);
           if (inside) fail('period_no_table', sentence);
-          else if (capNum > to) continue; // 期間が終わった後に取った表。告知は古い文章
-          else if (!past) {
-            periods.push({ from, to, label: cut(sentence, 80) });
+          else {
+            // 終わった期間（期間が終わった後に取った表の古い告知も）も捨てない。過去の期間は先の日の金額を変えない（CONV2-02）
+            periods.push({ from: dateOf(from), to: dateOf(to), label: cut(sentence, 80) });
             result.notices.push({ text: cut(sentence, 500), from: dateOf(from), to: dateOf(to) });
           }
         }
-        if (hours && !past) {
+        if (hours) {
           result.hours.push({ from, to, text: cut(sentence, 500) });
           if (!money) result.notices.push({ text: cut(sentence, 500), from: dateOf(from), to: dateOf(to) });
         }
@@ -187,14 +193,7 @@ export function analyzeNotices(blocks, { today, captured = null, strict = false 
     }
   }
 
-  periods.sort((a, b) => a.from - b.from || a.to - b.to);
-  const merged = [];
-  for (const period of periods) {
-    const last = merged.at(-1);
-    if (last && period.from <= last.to + 1) last.to = Math.max(last.to, period.to);
-    else merged.push({ ...period });
-  }
-  result.periods = merged.map((p) => ({ from: dateOf(p.from), to: dateOf(p.to), label: p.label }));
+  result.periods = mergeDatePeriods(periods);
   result.hours = result.hours.map((h) => ({ from: dateOf(h.from), to: dateOf(h.to), text: h.text }));
   const first = REASON_ORDER.map((reason) => fails.find((f) => f.reason === reason)).find(Boolean);
   if (first) {
@@ -205,26 +204,32 @@ export function analyzeNotices(blocks, { today, captured = null, strict = false 
 }
 
 // 「X まで」だけの文の X（日の番号）。「まで」を外して読み直し、日付が 1 つだけなら X。読めなければ null
-function untilDay(sentence, todayNum) {
+function untilDay(sentence, baseNum) {
   if ((sentence.match(/まで|迄/g) ?? []).length !== 1) return null;
-  const windows = noticeWindows(sentence.replace(/まで|迄/, ''), todayNum);
+  const windows = noticeWindows(sentence.replace(/まで|迄/, ''), baseNum);
   if (windows.length !== 1 || !Array.isArray(windows[0]) || windows[0][0] !== windows[0][1]) return null;
   return windows[0][0];
 }
 
-// 期間 [{from, to, label}]（日付の文字列。to が null は終わりなし）を、重なり・隣り合いを 1 つにまとめて並べる
+// 期間 [{from, to, label}]（日付の文字列。from が null は始まりなし、to が null は終わりなし）を、重なり・隣り合いを 1 つにまとめて並べる。
+// まとめた期間の label は「始まり～終わり: 文 / 文」にする（先頭の期間の label のまま残すと、実際に "?" になる範囲と食い違う。CONV2-03）
 export function mergeDatePeriods(periods) {
-  const sorted = [...periods].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const key = (value, edge) => value ?? edge;
+  const sorted = [...periods].sort((a, b) => (key(a.from, '') < key(b.from, '') ? -1 : key(a.from, '') > key(b.from, '') ? 1
+    : key(a.to, '9999') < key(b.to, '9999') ? -1 : key(a.to, '9999') > key(b.to, '9999') ? 1 : 0));
   const out = [];
   for (const period of sorted) {
     const last = out.at(-1);
-    if (last && (last.to === null || period.from <= addDays(last.to, 1))) {
+    if (last && (last.to === null || period.from === null || period.from <= addDays(last.to, 1))) {
       if (last.to !== null && (period.to === null || period.to > last.to)) last.to = period.to;
+      if (!last.labels.includes(period.label)) last.labels.push(period.label);
     } else {
-      out.push({ ...period });
+      out.push({ ...period, labels: [period.label] });
     }
   }
-  return out;
+  return out.map(({ labels, ...period }) => ({
+    ...period, label: labels.length === 1 ? period.label : cut(`${period.from ?? ''}～${period.to ?? ''}: ${labels.join(' / ')}`, 80),
+  }));
 }
 
 // ---- ほかの店の告知（3 日に 1 回の取得で、全店に出た告知にまだ気づいていない店を守る。CONVC-01） ----
@@ -232,7 +237,8 @@ export function mergeDatePeriods(periods) {
 const stamp = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
 
 // 全店の料金の告知の期間と、その告知のある店を取った日時の最小（v2 の convertUtahiroShops の seenAt と同じ）。
-// 期間の中で取った店・期間の後で取った店の告知も数える（取った日で捨てる前の期間）。blocksOf(shop) は店の告知の文章の配列
+// 期間の中で取った店・期間の後で取った店の告知も数える。年の無い日付は、その店を取った日に一番近い年に読む（変換する日に依らない。
+// checked_at の無い店だけ today）。blocksOf(shop) は店の告知の文章の配列
 export function sightedPeriods(records, { today, blocksOf = (shop) => shop.notices }) {
   const seenAt = new Map();
   for (const shop of Object.values(records ?? {})) {
@@ -241,7 +247,8 @@ export function sightedPeriods(records, { today, blocksOf = (shop) => shop.notic
     try {
       const blocks = blocksOf(shop);
       if (!Array.isArray(blocks)) continue;
-      analysis = analyzeNotices(blocks, { today, captured: null });
+      const ref = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
+      analysis = analyzeNotices(blocks, { today, captured: null, ref });
     } catch {
       continue;
     }
@@ -257,14 +264,16 @@ export function sightedPeriods(records, { today, blocksOf = (shop) => shop.notic
 }
 
 // ほかの店の告知の期間（sightedPeriods）のうち、この店に当てるもの borrowed と、この店の表をその期間の中で取ったか inside。
-// 最後に確かめた日時は、元データの checked_at と lastSeen（source/seen.json）の新しいほう。終わった期間（最後の日の翌日より前）、
-// 自分の告知にある期間（analysis.sighted）、自分の期間（analysis.periods）にすっぽり入る期間は当てない
-export function borrowPeriods(others, { checkedAt, lastSeen = 0, today, analysis }) {
+// 最後に確かめた日時は、元データの checked_at と lastSeen（source/seen.json）の新しいほう。自分の告知にある期間（analysis.sighted）、
+// 自分の期間（analysis.periods）にすっぽり入る期間は当てない。終わった期間も当てたまま（変換する日で本体を変えない。CONV2-02）。
+// 当てた期間が外れるのは、この店を告知を見た日時（p.at）より後に確かめたとき（checked_at か seen.json が進んだとき）の 1 回だけ。
+// today は使わない（呼び出しの形を変えないために受け取るだけ）
+export function borrowPeriods(others, { checkedAt, lastSeen = 0, analysis }) {
   const checked = Math.max(stamp(checkedAt), stamp(lastSeen));
   const ownKeys = new Set(analysis.sighted.map((p) => `${p.from}|${p.to}`));
-  const inOwn = (p) => analysis.periods.some((o) => o.from <= p.from && (o.to === null || (p.to !== null && p.to <= o.to)));
-  const borrowed = others.filter((p) => checked < p.at && (p.to === null || p.to >= addDays(today, -1))
-    && !ownKeys.has(`${p.from}|${p.to}`) && !inOwn(p));
+  const inOwn = (p) => analysis.periods.some((o) => (o.from === null || (p.from !== null && o.from <= p.from))
+    && (o.to === null || (p.to !== null && p.to <= o.to)));
+  const borrowed = others.filter((p) => checked < p.at && !ownKeys.has(`${p.from}|${p.to}`) && !inOwn(p));
   const checkedDay = checked ? jstDate(checked) : null;
   const inside = borrowed.find((p) => checkedDay === null || (checkedDay >= p.from && (p.to === null || checkedDay <= p.to))) ?? null;
   return { borrowed, inside };
@@ -543,7 +552,9 @@ export function megabigRow(id, shop, { today, others = [], lastSeen = 0 }) {
   // v2 の変換に渡す。v3 が期間として扱った文は取り除く（v2 は期間の告知があると店ごと外すため）
   const clean = (text) => stripSentences(text, analysis.covered);
   const options = {
-    today,
+    // v2 の読み取りの「今日」は、表を取った日にする（年の読み方と「今日以降の告知」の判定を変換する日に依らせない。CONV2-02）。
+    // 取った日は変換する日以前なので、v2 が店を外す告知は今日で読むより多いか同じ（安全側）
+    today: captured ?? today,
     explicitDays: true,
     notices: (shop.notices ?? []).map(clean),
     links: shop.links ?? [],

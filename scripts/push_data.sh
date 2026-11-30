@@ -13,69 +13,128 @@
 # v3（dist/v3。schema/v3/SPEC.md）は、v2 の公開（元データと dist の commit・push）が済んでから、別のコミットで作って
 # プッシュする。v3 の段（試験・変換・検査・公開・push）には全体の時間の上限 V3_TIME_LIMIT（秒）を付ける。v3 のどの段が
 # 失敗しても、止まって上限で切られても、ジョブごと殺されても、v2 の公開とその回の巡回の結果は push 済みで残る。
-# 失敗した回は dist/v3 を前回のまま戻し（前回の v3 が配られ続ける）、::error:: で知らせる。
-# 結果は GitHub Actions の出力 v3（ok・partial・failed・skipped）に書く（refresh.yml と ocr.yml が通知に使う）。
-# - partial は、公開はしたが知らせることがある回: v3 の試験に通らない（データの値に縛られた試験もあるので、v3 は止めない。
-#   データは検査と lib の検査が守る）、変換が一部の名前を作れない、検査か publish_v3 が ::error:: を出した（一部の名前を
-#   前回のまま残した・チェーンが金額なしに崩れた・規則の根拠の期限が過ぎた／近い）。
+# 失敗した回は dist/v3 を前回のまま戻し（前回の v3 が配られ続ける）、::error:: で知らせる。v3 の段の失敗では終了コードは 0。
+# 結果は GitHub Actions の出力 v3（ok・partial・failed・skipped）と v3_reasons（理由を「、」でつないだもの）に書く
+# （refresh.yml と ocr.yml が通知に使う。SPEC 2.4）。
+# - 試験は 2 つに分ける（SPEC 2.4 の P1）。固定データの試験は関門: 実データ（source/・build/・dist/・chains.json）を
+#   含まない写し（scripts・tests・schema・data）で流し、落ちたら v3 は failed。実データが無いと飛ばす試験は、そこでは
+#   飛ばされる。作業場で流し直して落ちた試験は実データに左右される試験なので、知らせるだけ（::warning:: と partial）。
+# - 名前ごとの異常（変換の失敗・形の誤り・行数の急な減少・異常な店が多すぎる・金額なしへの崩れ）は、検査と publish_v3 が
+#   その名前だけ前回の項目を残し、ほかを公開する（partial。SPEC 2.4 の P2）。前回の項目が無い必須の名前（common・
+#   chains・jankara）に異常があれば、検査が止め、v3 は failed。金額なしへの崩れのうち、主な原因が期間・告知による不明
+#   （period_undatable など。validate_data.py の V3_PERIOD_UNKNOWN）のものは前回の項目を残さず、新しい本体を公開して
+#   知らせる（partial。特別期間に前回の通常料金を出さない）。最初の公開で必須の名前に金額のある店が 0 なら failed。
+# - partial は、公開はしたが知らせることがある回: 実データの試験に通らない、変換が一部の名前を作れない、検査か
+#   publish_v3 が ::error:: を出した（前回の項目を残した名前・金額のある店の数の大きな変化・規則の根拠の期限）。
 # - 検査が店ごとに金額を外した（unknown にした）だけの回は ok（v2 の修復と同じく ::warning:: だけ）。
-# - skipped は v2 を公開できず、v3 の段に進まなかった回（終了コードは 1）。
+# - skipped は v2 を公開できず、v3 の段に進まなかった回（このときスクリプトは 0 以外で終わる）。
 set -euo pipefail
 
 message=$1
 shift
 ATTEMPTS=5
+# 再試行の前に待つ秒（attempt 回目は attempt × RETRY_SLEEP 秒）
+RETRY_SLEEP=${RETRY_SLEEP:-15}
 # v3 の段全体の時間の上限（秒）。refresh は巡回の締め切りの後に約 30 分、ocr の publish ジョブは全部で 30 分しかない
 V3_TIME_LIMIT=${V3_TIME_LIMIT:-900}
 v3_state=skipped
+V3_REASONS_FILE=$(mktemp)
+export V3_REASONS_FILE
 
 finish() {
   # 出力は最後に 1 回だけ書く（再試行のたびに書くと、どれが使われるか分からない）
+  local reasons=""
+  if [ -f "$V3_REASONS_FILE" ]; then
+    reasons=$(awk '!seen[$0]++ { out = out (n++ ? "、" : "") $0 } END { print out }' "$V3_REASONS_FILE")
+    rm -f "$V3_REASONS_FILE"
+  fi
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     echo "v3=$v3_state" >> "$GITHUB_OUTPUT"
+    echo "v3_reasons=$reasons" >> "$GITHUB_OUTPUT"
   fi
   echo "v3: $v3_state"
+  if [ -n "$reasons" ]; then echo "v3 の理由: $reasons"; fi
 }
 trap finish EXIT
 
+# v3 を知らせる理由を 1 つ足す（出力 v3_reasons。同じ理由は 1 回だけ書く）
+v3_reason() {
+  printf '%s\n' "$1" >> "$V3_REASONS_FILE"
+}
+
+# 段を動かす。出力は書きながら表示し（時間の上限で切られても途中までがログに残る。PIPE2-06）、$1 のファイルにも残す
+v3_step() {
+  local log=$1
+  shift
+  "$@" 2>&1 | tee "$log"
+  return "${PIPESTATUS[0]}"
+}
+
 # v3 を作って dist/v3 に書く。0 は公開できた、1 は v3 を公開しない（dist/v3 は前回のまま）、
-# 2 は公開したが知らせることがある（partial）。
+# 2 は公開したが知らせることがある（partial）。理由は v3_reason で書く。
 # timeout の下の別の bash で動かす（export -f）。set -e は効かないので 1 つずつ終了コードを確かめる
 build_v3() {
-  local alert=0
+  local alert=0 log sandbox dir
+  : > "$V3_REASONS_FILE"
   local tests=(tests/v3_*.test.mjs)
-  # v3 の試験は v3 を止めない（policies.json の保守などデータの変化で落ちる試験がある。PIPE-01）。落ちたら partial で知らせる
-  if [ -e "${tests[0]}" ] && ! node --test --test-timeout=120000 "${tests[@]}"; then
-    echo "::error::v3: v3 の試験に通りません。データの検査を通った分は公開を続けます（試験か変換を直してください）"
-    alert=1
+  if [ -e "${tests[0]}" ]; then
+    # 固定データの試験（関門）。実データを含まない写しで流す
+    sandbox=$(mktemp -d)
+    for dir in scripts tests schema data; do
+      if [ -d "$dir" ] && ! cp -R "$dir" "$sandbox/"; then
+        rm -rf "$sandbox"
+        echo "::error::v3: 固定データの試験の写し（$dir）を作れないので、今回は v3 を公開しません（v2 は公開済み）"
+        v3_reason 固定データの試験
+        return 1
+      fi
+    done
+    if ! (cd "$sandbox" && node --test --test-timeout=120000 "${tests[@]}"); then
+      rm -rf "$sandbox"
+      echo "::error::v3: 固定データの試験に通りません。今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"
+      v3_reason 固定データの試験
+      return 1
+    fi
+    rm -rf "$sandbox"
+    # 実データの試験（知らせるだけ）。固定データの試験は上で通ったので、ここで落ちるのは実データに左右される試験
+    if ! node --test --test-timeout=120000 "${tests[@]}"; then
+      echo "::warning::v3: 実データの試験に通りません。データの検査を通った分は公開を続けます（試験か変換を直してください）"
+      v3_reason 実データの試験
+      alert=1
+    fi
   fi
-  # 0 は全部作れた、2 は一部の名前を作れない（publish_v3 がその名前だけ前回の項目を残す）
+  # 0 は全部作れた、2 は一部の名前を作れない（検査と publish_v3 がその名前だけ前回の項目を残すか、止める）、1 は入口の誤り
   local convert=0
   node scripts/v3/convert_v3.mjs || convert=$?
-  if [ "$convert" != 0 ] && [ "$convert" != 2 ]; then
-    echo "::error::v3: 必須の名前（common・chains・jankara）を変換できないので、今回は v3 を公開しません（v2 は公開済み）"
-    return 1
-  fi
-  if [ "$convert" = 2 ]; then alert=1; fi
-  local log
+  case "$convert" in
+    0) ;;
+    2) v3_reason 変換の失敗
+       alert=1 ;;
+    *) echo "::error::v3: convert_v3.mjs が何も作らずに止まった（終了コード $convert）ので、今回は v3 を公開しません（v2 は公開済み）"
+       v3_reason 変換の入口
+       return 1 ;;
+  esac
   log=$(mktemp)
-  if ! python scripts/validate_data.py --stage v3 --baseline origin/main --repair > "$log" 2>&1; then
-    cat "$log"
+  if ! v3_step "$log" python scripts/validate_data.py --stage v3 --baseline origin/main --repair; then
     rm -f "$log"
-    echo "::error::v3: v3 のデータ検査に通らないので、今回は v3 を公開しません（v2 は公開済み）"
+    echo "::error::v3: v3 のデータ検査で止めたので、今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"
+    v3_reason 検査で止めた
     return 1
   fi
-  cat "$log"
-  # 検査の知らせ（前回の項目を残す名前・金額なしへの崩れ・規則の期限）
-  if grep -q '^::error::' "$log"; then alert=1; fi
-  if ! python scripts/v3/publish_v3.py > "$log" 2>&1; then
-    cat "$log"
+  # 検査の知らせ（前回の項目を残す名前・金額のある店の数の大きな変化・規則の期限）
+  if grep -q '^::error::' "$log"; then
+    v3_reason 検査の知らせ
+    alert=1
+  fi
+  if ! v3_step "$log" python scripts/v3/publish_v3.py; then
     rm -f "$log"
     echo "::error::v3: publish_v3.py が失敗したので、今回は v3 を公開しません（v2 は公開済み）"
+    v3_reason 公開の失敗
     return 1
   fi
-  cat "$log"
-  if grep -q '^::error::' "$log"; then alert=1; fi
+  if grep -q '^::error::' "$log"; then
+    v3_reason 公開の知らせ
+    alert=1
+  fi
   rm -f "$log"
   if [ "$alert" = 1 ]; then return 2; fi
   return 0
@@ -85,6 +144,14 @@ build_v3() {
 restore_v3() {
   git checkout -q HEAD -- dist/v3 2>/dev/null || true
   git clean -fdq -- dist/v3 2>/dev/null || true
+}
+
+# v3 の段の git の操作の失敗（PIPE2-07）。v2 は公開済みなので終了コードは 0 のまま、v3 だけ failed にする
+v3_git_failed() {
+  echo "::error::v3: git の操作（$1）に失敗したので、今回は v3 を公開しません（v2 は公開済み）"
+  v3_reason "git の操作"
+  v3_state=failed
+  restore_v3
 }
 
 git config user.name "github-actions[bot]"
@@ -142,7 +209,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   else
     git checkout -q -- dist
   fi
-  sleep $((attempt * 15))
+  sleep $((attempt * RETRY_SLEEP))
 done
 
 if [ "$pushed" != 1 ]; then
@@ -152,12 +219,13 @@ fi
 
 # 2. v3（v2 と同じ、検査を通った元データから作る）。ここから先の失敗では v2 の公開を取り消さず、終了コードも 0 のまま
 v3_state=failed
-export -f build_v3
+export -f build_v3 v3_reason v3_step
 deadline=$((SECONDS + V3_TIME_LIMIT))
 for attempt in $(seq 1 "$ATTEMPTS"); do
   left=$((deadline - SECONDS))
   if [ "$left" -le 0 ]; then
     echo "::error::v3: 時間の上限（${V3_TIME_LIMIT} 秒）を使い切ったので、今回は v3 を公開しません（v2 は公開済み）"
+    v3_reason 時間の上限
     v3_state=failed
     break
   fi
@@ -169,6 +237,7 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
        echo "::error::v3: 公開しましたが、知らせることがあります（上の ::error::・::warning:: を見てください）" ;;
     124|137)
        echo "::error::v3: 時間の上限（${V3_TIME_LIMIT} 秒）を超えて止めたので、今回は v3 を公開しません（v2 は公開済み）"
+       v3_reason 時間の上限
        v3_state=failed
        restore_v3
        break ;;
@@ -177,26 +246,42 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
        break ;;
   esac
 
-  git add -A -- dist/v3
+  if ! git add -A -- dist/v3; then
+    v3_git_failed "add"
+    break
+  fi
   if git diff --cached --quiet; then
     echo "v3: dist/v3 は前回と同じです"
     break
   fi
-  git commit -q -m "data: publish v3"
+  if ! git commit -q -m "data: publish v3"; then
+    v3_git_failed "commit"
+    break
+  fi
   if git push -q origin HEAD:main; then
     echo "v3 pushed on attempt $attempt"
     break
   fi
 
   echo "::warning::main moved during the v3 push (attempt $attempt); rebuilding v3 on the latest data"
-  git reset -q --hard HEAD~1
+  v3_state=failed
+  if ! git reset -q --hard HEAD~1; then
+    v3_git_failed "reset"
+    break
+  fi
   # 公開できなかった回の v3 の新しいファイル（まだ git に入っていない f/ など）を残さない
   restore_v3
-  v3_state=failed
-  sleep $((attempt * 15))
+  if [ "$attempt" = "$ATTEMPTS" ]; then
+    # 最後の回の後は待たず、載せ直さない（PIPE2-05）
+    echo "::error::v3: $ATTEMPTS 回 push できなかったので、今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"
+    v3_reason "push できない"
+    break
+  fi
+  sleep $((attempt * RETRY_SLEEP))
   if ! git fetch -q origin main || ! git rebase -q origin/main; then
     git rebase --abort 2>/dev/null || true
     echo "::error::v3: 最新の main に載せ直せないので、今回は v3 を公開しません（v2 は公開済み）"
+    v3_reason "main に載せ直せない"
     break
   fi
 done

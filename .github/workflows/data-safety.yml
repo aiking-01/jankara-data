@@ -57,6 +57,16 @@ jobs:
       - name: Check converter amounts and OCR
         run: node --test tests/*.test.mjs
 
+      # 毎日の v3 の関門（push_data.sh）と同じ: 実データ（source/・build/・dist/・chains.json）を含まない写しで
+      # v3 の試験を流す。実データが無いと飛ばす試験はここでは飛ばされ、残りの固定データの試験が通ることを確かめる
+      # （schema/v3/SPEC.md 2.4 の P1）
+      - name: v3 fixed-data tests (without real data)
+        run: |
+          sandbox=$(mktemp -d)
+          cp -R scripts tests schema data "$sandbox"/
+          cd "$sandbox"
+          node --test --test-timeout=120000 tests/v3_*.test.mjs
+
       - name: Validate source and published data against main
         run: |
           git fetch origin main

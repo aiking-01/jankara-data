@@ -95,6 +95,9 @@ test('必須の名前を作れなければ ok は false（::error::）', () => {
       assert.equal(status.ok, false, name);
       assert.ok(status.built.kan, 'ほかは作る');
       assert.match(logs, new RegExp(`^::error::v3 ${name}: `, 'm'));
+      // PIPE2-03・P2: 必須の名前でも、前回の項目があれば publish_v3 が残す（v3 全体は止めない。前回が無ければ公開しない）
+      assert.match(logs, new RegExp(`^::error::v3 ${name}: .*前回の項目があれば残し`, 'm'));
+      assert.equal(exitCode(status), 2, '検査と publish_v3 に進む');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -152,10 +155,11 @@ test('today は実在する YYYY-MM-DD だけ', () => {
   }
 });
 
-test('終了コード: 全部作れたら 0、必須が欠けたら 1、一部を外しただけなら 2', () => {
+test('終了コード: 全部作れたら 0、一部（必須を含む）を外したら 2、入口の誤りだけ 1', () => {
   assert.equal(exitCode({ ok: true, built: { common: {} }, failed: {} }), 0);
   assert.equal(exitCode({ ok: true, built: {}, failed: { kan: 'x' } }), 2);
-  assert.equal(exitCode({ ok: false, built: {}, failed: { jankara: 'x' } }), 1);
+  // P2: 必須の名前の失敗も、残すか止めるかは前回の公開を知る検査と publish_v3 が決める
+  assert.equal(exitCode({ ok: false, built: {}, failed: { jankara: 'x' } }), 2);
   assert.equal(exitCode({ ok: false, built: {}, failed: {} }), 1);
 });
 

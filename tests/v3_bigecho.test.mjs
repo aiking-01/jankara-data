@@ -104,7 +104,7 @@ test('日だけの続き（12/4~6,11~13）に月を補う。月は引き継ぎ�
 
 // ---- 告知の整理 ----
 
-test('取った日より前に終わった期間は捨てる。重なる・隣り合う期間は 1 つにする', () => {
+test('取った日より前に終わった期間も捨てない（IFAIL2-01: 取った日で本体を変えない）。重なる・隣り合う期間は 1 つにする', () => {
   const day = (date) => L.dayNumber(date);
   const items = [
     { from: day('2026-11-01'), to: day('2026-11-10'), text: '終わった期間', tense: null },
@@ -114,8 +114,14 @@ test('取った日より前に終わった期間は捨てる。重なる・隣�
     { from: day('2027-01-01'), to: day('2027-01-03'), text: 'D', tense: null },
   ];
   const { periods, notices } = V.arrangeAnnouncements(items, day('2026-11-30'));
-  assert.deepEqual(periods.map((p) => [L.fromDayNumber(p.from), L.fromDayNumber(p.to)]), [['2026-12-04', '2026-12-12'], ['2027-01-01', '2027-01-03']]);
-  assert.equal(notices.length, 4);
+  assert.deepEqual(periods.map((p) => [L.fromDayNumber(p.from), L.fromDayNumber(p.to)]),
+    [['2026-11-01', '2026-11-10'], ['2026-12-04', '2026-12-12'], ['2027-01-01', '2027-01-03']]);
+  assert.equal(notices.length, 5);
+  // まとめた期間の label は、まとめた後の範囲を書く（CONV2-03 と同じ。先頭の告知の文のまま残さない）
+  assert.match(periods[1].label, /^2026-12-04～2026-12-12: A \/ B（隣り合う） \/ C（重なる）/);
+  assert.equal(periods[2].label, 'D', 'まとめていない期間は告知の文のまま');
+  // 取った日を変えても同じ
+  assert.deepEqual(V.arrangeAnnouncements(items, day('2026-12-20')), { periods, notices });
 });
 
 test('過去形で始まりが取った日以前の終わりのない告知は、期間にしない（取った表に入っている変更）。特別な時期の語があれば期間にする', () => {
@@ -142,7 +148,8 @@ test('告知の前に取った通常の表: 通常の表（base）と、告知�
 test('期間の中で取った日付のない表は、通常の表とみなさない（R4(b) は採らない）: period_no_table', () => {
   const r = row('be-0077'); // 11月27日から1月3日まで料金変更致します。11/30 に取った
   assert.deepEqual([r.status, r.reason], ['unknown', 'period_no_table']);
-  assert.match(r.detail, /fetched 2026-11-30 inside/);
+  assert.match(r.detail, /^inside; 11月27日から1月3日まで料金変更致します/);
+  assert.doesNotMatch(r.detail, /\d{4}-\d{2}-\d{2}/, 'detail に取った日を入れない（IFAIL2-01）');
   // 同じ店でも、期間の前に取っていれば通常の表になる
   const before = convert({ ...structuredClone(shops['be-0077']), checked_at: noonOf('2026-11-20') });
   assert.equal(before.status, 'priced');
@@ -161,10 +168,12 @@ test('期間の外で取った表と、期間が終わった後の日付: 告知
   assert.equal(ok('2027-01-04'), true);
 });
 
-test('取った日より前に終わった期間は、取った表に関係しない（取った日が期間の外）', () => {
+test('取った日より前に終わった期間は、取った表に関係しない（取った日が期間の外）。期間は捨てずに残し、先の日の金額は変えない', () => {
   const r = convert(withNotice('11/10~11/20は特別料金となります', '2026-11-25'));
   assert.equal(r.status, 'priced');
-  assert.deepEqual(periodsOf(r), []);
+  assert.deepEqual(periodsOf(r), [['2026-11-10', '2026-11-20', '?']]);
+  assert.equal(V.quotable(r, '2026-11-25').ok, true);
+  assert.equal(V.quotable(r, '2026-12-15').ok, true);
 });
 
 test('終わりのない告知（「12月1日より…改定させていただきます」）: 始まりから先は不明、前は通常の表', () => {
@@ -463,7 +472,7 @@ const BE0989_NOTICE = shops['be-0989'].notice; // 「2026年11月27日（金）\
 test('ILIFE-01: 日付・「～」・日付が別の行に分かれた告知（be-0989）は 1 つの期間 11/27〜1/3。期間の中で取った表は通常の表にしない', () => {
   const r = row('be-0989'); // 11/28 に取った
   assert.deepEqual([r.status, r.reason], ['unknown', 'period_no_table']);
-  assert.match(r.detail, /fetched 2026-11-28 inside/);
+  assert.match(r.detail, /^inside; /);
   // 期間の前に取った表なら通常の表で、期間は 11/27〜1/3 の全体（最後の 1 日だけにしない）
   const before = convert(withNotice(BE0989_NOTICE, '2026-11-20', 'be-0989'));
   assert.equal(before.status, 'priced');
@@ -631,4 +640,76 @@ test('告知を上限（64 件）で黙って切らない。多すぎる店は l
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- IFAIL2-01: 取った日（checked_at）だけが進んでも、中身が同じなら行を変えない ----
+
+const PAIR = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/history_pair.json', import.meta.url), 'utf8'));
+
+test('IFAIL2-01: 実履歴の 2 版（1652a9b→91b29a0。中身が同じで checked_at だけ進んだ店）で v3 の行が同じ', () => {
+  for (const [id, shop] of Object.entries(PAIR.shops)) {
+    const before = V.convertShop(id, shop, { today: TODAY, precedence: PREC });
+    const after = V.convertShop(id, { ...structuredClone(shop), checked_at: PAIR.checked_after[id] }, { today: TODAY, precedence: PREC });
+    if (id === 'be-0837') {
+      // 期間（11/30〜1/3）の前に取った表が、期間の中で取り直した表になった。期間の中で取った表は通常の表とみなさない
+      // （SPEC 10.2 の be-example2。取った日に依るのはここだけで、内容の変わった日が元データに無いので保守的に倒す）
+      assert.deepEqual([before.status, after.status, after.reason], ['priced', 'unknown', 'period_no_table']);
+      continue;
+    }
+    assert.deepEqual(after, before, id);
+  }
+});
+
+test('IFAIL2-01: 未来形の月だけの告知（「12月の繁忙日は…させていただきます」）は、その月の中で取っても翌年に読まない', () => {
+  const item = { kind: 'single', a: { m: 12, d: null } };
+  const iso = (iv) => iv.map((n) => L.fromDayNumber(n));
+  assert.deepEqual(iso(V.resolveItem(item, L.dayNumber('2026-11-30'), 'future')), ['2026-12-01', '2026-12-31']);
+  assert.deepEqual(iso(V.resolveItem(item, L.dayNumber('2026-12-03'), 'future')), ['2026-12-01', '2026-12-31']);
+  assert.deepEqual(iso(V.resolveItem(item, L.dayNumber('2027-01-05'), 'future')), ['2027-12-01', '2027-12-31'], '月が過ぎたら次の回');
+  const notice = '12月の繁忙日につきましては、フリータイムの料金を変更させていただきます';
+  assert.deepEqual(convert(withNotice(notice, '2026-12-03')).notices, convert(withNotice(notice, '2026-11-29')).notices);
+});
+
+test('IFAIL2-01: 料金の告知の段落にある遠い日付（21 日より先）も、取った日に依らず期間 "?" にする', () => {
+  const notice = '料金変更のお知らせ\n12月28日はイベントのため貸切営業となります';
+  const early = convert(withNotice(notice, '2026-11-20'));
+  const late = convert(withNotice(notice, '2026-12-10'));
+  assert.equal(early.status, 'priced');
+  assert.deepEqual(periodsOf(early), [['2026-12-28', '2026-12-28', '?']], '取った日から 21 日より先でも期間にする（特別な日に通常料金を出さない）');
+  assert.deepEqual(late, early);
+});
+
+// 取った日 day が、店の告知の期間（ref の日を基準に読んだもの）の中か（convertShop の inPeriod と同じ求め方）
+const fetchedInside = (shop, day, ref = day) => {
+  const { periods } = V.arrangeAnnouncements(V.collectAnnouncements(shop, ref).items, ref);
+  return periods.some((p) => p.from <= day && day <= p.to);
+};
+// checked_at だけを days 日進めて、行が変わった店のうち、取った日が期間に入った・出たことで説明できないもの
+function unexplainedShifts(source, days, options) {
+  const bad = [];
+  for (const [id, shop] of Object.entries(source)) {
+    if (!Number.isInteger(shop.checked_at)) continue;
+    const before = V.convertShop(id, shop, options);
+    const moved = { ...shop, checked_at: shop.checked_at + days * 86400 };
+    const after = V.convertShop(id, moved, options);
+    if (JSON.stringify(after) === JSON.stringify(before)) continue;
+    // 変わってよいのは、取り直した日が告知の期間に入った（または出た）ときだけ（期間の中で取った表は通常の表とみなさない）
+    // （元の取った日で読んだ期間でも、取り直した日で読んだ期間でも、入った・出たなら説明がつく。時制のある告知の日付を
+    // 過ぎてから取った表は period_undatable になる）
+    const [day0, day1] = [shop, moved].map((s) => L.dayNumber(L.jstDate(s.checked_at)));
+    const crossed = (fetchedInside(shop, day0) !== fetchedInside(shop, day1, day0) || fetchedInside(shop, day0) !== fetchedInside(moved, day1))
+      && [before.reason, after.reason].some((reason) => reason === 'period_no_table' || reason === 'period_undatable');
+    if (!crossed) bad.push(`${id} +${days}日: ${before.status}/${before.reason ?? ''} -> ${after.status}/${after.reason ?? ''}`);
+  }
+  return bad;
+}
+
+test('IFAIL2-01: 見本の全店で checked_at だけを 1・2・7 日進めても、取った日が期間に入った・出た店のほかは行が同じ', () => {
+  for (const days of [1, 2, 7]) assert.deepEqual(unexplainedShifts(shops, days, { today: TODAY }), [], `+${days}日`);
+});
+
+test('実データ: ビッグエコーの全店で checked_at だけを 1・3・7 日進めても、取った日が期間に入った・出た店のほかは行が同じ', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {
+  const source = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8'));
+  const precedence = V.commonPrecedence('bigecho', { today: TODAY });
+  for (const days of [1, 3, 7]) assert.deepEqual(unexplainedShifts(source.shops, days, { today: TODAY, precedence }), [], `+${days}日`);
 });

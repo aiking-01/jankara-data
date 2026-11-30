@@ -8,11 +8,12 @@
 // - 始めに build/v3/*.jsonl（と書きかけの *.tmp、前の回の validate の記録 hold.json）を消す。publish_v3 は build/v3/*.jsonl
 //   を全部配るので、前の回の本体が今回作ったもののように配られないようにする。
 // - 変換は 1 つずつ別の node で動かす。1 つが例外で止まっても（終了コードが 0 でない・時間切れ・本体が無い・見出しが違う）、
-//   その名前だけ外してほかを作る（::warning::）。外した名前は convert.json の failed に書き、publish_v3 がその名前だけ
-//   前回の項目を残す（一時的な失敗で端末から消さない。前回が無ければ載せない）。端末から消えるのは、下の CONVERTERS から
-//   外した名前だけ。
-// - 終了コード: 0 は全部作れた。1 は必須の common・chains・jankara のどれかを作れない（publish_v3 は必須がそろわないと
-//   公開しない）。2 は必須はそろったが一部の名前を外した（公開は続けてよい。push_data.sh が v3=partial で知らせる）。
+//   その名前だけ外してほかを作る（::warning::。必須の名前は ::error::）。外した名前は convert.json の failed に書き、
+//   publish_v3 がその名前だけ前回の項目を残す（一時的な失敗で端末から消さない）。前回の項目が無ければ、任意の名前は載せず、
+//   必須の common・chains・jankara は v3 を公開しない（validate_data.py --stage v3 と publish_v3 が前回の公開を見て決める。
+//   SPEC 2.4 の P2）。端末から消えるのは、下の CONVERTERS から外した名前だけ（意図して配信をやめた名前。P3）。
+// - 終了コード: 0 は全部作れた。2 は一部の名前（必須を含む）を外した（検査と publish_v3 に進む。push_data.sh が
+//   v3=partial で知らせ、必須の名前に前回が無ければ検査が止める）。1 は入口の誤り（引数・日付）で何も作っていない。
 // - 結果を build/v3/convert.json に書く（publish_v3 は *.jsonl しか読まない）。
 // 変換は通信しない。v2（scripts/web/*.js・convert.mjs・build/*.json・dist/）には触れない。
 
@@ -131,7 +132,7 @@ export function convertV3({ root = ROOT, today = todayJst(), converters = CONVER
       const required = REQUIRED.includes(name);
       log(annotation(required ? 'error' : 'warning',
         `${name}: ${problem}。今回は ${name} を作りません（${required
-          ? '必須の名前なので v3 は公開しません'
+          ? '必須の名前です。前回の項目があれば残し、ほかの名前は公開します。前回が無ければ v3 は公開しません'
           : 'publish_v3 が前回の項目を残します（前回が無ければ載せません）'}）`));
     } else {
       const lines = readFileSync(out, 'utf8').split('\n').filter(Boolean).length - 1;
@@ -149,10 +150,10 @@ export function convertV3({ root = ROOT, today = todayJst(), converters = CONVER
   return status;
 }
 
-// コマンドの終了コード（上の決まり）
+// コマンドの終了コード（上の決まり）。必須の名前を外したときも 2（残すか止めるかは前回の公開を知る検査と publish_v3 が決める）
 export function exitCode(status) {
-  if (!status.ok) return 1;
-  return Object.keys(status.failed).length ? 2 : 0;
+  if (Object.keys(status.failed ?? {}).length) return 2;
+  return status.ok ? 0 : 1;
 }
 
 function parseArgs(argv) {

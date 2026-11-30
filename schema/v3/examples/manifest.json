@@ -6,9 +6,9 @@
       "fresh": "00",
       "schema": 1,
       "seq": 1796012345,
-      "sha256": "f2054b3ed30608f4de61a1c6bf625eaf8cdd4d0e6fae1000e2bcfb578905352f",
-      "size": 1965,
-      "xz": 836
+      "sha256": "73ca5218cd117b25a30e0ca5b75cf8801187b21079ece230da4aa62c2b2e2b52",
+      "size": 2033,
+      "xz": 848
     },
     "chains": {
       "checked_at": 1795912317,
@@ -26,9 +26,9 @@
       "fresh": "",
       "schema": 1,
       "seq": 1796012345,
-      "sha256": "a495a78e45e14db053e90deb184dbb37dc9a8aeceb90985f906f531e79554ab9",
-      "size": 3313,
-      "xz": 1108
+      "sha256": "56ae2b1e887f3136f56b327d7d7e5110b612bb79588fe83ae4e022a552d1e730",
+      "size": 3612,
+      "xz": 1244
     },
     "cotedazur": {
       "checked_at": 1796004683,
@@ -56,9 +56,9 @@
       "fresh": "0",
       "schema": 1,
       "seq": 1796012345,
-      "sha256": "7bf30fdd9314b37134385c8f71814c61f4d7f63e929b7271e0849e05d76d12a6",
-      "size": 2891,
-      "xz": 632
+      "sha256": "77106973a778912538cb9f990f5732a29bac13897ac83d790410e916be3765b5",
+      "size": 3031,
+      "xz": 652
     },
     "maneki": {
       "checked_at": 1796003000,
@@ -66,9 +66,9 @@
       "fresh": "0",
       "schema": 1,
       "seq": 1796012345,
-      "sha256": "d008dbd124167cc83f4c0e53c8189f957ce37e5d5b5e31e7c0c2dba102f36aa9",
-      "size": 2677,
-      "xz": 848
+      "sha256": "e01a708e8489e022773340918a04c23949ccf3d1c44c55d3b66e0c99953f47b1",
+      "size": 2695,
+      "xz": 856
     }
   },
   "format": 3,

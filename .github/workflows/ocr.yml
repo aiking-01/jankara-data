@@ -147,9 +147,11 @@ jobs:
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # v3 の公開の結果（ok・partial・failed）。v3 が失敗しても v2 は公開する（push_data.sh）ので、monitor が通知に使う
+    # v3 の公開の結果（ok・partial・failed・skipped）と理由（v3_reasons）。v3 が失敗しても v2 は公開する（push_data.sh）
+    # ので、monitor が通知に使う。skipped は v2 を公開できず v3 の段に進まなかった回（このジョブは失敗になる）
     outputs:
       v3: ${{ steps.push.outputs.v3 }}
+      v3_reasons: ${{ steps.push.outputs.v3_reasons }}
     steps:
       - uses: actions/checkout@v4
 
@@ -221,6 +223,7 @@ jobs:
           SHARDS: ${{ needs.plan.outputs.shards }}
           FRESHNESS_RESULT: ${{ steps.freshness.outcome }}
           V3_RESULT: ${{ needs.publish.outputs.v3 }}
+          V3_REASONS: ${{ needs.publish.outputs.v3_reasons }}
         run: |
           set -euo pipefail
           failed=0
@@ -237,9 +240,10 @@ jobs:
             ok) v3_note='' ;;
             '') v3_note='v3 の結果がありません（publish が動かなかったか、途中で止まりました。v3 の失敗とは限りません。publish のログを見てください）' ;;
             skipped) v3_note='v2 を公開できなかったので、v3 の段に進んでいません' ;;
-            partial) v3_note='v3 は公開しましたが、知らせることがあります（前回のまま残した名前・金額なしへの崩れ・規則の期限など。publish のログの ::error:: を見てください）' ;;
+            partial) v3_note='v3 は公開しましたが、知らせることがあります（前回のまま残した名前・実データの試験・規則の期限など。publish のログの ::error::・::warning:: を見てください）' ;;
             *) v3_note='v2 は公開できましたが、v3 の公開に失敗しました（v3 は前回のまま配られ続けます）' ;;
           esac
+          if [[ -n "${V3_REASONS:-}" ]]; then v3_note="${v3_note}"$'\n'"v3 の理由: ${V3_REASONS}"; fi
 
           title='[Data CI] OCR or delivery freshness requires attention'
           current="$(gh issue list --state open --limit 100 --json number,title \

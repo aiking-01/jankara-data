@@ -1,6 +1,9 @@
 // ジャンカラの v3 変換。source/prices.json（scripts/update_prices.py の出力）→ build/v3/jankara.jsonl。
 // 仕様の正は schema/v3/SPEC.md（5 章と 10.1）と jankara/docs/report/06-integrated-design.md の 2 章。
-// 変換は通信しない。今日の日付（日本時間）は引数で受け取る（年の書かれていない告知の日付を読む起点）。
+// 変換は通信しない。出力は元データ（店の記録と、その店を読んだ日 checked_at）だけで決まり、変換する日（today）に依らない
+// （同じ元データなら毎日の本体がバイト単位で同じ。SPEC 5.8「変換した日」）。年の書かれていない告知の日付は、店を読んだ日を起点に
+// 読む（読んだ日以降に終わる最初の季節）。季節が終わっても、読み直すまでその季節の期間を残す（過去の期間は先の日の金額を変えない）。
+// today を使うのは、店に checked_at も元データの updated_at も無いときの「読んだ日」の代わりだけ。
 //
 // 使い方: node scripts/v3/jankara.mjs [--source source/prices.json] [--out build/v3/jankara.jsonl] [--today YYYY-MM-DD]
 //
@@ -96,17 +99,18 @@ function daysIn(year, month) {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
-// 文の項目を、今日（日本時間）以降に終わる最初の年の日付にする。{dates, from, to} か null。
-// 項目の年は、まとめて 1 つの季節の年（y）で決める。今日 2027-01-02 なら 2026-12-21〜2027-01-03 の季節
-export function resolveNotice(parsed, today) {
+// 文の項目を、店を読んだ日（readDate。日本時間 YYYY-MM-DD）以降に終わる最初の年の日付にする。{dates, from, to} か null。
+// 項目の年は、まとめて 1 つの季節の年（y）で決める。読んだ日 2027-01-02 なら 2026-12-21〜2027-01-03 の季節。
+// 変換する日ではなく読んだ日で決めるので、季節が終わっても読み直すまで同じ季節のまま（変換する日で本体を変えない）
+export function resolveNotice(parsed, readDate) {
   const wrap = parsed.items.some((item) => (item.type === 'weekdays' ? item.month : item.m1) >= 10);
-  const thisYear = Number(today.slice(0, 4));
+  const thisYear = Number(readDate.slice(0, 4));
   let chosen = null;
   for (const y of [thisYear - 1, thisYear, thisYear + 1]) {
     const occurrences = parsed.items.map((item) => occurrence(item, y, wrap));
     if (occurrences.some((o) => o === null || !o.dates.length)) return null;
     chosen = occurrences;
-    if (occurrences.reduce((max, o) => (o.end > max ? o.end : max), '') >= today) break;
+    if (occurrences.reduce((max, o) => (o.end > max ? o.end : max), '') >= readDate) break;
   }
   const dates = [...new Set(chosen.flatMap((o) => o.dates))].sort();
   return { dates, from: dates[0], to: dates.at(-1) };
@@ -115,32 +119,86 @@ export function resolveNotice(parsed, today) {
 // update_prices.py の RESUME_SENTENCE と同じ（「※1月4日以降は通常料金です。」。期間を作らない）
 const RESUME_SENTENCE = /\d{1,2}月\d{1,2}日.*通常料金/;
 
+// 日付を含む文（「12月24日」「12/24」「12月の金土日」）。料金・告知の語が無くても捨てない（CONV2-01）
+const DATED = /\d{1,2}月|\d{1,2}\/\d{1,2}/;
+// 料金・告知の語の無い日付つきの文で、その日の料金・プランが通常と同じか決まらない日の名前（期間の label になる）
+const DATED_NAME = '告知のある日';
+// 「※1月4日以降は通常営業となります。」: 日付はあるが、通常に戻る日を言うだけで特別な日を作らない（RESUME_SENTENCE と同じ扱い）
+const RESUME_PLAIN = /^※?\d{1,2}月\d{1,2}日(?:\([月火水木金土日祝]\))?(?:以降|から)は?通常(?:営業|どおり|通り)/;
+
+// 料金・告知の語の無い日付つきの文（「12月24日・25日はフリータイムのご利用を休止いたします。」「12月31日（木）は22:00閉店となります。」）
+// → {name, items}。読める型: 「<日付>(、<日付>)*は…」。日付は「M月D日」「D日」（前の月）「M月D日～(N月)E日」「M/D」「M/D～(N/)E」
+// 「N月の<曜日>」。曜日の括弧（「（木）」）は除く。型に当たらなければ null（呼び出し側が店を unknown にする。推測しない）
+export function parseDatedSentence(sentence) {
+  const text = compact(sentence).replace(/^※+/, '').replace(/[。.]+$/, '');
+  const at = text.indexOf('は');
+  if (at <= 0) return null;
+  const head = text.slice(0, at).replace(/[(（][月火水木金土日祝・]+[)）]/g, '');
+  const items = [];
+  let month = null;
+  const dateRe = /^(?:(\d{1,2})月)?(\d{1,2})日(?:[~〜～ー−-](?:(\d{1,2})月)?(\d{1,2})日)?$/;
+  const slashRe = /^(\d{1,2})\/(\d{1,2})(?:[~〜～ー−-](?:(\d{1,2})\/)?(\d{1,2}))?$/;
+  for (const piece of head.split(/[、,，]|および|及び/)) {
+    const week = /^(\d{1,2})月の((?:[月火水木金土日]・?)+)(?:曜日)?$/.exec(piece);
+    if (week) {
+      month = Number(week[1]);
+      items.push({ type: 'weekdays', month, days: new Set([...week[2].replace(/・/g, '')].map((k) => KANJI_WEEK[k])) });
+      continue;
+    }
+    for (const raw of piece.split('・')) {
+      const m = dateRe.exec(raw) ?? slashRe.exec(raw);
+      if (!m) return null;
+      if (m[1] !== undefined) month = Number(m[1]);
+      if (month === null) return null;
+      const m1 = month;
+      const d1 = Number(m[2]);
+      if (m[4] === undefined) {
+        items.push({ type: 'range', m1, d1, m2: m1, d2: d1 });
+        continue;
+      }
+      const d2 = Number(m[4]);
+      let m2 = m1;
+      if (m[3] !== undefined) m2 = Number(m[3]);
+      else if (d2 < d1) m2 = (m1 % 12) + 1;
+      month = m2;
+      items.push({ type: 'range', m1, d1, m2, d2 });
+    }
+  }
+  const months = items.flatMap((item) => (item.type === 'weekdays' ? [item.month] : [item.m1, item.m2]));
+  if (!items.length || months.some((value) => value < 1 || value > 12)) return null;
+  return { name: DATED_NAME, items };
+}
+
 // 店の告知の文 → {days: Map(日付 → 料金の名前), notices: [{text, from, to}]}。告知が無ければ null。
-// 期間として読む文: 告知の語（ALERT_WORDS）か「料金」を含む文（語に無い名前の特別料金も読む。CONVA-06）。
+// 期間として読む文: 告知の語（ALERT_WORDS）か「料金」を含む文（語に無い名前の特別料金も読む。CONVA-06）と、
+// 料金・告知の語は無いが日付を含む文（休止・閉店の告知など。その日を "?" にする。CONV2-01）。日付も語も無い文だけを読まない。
 // period_undatable にする店: 告知を読めていない（alert_texts が配列でない。料金の欄が無いなど。M1SILENT-02）、
-// 告知の語（alerts）があるのに文が無い、期間の文を読めない、文が読点で切れた断片（タグで切れた文の後ろだけを読まない。CONVA-01）
-export function readSeasons(shop, today) {
+// 告知の語（alerts）があるのに文が無い、期間の文・日付つきの文を読めない、文が読点で切れた断片（タグで切れた文の後ろだけを読まない。CONVA-01）
+// readDate は店を読んだ日（readDateOf）
+export function readSeasons(shop, readDate) {
   const alerts = shop.alerts ?? [];
   if (!Array.isArray(shop.alert_texts)) {
     throw new Problem('period_undatable', '告知の文が残っていない（料金の欄の告知を読めていない記録）');
   }
   const sentences = [];
+  const dated = []; // 料金・告知の語の無い日付つきの文
   for (const sentence of shop.alert_texts) {
     const text = compact(sentence);
     if (!text) continue;
     if (/^[、，,]|[、，,]$/.test(text)) throw new Problem('period_undatable', short(`告知の文が途中で切れている: ${sentence}`));
     if (RESUME_SENTENCE.test(text) && !ALERT_WORDS.test(text)) continue;
     if (ALERT_WORDS.test(text) || text.includes('料金')) sentences.push(sentence);
+    else if (DATED.test(text) && !RESUME_PLAIN.test(text)) dated.push(sentence);
   }
-  if (!sentences.length) {
+  if (!sentences.length && !dated.length) {
     if (alerts.length) throw new Problem('period_undatable', short(`告知の語 ${alerts.join('・')} があるが、告知の文が残っていない`));
     return null;
   }
   const days = new Map();
   const notices = [];
-  for (const sentence of sentences) {
-    const parsed = parseNoticeSentence(sentence);
-    const resolved = parsed && resolveNotice(parsed, today);
+  for (const sentence of [...sentences, ...dated]) {
+    const parsed = sentences.includes(sentence) ? parseNoticeSentence(sentence) : parseDatedSentence(sentence);
+    const resolved = parsed && resolveNotice(parsed, readDate);
     if (!resolved) throw new Problem('period_undatable', short(`告知の日付を読めない: ${sentence}`));
     for (const date of resolved.dates) if (!days.has(date)) days.set(date, parsed.name);
     notices.push({ text: String(sentence).trim().replace(/(?:いたします|致します|します)?。?$/, ''), from: resolved.from, to: resolved.to });
@@ -473,8 +531,8 @@ export function unknownRow(shop, reason, detail) {
   return row;
 }
 
-function pricedRow(shop, today) {
-  const seasons = readSeasons(shop, today);
+function pricedRow(shop, readDate) {
+  const seasons = readSeasons(shop, readDate);
   const runs = seasons ? runsOf(seasons.days) : [];
   const built = []; // 作った表（番号は dedupeTables で付け替える）
   const take = (v2tables) => built.push(buildTable(v2tables)) - 1;
@@ -532,14 +590,22 @@ export function drinkOf(shop) {
   return { drink_bar: '?', order_requirements: unknownOrder() };
 }
 
+// 店を読んだ日（日本時間 YYYY-MM-DD）: 店の checked_at、無ければ元データの updated_at（どちらも UNIX 秒）、どちらも無ければ today
+export function readDateOf(shop, { updatedAt = null, today = null } = {}) {
+  if (Number.isInteger(shop?.checked_at) && shop.checked_at > 0) return jstDate(shop.checked_at);
+  if (Number.isInteger(updatedAt) && updatedAt > 0) return jstDate(updatedAt);
+  return today;
+}
+
 // 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ unreadable。
 // 想定外の例外（元データの形の崩れなど）は、その店だけ conversion_error にする（1 店のせいで必須の jankara 全体を落とさない。CONVA-07）
-export function convertShop(shop, { today }) {
+// today は変換する日。店を読んだ日が分からない（checked_at も updatedAt も無い）ときだけ使う
+export function convertShop(shop, { today, updatedAt = null }) {
   if (!isDate(today)) throw new RangeError(`today は YYYY-MM-DD です: ${today}`);
   if (shop.closed) return unknownRow(shop, 'closed');
   let row;
   try {
-    row = pricedRow(shop, today);
+    row = pricedRow(shop, readDateOf(shop, { updatedAt, today }));
   } catch (error) {
     if (error instanceof Problem) return unknownRow(shop, error.reason, error.detail);
     return unknownRow(shop, 'conversion_error', `${error?.name ?? 'Error'}: ${error?.message ?? error}`);
@@ -558,7 +624,7 @@ export function convertJankara(source, { today }) {
       skipped.push(shop.id);
       continue;
     }
-    rows.push(convertShop(shop, { today }));
+    rows.push(convertShop(shop, { today, updatedAt: source.updated_at ?? null }));
   }
   const counts = {};
   for (const row of rows) {

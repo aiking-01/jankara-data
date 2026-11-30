@@ -10,6 +10,8 @@
 //   告知の始まりより前に取った表は、期間を "?"、期間の外は通常の表にする（R4(b) は採らない）。
 // - priced: 表を v3 の表にする。告知（記録では終わっていない告知は season になるので、普通は無い）があれば期間を "?" にする。
 // - unparsed: unreadable。unverified・旧形式: not_collected。
+// 出力は元データ（店の記録と checked_at）だけで決まり、変換する日（today）に依らない（CONV2-02）。終わった告知の期間も捨てない
+// （記録から告知が消えたときだけ消える。過去の期間は先の日の金額を変えない）。today は checked_at の無い店の年の基準にだけ使う。
 // 日付のない常時の注意書き（「春休み・夏休み・年末年始など時期により料金が異なる場合がございます」）は、期間の告知にせず注記。
 // ただし金額に関わる語（料金が異なる）なら、どの日が当てはまるか決められないので店を unknown（notice_unclear）にする。
 import { existsSync, readFileSync } from 'node:fs';
@@ -18,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { SCOPE, convertJoysound } from '../web/joysound.js';
 import { dayNumber, dedupeTables, jstDate, parseWindow, writeLines } from './lib.mjs';
 import {
-  ROOT, analyzeNotices, finalizeRow, periodsToSchedule, registryIds, tableFromV2, todayJst, unknownRow,
+  ROOT, analyzeNotices, finalizeRow, mergeDatePeriods, periodsToSchedule, registryIds, tableFromV2, todayJst, unknownRow,
 } from './megabig.mjs';
 
 export const NAME = 'joysound';
@@ -27,10 +29,10 @@ const cut = (text, n = 200) => (text.length > n ? `${text.slice(0, n - 1)}…` :
 
 // 記録の告知 {from, until, text}（epoch 秒。null あり）を読む。
 // 日付のある告知: 期間にする。始まりは日付、終わりは「終わりの日は翌朝 6 時まで」なので 6 時間と 1 秒を引いた日付。
-// 始まりが null で終わりがある告知は、載っている間（取得したとき）に効いていた。日付のない告知は文章から読む
+// 始まりが null で終わりがある告知は、載っている間（取得したとき）に効いていた。日付のない告知は文章から読む。
+// 終わった期間も捨てない（変換する日・取った日で本体を変えない。CONV2-02）。まとめた期間の label は範囲を書く（CONV2-03）
 function readNotices(notices, { today, captured }) {
   const out = { periods: [], notices: [], notes: [], reason: null, detail: null };
-  const todayNum = dayNumber(today);
   const capNum = captured ? dayNumber(captured) : null;
   const undated = [];
   let reason = null;
@@ -56,25 +58,14 @@ function readNotices(notices, { today, captured }) {
     const toNum = to ? dayNumber(to) : Infinity;
     out.notices.push({ text: cut(text || '期間の告知', 2000), from, to });
     if (capNum === null || (capNum >= fromNum && capNum <= toNum)) set('period_no_table', text); // 告知が出ているときに取った表
-    else if (capNum > toNum) continue; // 告知の期間が終わった後に取った表
-    else if (toNum >= todayNum - 1) out.periods.push({ from, to, label: cut(text || '期間の告知', 80) }); // 最後の日の翌日（前日の夜の続き）まで残す
+    else out.periods.push({ from, to, label: cut(text || '期間の告知', 80) }); // 終わった期間も残す（過去の期間は先の日の金額を変えない）
   }
   const analysis = analyzeNotices(undated, { today, captured });
   out.notes.push(...analysis.notes);
   if (analysis.reason) set(analysis.reason, analysis.detail);
   for (const period of analysis.periods) out.periods.push(period);
   out.notices.push(...analysis.notices);
-  out.periods.sort((a, b) => (a.from ?? '') < (b.from ?? '') ? -1 : (a.from ?? '') > (b.from ?? '') ? 1 : 0);
-  const merged = [];
-  for (const period of out.periods) {
-    const last = merged.at(-1);
-    if (last && last.to !== null && (period.from === null || period.from <= last.to)) {
-      if (period.to === null || period.to > last.to) last.to = period.to;
-    } else {
-      merged.push({ ...period });
-    }
-  }
-  out.periods = merged;
+  out.periods = mergeDatePeriods(out.periods);
   if (reason) {
     out.reason = reason.code;
     out.detail = reason.detail;

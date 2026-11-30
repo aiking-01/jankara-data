@@ -576,6 +576,104 @@ class InterruptionTest(PublishTestCase):
         self.assertIn("README", self.fx.files())
 
 
+class IntegrityAndPathsTest(PublishTestCase):
+    """DELTA-02（前の版を sha256 でも確かめる）、DELTA-07（差分を外す・名前が戻る・同じ秒・history の前で止まる）、
+    IFAIL2-02（時計が戻っても 24 時間を待つ）。"""
+
+    def corrupt_same_size(self, rel):
+        path = self.fx.out / rel
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        path.write_bytes(bytes(data))
+
+    def test_same_size_corrupt_previous_body_is_not_reused(self):
+        self.fx.publish()
+        self.corrupt_same_size(f"f/kan.{NOW}.jsonl.xz")
+        result = self.fx.publish(NOW + 10)
+        manifest = self.assertPublished(result)
+        self.assertEqual(manifest["files"]["kan"]["seq"], NOW + 10, "壊れた本体を指し続けない")
+
+    def test_held_name_with_corrupt_previous_body_is_not_kept(self):
+        self.fx.publish()
+        self.corrupt_same_size(f"f/kan.{NOW}.jsonl.xz")
+        self.fx.write_json("build/v3/hold.json", {"kan": "行の数が急に減りました"})
+        result = self.fx.publish(NOW + 10)
+        manifest = self.assertPublished(result)
+        self.assertNotIn("kan", manifest["files"])
+        self.assertEqual((result.kept, result.dropped), ([], ["kan"]))
+        # 必須の名前なら、壊れた前回は残せないので公開しない
+        self.corrupt_same_size(f"f/jankara.{NOW}.jsonl.xz")
+        self.fx.write_json("build/v3/hold.json", {"jankara": "金額のある店がありません"})
+        before = self.fx.snapshot()
+        result = self.fx.publish(NOW + 20)
+        self.assertEqual(result.code, 1)
+        self.assertEqual(self.fx.snapshot(), before)
+
+    def test_same_size_corrupt_delta_is_left_out(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        self.assertIn("d", self.assertPublished(self.fx.publish(NOW + 60))["files"]["jankara"])
+        self.corrupt_same_size(publish_v3.delta_path("jankara", NOW, NOW + 60))
+        manifest = self.assertPublished(self.fx.publish(NOW + 120))
+        self.assertNotIn("d", manifest["files"]["jankara"])
+        self.assertEqual(manifest["files"]["jankara"]["seq"], NOW + 60)
+
+    def test_kept_entry_drops_deltas_without_files(self):
+        # SPEC 2.4: 前回の項目を残すとき、d のうち差分のファイルが無いものは外す
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        old = self.assertPublished(self.fx.publish(NOW + 60))["files"]["jankara"]
+        (self.fx.out / publish_v3.delta_path("jankara", NOW, NOW + 60)).unlink()
+        change_jankara(self.fx, "v2")
+        self.fx.write_json("build/v3/hold.json", {"jankara": "x"})
+        result = self.fx.publish(NOW + 120)
+        manifest = self.assertPublished(result)
+        self.assertEqual(manifest["files"]["jankara"], {key: value for key, value in old.items() if key != "d"})
+        self.assertEqual(result.kept, ["jankara"])
+
+    def test_name_back_with_the_same_content_gets_a_new_seq(self):
+        self.fx.publish()
+        kan = (self.fx.build / "kan.jsonl").read_bytes()
+        (self.fx.build / "kan.jsonl").unlink()
+        self.assertNotIn("kan", self.assertPublished(self.fx.publish(NOW + 60))["files"])
+        (self.fx.build / "kan.jsonl").write_bytes(kan)
+        manifest = self.assertPublished(self.fx.publish(NOW + 120))
+        self.assertEqual(manifest["files"]["kan"]["seq"], NOW + 120)
+        self.assertNotIn("d", manifest["files"]["kan"])
+        self.assertEqual(self.history()["kan"], [NOW + 120])
+
+    def test_second_publish_in_the_same_second_raises_rev_by_one(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        manifest = self.assertPublished(self.fx.publish(NOW))
+        self.assertEqual((manifest["rev"], manifest["published_at"]), (NOW + 1, NOW))
+        self.assertEqual(manifest["files"]["jankara"]["seq"], NOW + 1)
+        self.assertEqual(sorted(manifest["files"]["jankara"]["d"]), [str(NOW)])
+
+    def test_stopped_after_manifest_before_history_keeps_the_version_as_a_base(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        with mock.patch.object(publish_v3, "_write_history", side_effect=KeyboardInterrupt("中断")), \
+                self.assertRaises(KeyboardInterrupt):
+            self.fx.publish(NOW + 60)
+        self.assertEqual(self.fx.manifest()["rev"], NOW + 60)
+        self.assertEqual(self.history()["jankara"], [NOW], "history.json は前のまま")
+        change_jankara(self.fx, "v2")
+        manifest = self.assertPublished(self.fx.publish(NOW + 120))
+        self.assertEqual(sorted(manifest["files"]["jankara"]["d"]), [str(NOW), str(NOW + 60)])
+        self.assertEqual(self.history()["jankara"], [NOW, NOW + 60, NOW + 120])
+
+    def test_clock_going_back_does_not_shorten_the_wait(self):
+        self.fx.publish()
+        (self.fx.build / "kan.jsonl").unlink()
+        self.assertNotIn("kan", self.assertPublished(self.fx.publish(NOW - DAY))["files"])  # 時計が 1 日戻った回
+        self.assertEqual(self.retired()[f"f/kan.{NOW}.jsonl.xz"], NOW, "外れた時刻は前の rev より前にしない")
+        result = self.fx.publish(NOW + 60)
+        self.assertEqual(result.deleted, [])
+        self.assertIn(f"kan.{NOW}.jsonl.xz", self.fx.files())
+        self.assertEqual(self.fx.publish(NOW + DAY).deleted, [f"f/kan.{NOW}.jsonl.xz"])
+
+
 class FreshnessTest(PublishTestCase):
     def test_tracked_chain_uses_newer_of_seen_and_source(self):
         self.fx.write_json("source/prices.json", {"schema_version": 1, "updated_at": 1, "shops": [
@@ -642,6 +740,49 @@ class FreshnessTest(PublishTestCase):
         match = re.search(r"const LEGACY_UNCHECKED = new Set\(\[([^\]]*)\]\);", text)
         self.assertEqual(publish_v3.KAN_LEGACY_UNCHECKED, frozenset(re.findall(r"'(\d+)'", match.group(1))))
         self.assertIn("Math.max(timeOf(shop.verified_at), timeOf(shop.checked_at))", text)
+
+
+class CollapseTest(PublishTestCase):
+    """P2（SPEC 2.4）: 2 回目以降の公開でジャンカラが全店不明に崩れた回。検査（validate_data --stage v3 --repair）と
+    publish_v3 を続けて動かし、崩れの主な原因で前回の項目を残すか・新しい本体を公開するかが分かれることを確かめる。"""
+
+    def collapse(self, reason):
+        import validate_data  # noqa: E402  scripts/validate_data.py
+        first = self.assertPublished(self.fx.publish())
+        header, rows = read_lines(self.fx.build / "jankara.jsonl")
+        rows = [{**{key: row[key] for key in validate_data.V3_INFO_FIELDS if key in row},
+                 "id": row["id"], "status": "unknown", "reason": reason, "detail": f"試験: {reason}"} for row in rows]
+        write_lines(self.fx.build / "jankara.jsonl", header, rows)
+
+        def body(name):
+            entry = first["files"][name]
+            return v3.load((self.fx.out / publish_v3.file_path(name, entry["seq"])).read_bytes(), name,
+                           sha256=entry["sha256"], size=entry["size"])
+        report = validate_data.run_v3_validation("HEAD", datetime(2026, 11, 30).date(), repair=True, root=self.fx.root,
+                                                 previous={"manifest": first, "body": body})
+        self.assertEqual(report.fatal, [])
+        result = self.fx.publish(NOW + 60)
+        return first["files"]["jankara"], self.assertPublished(result), report, result
+
+    def test_collapse_by_period_notices_publishes_the_new_body(self):
+        # (a) 全店 period_undatable: 新しい本体（不明の店）を公開し、前回の金額は残らない。検査が知らせる（partial）
+        old, manifest, report, result = self.collapse("period_undatable")
+        entry = manifest["files"]["jankara"]
+        self.assertEqual(entry["seq"], NOW + 60)
+        self.assertNotEqual(entry["sha256"], old["sha256"])
+        self.assertEqual(result.kept, [])
+        path = self.fx.out / publish_v3.file_path("jankara", entry["seq"])
+        rows = v3.load(path.read_bytes(), "jankara").rows
+        self.assertEqual({(row["status"], row["reason"]) for row in rows}, {("unknown", "period_undatable")})
+        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") for m in report.alerts), report.alerts)
+
+    def test_collapse_by_broken_rows_keeps_the_previous_entry(self):
+        # (b) 全店 conversion_error: 前回の項目（金額のある本体）を残す。publish_v3 が ::error:: で知らせる（partial）
+        old, manifest, report, result = self.collapse("conversion_error")
+        self.assertEqual(manifest["files"]["jankara"], old)
+        self.assertEqual(result.kept, ["jankara"])
+        self.assertTrue(any(m.startswith("jankara: 金額のある店がありません") for m in result.errors), result.errors)
+        self.assertIn("jankara", report.held)
 
 
 class ChainsTest(unittest.TestCase):

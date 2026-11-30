@@ -46,7 +46,6 @@ rate_limit_waited = 0
 ALERT_WORDS = re.compile("特別料金|年末年始|お盆|GW|ゴールデンウィーク|繁忙|特定日")
 # 特別料金の期間を言う文に続けて書かれる「N 月 M 日以降は通常料金です」も残す（v3 の変換が期間を読む）
 RESUME_SENTENCE = re.compile(r"\d{1,2}月\d{1,2}日.*通常料金")
-ALERT_TEXT_LIMIT = 300
 # 店のページの「全プランでソフトドリンクが無料飲み放題となっております。ルーム料金のみでご利用いただける…」。
 # v3 の変換（scripts/v3/jankara.mjs）が、この文のある店をドリンクバー込み・注文の義務なしにする（jankara/docs/report/07-drink-display.md §5）
 SOFT_DRINK_SENTENCE = re.compile("全プランでソフトドリンクが無料飲み放題")
@@ -292,13 +291,15 @@ def alert_sentences(section) -> list[str]:
     """料金表の外に書かれた特別料金の告知の文（「12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。」など）。
 
     alerts は語だけで、期間の日付が残らない。v3 の変換（scripts/v3/jankara.mjs）が日付を読めるよう、原文を残す。
-    ALERT_WORDS を含む文・「…料金を適用」の文・日付つきの「通常料金」の文と、告知の欄の文すべてを、出てきた順に重複なく返す。
+    ALERT_WORDS を含む文・「…料金を適用」の文・日付つきの「通常料金」の文と、告知の欄の文すべて（料金の語の無い
+    「12月24日はフリータイムを休止」なども）を、出てきた順に重複なく返す。長さでは落とさない（CONV2-01。落とすと v3 の
+    変換が「告知なし」と区別できない）。どの文を期間として読み、どれを店の不明にするかは v3 の変換（readSeasons）が決める。
     """
     sentences: list[str] = []
     for text, in_box in _block_texts(section):
         for sentence in re.split(r"(?<=。)", text):
             sentence = sentence.strip()
-            if not sentence or len(sentence) > ALERT_TEXT_LIMIT or sentence in sentences:
+            if not sentence or sentence in sentences:
                 continue
             if (in_box or ALERT_WORDS.search(sentence) or RESUME_SENTENCE.search(sentence)
                     or APPLY_SENTENCE.search(sentence)):

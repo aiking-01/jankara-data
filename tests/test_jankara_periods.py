@@ -157,7 +157,8 @@ class PeriodTabsTest(unittest.TestCase):
             self.assertEqual(shop["alerts"], ["年末年始"])
 
     def test_alert_texts_keep_notices_with_other_names(self):
-        # CONVA-06: 告知の語（ALERT_WORDS）に無い名前の特別料金も残す（v3 が期間として読むか、読めなければ店を不明にする）
+        # CONVA-06: 告知の語（ALERT_WORDS）に無い名前の特別料金も残す。v3（readSeasons）は、料金の語か日付のある文を
+        # 期間として読み、読めなければ店を不明にする。日付も料金の語も無い文だけを読まない（CONV2-01）
         html = self.html.replace("年末年始料金を適用", "クリスマス料金を適用")
         shop = u.parse_shop(4, html, date(2026, 11, 30))
         self.assertEqual(shop["alerts"], [])
@@ -168,6 +169,15 @@ class PeriodTabsTest(unittest.TestCase):
                          ["12月24日はクリスマス料金となります。", "※1月4日以降は通常料金です。"])
         # 料金の欄の、告知の欄の外にある文は今までどおり（1 名様の追加料金の案内などは入れない）
         self.assertNotIn("1名様は追加料金が発生する時間帯がございます。", shop["alert_texts"])
+
+    def test_alert_texts_keep_long_and_plain_sentences_in_the_box(self):
+        # CONV2-01: 告知の欄の文は、料金の語が無くても（日付つきの休止・閉店の告知）、300 字を超えても黙って落とさない
+        plain = "12月24日・25日はフリータイムのご利用を休止いたします。"
+        long = "12月24日は" + "ご" * 300 + "休止いたします。"
+        self.assertGreater(len(long), 300)
+        html = self.html.replace(self.NOTICE_DIV, f'<div class="ex">{plain}</div><div class="ex">{long}</div>')
+        self.assertEqual(u.parse_shop(4, html, date(2026, 11, 30))["alert_texts"],
+                         [plain, long, "※1月4日以降は通常料金です。"])
 
     def test_alert_texts_are_none_when_the_price_section_is_not_read(self):
         # M1SILENT-02: 料金の欄（id="price"）が無い・告知が欄の外に移った店は、告知を読めていない（None）。

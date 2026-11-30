@@ -4,8 +4,8 @@
 金額が不変でも正常Refreshでmanifest.checked_atを更新する。
 OCRのkanは変更を検出したときだけ読み直すため鮮度閾値からは除外するが、
 ハッシュ・サイズの完全性確認は全ファイルに行う。
-v3（dist/v3）は、manifest と本体の完全性と、v2 が進んだのに v3 の rev が 24 時間以上進まないことと、
-料金の本体が金額なしに崩れていない（v2 の公開の店数と比べる）ことを確かめる。
+v3（dist/v3）は、manifest と本体・差分の完全性と、v2 が進んだのに v3 の rev が 24 時間以上進まないことと、
+料金の本体が金額なしに崩れていない（v2 の公開の店数と比べる。conversion_error の店が多すぎない）ことを確かめる。
 """
 from __future__ import annotations
 
@@ -130,6 +130,9 @@ V3_FRESH = re.compile(r"^[0-9a-z-]*$")
 # 前日の公開とは比べない（崩れた翌日から知らせが消えるため）。比べる元は v2 の公開の店数
 V3_PRICED_FLOOR = (0.5, 5)
 V3_EXPECTED_UNKNOWN = frozenset({"period_no_table", "contact_only", "price_hint_only", "closed", "tax_excluded"})
+# 変換が conversion_error にした店の数の上限: max(この数, 行の数 × この割合)（validate_data.py の V3_REPAIR_LIMIT と同じ。
+# 期間の理由の店が多いチェーンでは、金額のある店がまとめて conversion_error に落ちても上の数え方では見つからない）
+V3_REPAIR_LIMIT = (10, 0.25)
 
 
 def _int(value) -> bool:
@@ -150,6 +153,12 @@ def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count) -> st
             rows.append(row)
     if not rows:
         return None
+    converted = sum(1 for row in rows if row.get("status") == "unknown" and row.get("reason") == "conversion_error"
+                    and not str(row.get("detail") or "").startswith("validate_data:"))
+    limit = max(V3_REPAIR_LIMIT[0], int(len(rows) * V3_REPAIR_LIMIT[1]))
+    if converted > limit:
+        return (f"v3/{name}: 変換が conversion_error にした店が多すぎます（{converted} / {len(rows)} 店、上限 {limit}）。"
+                "変換が崩れています")
     priced = sum(1 for row in rows if row.get("status") == "priced")
     usable = priced + sum(1 for row in rows
                           if row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN)
@@ -168,6 +177,37 @@ def _v3_payload(compressed: bytes, size: int) -> bytes:
     if len(payload) > size or not decoder.eof or decoder.unused_data:
         raise ValueError("xz の中身が manifest の size と合わないか、ストリームが 1 つではありません")
     return payload
+
+
+def _v3_delta_issues(folder: Path, name: str, entry: dict) -> list[str]:
+    """manifest の d が指す差分（DELTA-04）: ファイルがあり、xz の大きさ・解いた大きさ・1 行目の name・from・to・to_sha256 が
+    manifest と合い、基点が seq より前で、xz が本体の xz の半分未満であること（SPEC 2.6）。"""
+    deltas = entry.get("d", {})
+    if not isinstance(deltas, dict):
+        return [f"v3/{name}: manifest の d が表ではありません"]
+    issues = []
+    seq = entry["seq"]
+    for base, info in sorted(deltas.items()):
+        where = f"v3/{name}: 差分 {base}-{seq}"
+        if not (isinstance(base, str) and base.isdigit() and 0 < int(base) < seq and isinstance(info, dict)
+                and _int(info.get("xz")) and _int(info.get("size")) and 0 < info["size"] <= V3_MAX_SIZE
+                and 0 < info["xz"] and info["xz"] * 2 < entry["xz"]):
+            issues.append(f"{where} の項目が不正（基点が seq より前・xz が本体の xz の半分未満・size）")
+            continue
+        file = folder / "f" / f"{name}.{int(base)}-{seq}.d.xz"
+        try:
+            if file.stat().st_size != info["xz"]:
+                issues.append(f"{where}: {file.name} の大きさが manifest の xz と不一致")
+                continue
+            payload = _v3_payload(file.read_bytes(), info["size"])
+            meta = json.loads(payload.split(b"\n", 1)[0])
+        except (OSError, lzma.LZMAError, EOFError, ValueError) as exc:
+            issues.append(f"{where}: {file.name} を読めません: {exc}")
+            continue
+        if (len(payload) != info["size"] or not isinstance(meta, dict) or meta.get("name") != name
+                or meta.get("from") != int(base) or meta.get("to") != seq or meta.get("to_sha256") != entry["sha256"]):
+            issues.append(f"{where}: {file.name} の大きさか 1 行目（name・from・to・to_sha256）が manifest と不一致")
+    return issues
 
 
 def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> list[str]:
@@ -227,6 +267,7 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> lis
         if len(payload) != size or hashlib.sha256(payload).hexdigest() != sha:
             issues.append(f"v3/{name}: {file.name} の中身が manifest の size・sha256 と不一致")
             continue
+        issues.extend(_v3_delta_issues(folder, name, entry))
         lines = payload.split(b"\n")
         try:
             header = json.loads(lines[0])

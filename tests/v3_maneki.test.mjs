@@ -9,10 +9,11 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
-import { convertManeki, manekiConverter } from '../scripts/web/maneki.js';
+import { commonLooks, convertManeki, EXTRACT_VERSION, manekiConverter } from '../scripts/web/maneki.js';
 import { addDays, dayNumber, fromDayNumber, jstDate, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import {
-  calendarNoteTouches, classifyOldNote, convertManekiV3, convertShop, noticeSpans, oldNoteSentences, pricedOn, readCalendarText,
+  calendarNoteTouches, classifyOldNote, convertManekiV3, convertShop, looksAsRead, noticeSpans, oldNoteSentences, pricedOn, readCalendarText,
+  readDateOf,
   readCalendarTokens, readPatternTable,
 } from '../scripts/v3/maneki.mjs';
 
@@ -154,7 +155,10 @@ test('表題の注文の条件: ワンドリンクオーダー制は order_requi
 
   const shinjuku = convert('mn-shinjuku-higashiguchi-store');
   assertValid(shinjuku);
-  assert.deepEqual(shinjuku.order_requirements, [{ code: 'other', text: 'ドリンクオプション制' }]);
+  // ENG-01: 「ドリンクオプション制」は、飲み物の注文が要るか・最低額がいくらかが公式の文から決まらない。other（金額に関わらない条件）
+  // にせず unknown（見方 minimum で上が開いた幅）。最低額は書かない
+  assert.deepEqual(shinjuku.order_requirements, [{ code: 'unknown', text: 'ドリンクオプション制（飲み物の注文が要るか・最低額は公式の表から決まらない）' }]);
+  assert.equal(shinjuku.drink_bar, '?');
   assert.equal(shinjuku.fees, undefined);
 
   const oizumi = convert('mn-oizumi-gakuen-store');
@@ -334,14 +338,14 @@ test('告知の期間: 表の日付より後に始まる期間は "?"、表の�
   assert.deepEqual(row.schedule.regular.periods, []);
 });
 
-test('noticeSpans: 年は、今日に近い年と、告知の日の 30 日前以降の最初の年の両方で読む', () => {
+test('noticeSpans: 年は、店を読んだ日に近い年と、告知の日の 30 日前以降の最初の年の両方で読む。読んだ日より前に終わった期間は返さない', () => {
   const today = dayNumber('2026-11-30');
   const days = (spans) => spans.map((span) => [fromDayNumber(span.start), Number.isFinite(span.end) ? fromDayNumber(span.end) : null]);
   // 告知の日が 2026-11-25 なら 1/5 は 2027 年
   let { undated, spans } = noticeSpans([{ text: '1/5～1/10は特別料金です', reference: dayNumber('2026-11-25') }], today);
   assert.equal(undated, null);
   assert.deepEqual([...new Set(days(spans).map(String))], ['2027-01-05,2027-01-10']);
-  // 告知の日が分からないときも今日以降だけ
+  // 告知の日が分からないときも読んだ日以降だけ
   ({ spans } = noticeSpans([{ text: '9/1～9/5は休業します', reference: null }], today));
   assert.deepEqual(spans, []);
   // 「年末年始などの特別期間は料金が異なる場合がございます」の決まり文句は期間の語に数えない（v2 と同じ）。
@@ -350,6 +354,72 @@ test('noticeSpans: 年は、今日に近い年と、告知の日の 30 日前以
   assert.equal(undated, null);
   ({ undated } = noticeSpans([{ text: '年末年始は料金が異なる場合がございます', reference: null }], today));
   assert.equal(undated, '年末年始は料金が異なる場合がございます');
+});
+
+// ---- 変換した日（today）に依らない（SPEC 5.8「変換した日」） ----
+
+test('変換した日に依らない: 写した 23 店と、告知を足した店の出力は、today を 2026-11-30 から 2026-12-31 まで進めてもバイト単位で同じ', () => {
+  // 表の PDF（11/21）の前から続き、読んだ日（11/28）より後の 12/5 に終わる告知（period_no_table）と、読んだ日より後の告知（"?" の期間）
+  const ongoing = shopOf(ASAKUSABASHI);
+  ongoing.news.push({ date: '2026-11-01', text: '11/1～12/5は特別料金です' });
+  const later = shopOf(ASAKUSABASHI);
+  later.news.push({ date: '2026-11-25', text: '12/10～12/12は特別料金です' });
+  const text = (today) => JSON.stringify([
+    convertManekiV3(structuredClone(fixture), { today }),
+    convert(ASAKUSABASHI, structuredClone(ongoing), { today }),
+    convert(ASAKUSABASHI, structuredClone(later), { today }),
+  ]);
+  const base = text(TODAY);
+  const [, ongoingRow, laterRow] = JSON.parse(base);
+  assert.equal(ongoingRow.reason, 'period_no_table');
+  assert.deepEqual(laterRow.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [['2026-12-10', '2026-12-12', '?']]);
+  const changed = [];
+  for (let today = addDays(TODAY, 1); today <= '2026-12-31'; today = addDays(today, 1)) if (text(today) !== base) changed.push(today);
+  assert.deepEqual(changed, [], '終わった期間も捨てず、期間が終わっても読み直すまで period_no_table のまま');
+  // 期間が終わった後に読み直した記録なら、表を通常の表として読む（読んだときに終わっていた告知は期間にしない）
+  const reread = structuredClone(ongoing);
+  reread.checked_at = Date.UTC(2026, 11, 6, 3) / 1000;
+  const row = convert(ASAKUSABASHI, reread);
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.schedule.regular.periods, []);
+  assert.equal(readDateOf(reread), '2026-12-06');
+});
+
+test('変換した日に依らない: 年の無い日付は、変換する日ではなく店を読んだ日（checked_at）に近い年で読む', () => {
+  const shop = shopOf(ASAKUSABASHI); // 2026-11-28 に読んだ
+  shop.news.push({ date: null, text: '6/4は特別料金です' });
+  // 読んだ日に近い年は 2026（もう終わっている）。変換する日が 12 月末でも 2027 年に読み替えない
+  for (const today of [TODAY, '2026-12-31']) assert.deepEqual(convert(ASAKUSABASHI, shop, { today }).schedule.regular.periods, [], today);
+  shop.checked_at = Date.UTC(2027, 1, 1, 3) / 1000; // 2027-02-01 に読み直せば 2027-06-04
+  assert.deepEqual(convert(ASAKUSABASHI, shop).schedule.regular.periods.map((p) => [p.from, p.to]), [['2027-06-04', '2027-06-04']]);
+});
+
+test('looksAsRead: 共通の画像は、その店を読んだ日（checked_at）から SETTLED_DAYS（30 日）前より前から載っている画像だけで数える（変換する日に依らない）', () => {
+  const look = 'd4f8f272b0b38cb2';
+  const shopsWith = (daysBefore, checked = (i) => Date.UTC(2026, 10, 27 + (i % 4), 3) / 1000) => Object.fromEntries(
+    Array.from({ length: 12 }, (_, i) => [`mn-${i}`, {
+      extract: EXTRACT_VERSION, checked_at: checked(i),
+      pages: [{ table: false, chars: 0, paths: 2, images: 2, image_area: 0.7, look, since: checked(i) - daysBefore * 86400 }],
+    }]));
+  // 店ごとに読んだ日（11/27〜11/30）が違っても、それぞれ読んだ日の 30 日前から載っていれば共通、29 日前からなら共通にしない
+  for (const today of [TODAY, '2026-12-31', '2027-03-01']) {
+    assert.ok(looksAsRead(shopsWith(30), { today }).has(look), today);
+    assert.ok(!looksAsRead(shopsWith(29), { today }).has(look), today);
+  }
+  // v2 の commonLooks は変換する日で数える（v2 は変えない）。30 日後に変換すれば 29 日前からの画像も共通になる
+  assert.ok(commonLooks(shopsWith(29), dayNumber('2026-12-31')).has(look));
+  // 読んだ日の無い店は、元データの updated_at で数える
+  const noChecked = shopsWith(30, () => Date.UTC(2026, 10, 30, 3) / 1000);
+  for (const shop of Object.values(noChecked)) delete shop.checked_at;
+  assert.ok(looksAsRead(noChecked, { updatedAt: Date.UTC(2026, 10, 30, 3) / 1000, today: '2026-11-01' }).has(look));
+  assert.ok(!looksAsRead(noChecked, { updatedAt: Date.UTC(2026, 10, 29, 3) / 1000, today: '2027-01-01' }).has(look));
+});
+
+test('実データ: 変換した日に依らない（today を 2026-11-30 と 2026-12-31 にしても全店の出力がバイト単位で同じ）', { skip: !haveReal && '実データが無い' }, () => {
+  const text = readFileSync(SOURCE, 'utf8');
+  const a = JSON.stringify(convertManekiV3(JSON.parse(text), { today: '2026-11-30' }));
+  const b = JSON.stringify(convertManekiV3(JSON.parse(text), { today: '2026-12-31' }));
+  assert.equal(a, b);
 });
 
 // ---- 店の記録 ----
@@ -473,6 +543,17 @@ test('CONVB-01: 「週末お1人様でご利用の場合は、料金が異なり
   assert.equal(classifyOldNote('2名様~の料金となります', 660), 'solo');
   assert.equal(classifyOldNote('お1人様でご利用の場合は、料金が異なる場合がございます', 660), 'solo_hedge');
   assert.equal(classifyOldNote('お1人様料金は一般料金と同額です', 660), 'solo_general');
+});
+
+test('CONV2-04: 「1名様割増料金はございません」「お一人様あたりの価格です」「お1人様でも料金は異なりません」は 1 名様を不明にしない', () => {
+  for (const text of [
+    '表記は全て税込かつ、お一人様あたりの価格です', '表記は全て税込かつ、お一人様あたりの室料価格です',
+    '非会員・1名様割増料金はございません', '1名様割増料金はございません', 'お1人様でご利用の場合でも、お料金は異なりません',
+  ]) assert.equal(classifyOldNote(text, 660), null, text);
+  // 似ているが 1 名様の料金が違う・違うかもしれない文は今までどおり
+  assert.equal(classifyOldNote('お1人様でご利用の場合は、料金が異なります', 660), 'solo');
+  assert.equal(classifyOldNote('非会員様はお一人様あたり30分毎+110円', 660), 'solo');
+  assert.equal(classifyOldNote('1名様割増料金は330円です', 660), 'solo');
 });
 
 test('CONVB-01: 30 分の見出しの行の飲み物の文（ドリンクバーのみのご案内）は、ワンドリンク制と決めずに飲み物の条件を不明にする', () => {

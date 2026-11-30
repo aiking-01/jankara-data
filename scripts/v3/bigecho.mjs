@@ -7,6 +7,12 @@
 //   - 日付の年は、過去形の告知は直近の過去、未来形は直近の未来、時制の無い告知は一番近い回で決める（R6）。
 //   - 告知の日付を読めない店は unknown（period_undatable）。
 //   - 期間の中で取った表しか無い店は unknown（period_no_table）。
+//   - 出力は元データ（店ページと取った日 checked_at）だけで決まり、変換する日（today）に依らない。取った日にも、なるべく依らない
+//     （IFAIL2-01。select_changes.py は 1 店でも変われば全店の checked_at を進めるので、中身が同じ店の行が毎日書き換わらないように）:
+//     detail に取った日を書かない。取った日より前に終わった期間も捨てない（元データから告知が消えたときだけ消える。先の日の金額は
+//     変えない）。料金の告知の段落にある日付だけの文（near）も、取った日からの近さで選ばずにすべて期間 "?" にする。
+//     取った日に依るのは、日付の年の決め方（年の無い日付は取った日に一番近い回。時制のある告知は取った日の前か後）と、
+//     「期間の中で取った表か」（period_no_table。内容の変わった日が元データに無いので、保守的に取った日で決める）だけ。
 //   - 日付の付いた表（見出し・時間帯・題・列見出しに日付がある表）は、通常の表に使わない。その日付は期間（表は "?"）にする。
 //     日付つきの表そのものを、その日の期間の表にする読み方は作っていない（表ごとに日付の区切りが違い、読み違えると誤った金額が出る。
 //     公式に載る日付つきの表の読み方を店ごとに確かめてから足す。docs の「確かめていないこと」に書いた）。
@@ -82,9 +88,12 @@ function resolveSimple(item, refDay, tense) {
   const dist = ({ iv: [s, e] }) => (s <= refDay && refDay <= e && item.kind === 'single' ? 0
     : Math.min(Number.isFinite(s) ? Math.abs(s - refDay) : Infinity, Number.isFinite(e) ? Math.abs(e - refDay) : Infinity));
   const gap = (option) => Math.abs(option.anchor - refDay);
+  // 月だけの 1 項目（「12月の繁忙日は…させていただきます」）は、取った日がその月の中なら未来形でもその月（月の初めを過ぎただけで
+  // 翌年の同じ月に読まない。読み違えると、その月に通常料金を出し、取った日が進むだけで期間が 1 年ずれる。IFAIL2-01）
+  const current = ({ iv: [s, e] }) => item.kind === 'single' && s <= refDay && refDay <= e;
   let pool = options;
   if (tense === 'past') pool = options.filter((option) => option.anchor <= refDay);
-  else if (tense === 'future') pool = options.filter((option) => option.anchor >= refDay);
+  else if (tense === 'future') pool = options.filter((option) => option.anchor >= refDay || current(option));
   if (!pool.length) return null; // 時制と合う日付が無い（過去形なのに過去の回が無いなど）は読めないものとして扱う
   return pool.sort((a, b) => (dist(a) - dist(b)) || (gap(a) - gap(b)))[0].iv;
 }
@@ -197,8 +206,8 @@ export function collectAnnouncements(shop, refDay) {
       around ??= sentences.flatMap((other) => B.periodItems(other, B.isPriceChange(other)).map((item) => ({ item, other })));
       let strong = 0;
       for (const { item, other } of around) {
-        // 料金の告知でない文の 1 日だけの日付（near）は、v2 と同じく今日から 21 日先までに効くものだけ見る
-        if (item.near && !B.overlapsWindow(item, refDay)) continue;
+        // 料金の告知でない文の 1 日だけの日付（near）も、すべて期間にする。v2 は今日から 21 日先までに効くものだけ見るが、
+        // v3 は取った日で選ぶと取り直すたびに期間が増減する（IFAIL2-01）。多めに "?" にするのは安全側
         if (!item.near) strong += 1;
         push(item, sentence, tenseOf(other));
       }
@@ -226,17 +235,17 @@ export function collectAnnouncements(shop, refDay) {
   return { items, undatable: [...new Set(undatable)] };
 }
 
-// 期間の項目を、取った日（fetchDay）を基準に整理する。
-//   - 取った日より前に終わっている期間は、取った表に関係しないので捨てる
+// 期間の項目を整理する。
+//   - 取った日より前に終わっている期間も捨てない（IFAIL2-01。取った日が進むだけで本体を変えない。過去の期間は先の日の金額を変えない）
 //   - 過去形で、始まりが取った日以前の終わりのない告知（「5/7 より改定をいたしました」）は、取った表に取り込まれた変更なので期間にしない
-//     （表示用の notices にだけ残す）
-// 重なる・隣り合う期間は 1 つにまとめる。返す値: { periods: [{from, to, label}], notices: [{text, from, to}] }
+//     （表示用の notices にだけ残す。過去形の日付は取った日以前の回に読むので、この判定は取った日が進んでも変わらない）
+// 重なる・隣り合う期間は 1 つにまとめ、label はまとめた後の範囲から作る（CONV2-03 と同じ）。
+// 返す値: { periods: [{from, to, label}], notices: [{text, from, to}] }
 export function arrangeAnnouncements(items, fetchDay) {
   const kept = [];
   const notices = [];
   for (const item of items) {
     const note = { text: item.text.slice(0, 300), from: isoOf(item.from), to: isoOf(item.to) };
-    if (item.to < fetchDay) continue;
     if (item.tense === 'past' && item.to === Infinity && item.from <= fetchDay && !B.SEASON_LABEL.test(item.text)) {
       notices.push(note);
       continue;
@@ -250,9 +259,15 @@ export function arrangeAnnouncements(items, fetchDay) {
     const last = periods.at(-1);
     if (last && item.from <= last.to + 1) {
       if (item.to > last.to) last.to = item.to;
+      if (!last.texts.includes(item.text)) last.texts.push(item.text);
       continue;
     }
-    periods.push({ from: item.from, to: item.to, label: item.text.slice(0, 80) });
+    periods.push({ from: item.from, to: item.to, texts: [item.text] });
+  }
+  for (const period of periods) {
+    const { texts } = period;
+    delete period.texts;
+    period.label = mergedLabel(texts, isoOf(period.from), isoOf(period.to));
   }
   const uniqueNotices = [];
   const seenText = new Set();
@@ -263,6 +278,12 @@ export function arrangeAnnouncements(items, fetchDay) {
   }
   // 32 件で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる
   return { periods, notices: uniqueNotices };
+}
+
+// 期間の label。告知 1 つならその文、まとめた期間なら「始まり～終わり: 文 / 文」（範囲と食い違わないように。CONV2-03）
+function mergedLabel(texts, from, to) {
+  if (texts.length === 1) return texts[0].slice(0, 80);
+  return `${from ?? ''}～${to ?? ''}: ${texts.join(' / ')}`.slice(0, 80);
 }
 
 // ---- v2 の変換結果 → v3 の表 ----
@@ -465,7 +486,8 @@ function scheduleOf(base, periods) {
   return { base, periods: list };
 }
 
-// 1 店を v3 の行にする。年と「期間の中で取った表か」は、店ページを取った日（checked_at。日本時間）で決める。today は取った日が無いときだけ使う
+// 1 店を v3 の行にする。年と「期間の中で取った表か」は、店ページを取った日（checked_at。日本時間）で決める。today は取った日が無いときだけ使う。
+// detail に取った日を書かない（取った日だけが進んでも行を変えない。IFAIL2-01）
 export function convertShop(id, shop, { today, precedence }) {
   const fetchDate = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : today;
   const refDay = dayNumber(fetchDate);
@@ -500,7 +522,8 @@ export function convertShop(id, shop, { today, precedence }) {
   }
   // 期間の中で取った日付のない表は、通常の表とみなさない（R4(b) は採らない）
   if (inPeriod) {
-    return unknownRow(id, 'period_no_table', `fetched ${fetchDate} inside; ${periods.find((p) => p.from <= refDay && refDay <= p.to).label}`,
+    // どの期間の中で取ったかは書かない（取った日が別の期間に移るだけで行が変わるため）。期間の label を並べる
+    return unknownRow(id, 'period_no_table', `inside; ${periods.map((p) => p.label).join(' | ')}`,
       { ...hours, ...noticeField });
   }
   let tables;

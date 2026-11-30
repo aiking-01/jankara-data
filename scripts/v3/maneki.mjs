@@ -15,6 +15,12 @@
 // 1ドリンク制は order_requirements（最低額は表の題の「N円以上」の min_yen か、common の order_min_yen の 451 円）と drink_bar: false。
 // 飲み物の条件が読めない店は drink_bar: "?" と code unknown（jankara/docs/report/07-drink-display.md §5）。一律価格は fees。
 //
+// 出力は元データ（店の記録と、その店を読んだ日 checked_at・PDF の日付・店ページの掲載日）だけで決まり、変換する日（today）に
+// 依らない（同じ元データなら毎日の本体がバイト単位で同じ。SPEC 5.8「変換した日」）。年の無い日付・終わった告知・画像が載ってからの
+// 日数は、変換する日ではなく店を読んだ日（readDay）を基準にする。読んだ日に終わっていなかった告知の期間は、変換する日が過ぎても
+// 捨てない（過去の期間は先の日の金額を変えない）。today を使うのは、店に checked_at も元データの updated_at も無いときの
+// 「読んだ日」の代わりと、--report の数え上げ（pricedOn。本体には入らない）だけ。
+//
 // 使い方: node scripts/v3/maneki.mjs [--today YYYY-MM-DD] [--out build/v3/maneki.jsonl] [--report YYYY-MM-DD,…]
 
 import { readFileSync } from 'node:fs';
@@ -240,7 +246,9 @@ export function readPatternTable(raw) {
   const titleText = titleLine.sort((a, b) => a.left - b.left).map((token) => token.text).join('');
   let requirement = null;
   if (/ドリンクバーオプション制/.test(titleText)) requirement = { fee: { code: 'other', text: 'ドリンクバーオプション制（金額は公式の表に無い）', per: 'person_visit', amount: '?' } };
-  else if (/ドリンクオプション制/.test(titleText)) requirement = { order: { code: 'other', text: 'ドリンクオプション制' } };
+  // 「ドリンクオプション制」: 飲み物の注文が要るか・最低額がいくらかが公式の文から決まらない。other（金額に関わらない条件）にせず
+  // unknown（見方 minimum で上が開いた幅。ENG-01）。最低額（common の 451 円）も当てない
+  else if (/ドリンクオプション制/.test(titleText)) requirement = { order: { code: 'unknown', text: 'ドリンクオプション制（飲み物の注文が要るか・最低額は公式の表から決まらない）' } };
   else if (/ワンドリンク\((\d+)円以上のドリンク\)制/.test(titleText)) {
     const yen = Number(/\((\d+)円以上/.exec(titleText)[1]);
     requirement = { order: { code: 'one_drink', text: `ワンドリンク制（${yen}円以上のドリンクの注文が必要）`, min_yen: yen } };
@@ -542,12 +550,13 @@ function inSeason(span, months) {
   return false;
 }
 
-// 年の無い日付の年の決め方を 2 つ試し、両方の期間を返す（どちらかで今日以降に掛かれば、その期間は不明にする。広く不明にする側）。
-// v2 と同じ「今日に最も近い年」と、「告知の日（店ページの掲載日・PDF の日付）の 30 日前より後で最初の年」
-function yearRules(today, reference) {
+// 年の無い日付の年の決め方を 2 つ試し、両方の期間を返す（どちらかで読んだ日以降に掛かれば、その期間は不明にする。広く不明にする側）。
+// 「店を読んだ日（readDay。日の番号）に最も近い年」（v2 は変換する日に最も近い年）と、「告知の日（店ページの掲載日・PDF の日付）の
+// 30 日前より後で最初の年」
+function yearRules(readDay, reference) {
   const nearest = (month, day) => {
-    const year = new Date(today * DAY).getUTCFullYear();
-    return [year - 1, year, year + 1].reduce((best, y) => (Math.abs(dayOf(y, month, day) - today) < Math.abs(dayOf(best, month, day) - today) ? y : best));
+    const year = new Date(readDay * DAY).getUTCFullYear();
+    return [year - 1, year, year + 1].reduce((best, y) => (Math.abs(dayOf(y, month, day) - readDay) < Math.abs(dayOf(best, month, day) - readDay) ? y : best));
   };
   if (reference === null) return [nearest];
   const after = (month, day) => {
@@ -559,8 +568,9 @@ function yearRules(today, reference) {
 }
 
 // 告知の文から期間を読む。{ undated: 語があるのに日付が無い, spans: [{start, end, text}] }（start・end は日の番号。開いた端は ±Infinity）。
-// 今日より前に終わった期間は返さない
-export function noticeSpans(items, today) {
+// readDay は店を読んだ日（日の番号）。読んだ日より前に終わっていた期間（読んだときにもう古かった告知）は返さない。
+// 読んだ日に終わっていなかった期間は、変換する日が過ぎても返す（変換する日で本体を変えない）
+export function noticeSpans(items, readDay) {
   const spans = [];
   let undated = null;
   for (const { text: raw, reference, tag } of items) {
@@ -569,7 +579,7 @@ export function noticeSpans(items, today) {
     const parts = whole.split(/[。※◆■●★☆]/);
     for (const [index, clause] of noticeText(raw).split(/[。※◆■●★☆]/).entries()) {
       const display = shown(whole.length <= TEXT_LIMIT ? whole : parts[index]);
-      const found = yearRules(today, reference).map((yearOf) => spansOf(clause, dateItems(clause), yearOf));
+      const found = yearRules(readDay, reference).map((yearOf) => spansOf(clause, dateItems(clause), yearOf));
       const hedges = [...clause.matchAll(HEDGES)].map((match) => [match.index, match.index + match[0].length]);
       const picked = new Set();
       for (const word of clause.matchAll(PERIOD_WORDS)) {
@@ -582,9 +592,9 @@ export function noticeSpans(items, today) {
         if (!near.length) undated ??= clause;
         for (const span of near) picked.add(span);
       }
-      // 語が無くても、今日以降の日付（営業時間の変更・休業・催しなど）は期間にする（v2 の notice-date と同じ考え）
-      for (const list of found) for (const span of list) if (Math.max(...[span.start, span.end].filter(Number.isFinite)) >= today) picked.add(span);
-      for (const span of picked) if (span.end >= today) spans.push({ start: span.start, end: span.end, text: display, ...(tag ? { tag } : {}) });
+      // 語が無くても、読んだ日以降の日付（営業時間の変更・休業・催しなど）は期間にする（v2 の notice-date と同じ考え）
+      for (const list of found) for (const span of list) if (Math.max(...[span.start, span.end].filter(Number.isFinite)) >= readDay) picked.add(span);
+      for (const span of picked) if (span.end >= readDay) spans.push({ start: span.start, end: span.end, text: display, ...(tag ? { tag } : {}) });
     }
   }
   return { undated, spans };
@@ -621,11 +631,11 @@ function pdfDay(shop) {
 
 const newsDay = (notice) => (isDate(notice?.date ?? '') ? dayNumber(notice.date) : null);
 
-// 告知 → 期間。{ periods: [...], notices: [...] } か { reason, detail }。
-// tableDay: 表を載せた PDF の日（無ければ今日）。tableDay より後に始まる期間は "?"、tableDay 以前に始まり今日以降に続く期間は
+// 告知 → 期間。{ periods: [...], notices: [...] } か { reason, detail }。readDay は店を読んだ日（日の番号）。
+// tableDay: 表を載せた PDF の日（無ければ読んだ日）。tableDay より後に始まる期間は "?"、tableDay 以前に始まり読んだ日以降に続く期間は
 // 表が期間の表か通常の表か分からないので店を unknown（period_no_table）。calendar があれば、その範囲に掛かる期間は calendar に任せる
-function periodsFromNotices(shop, today, { skip = () => false, calendar = null } = {}) {
-  const tableDay = pdfDay(shop) ?? today;
+function periodsFromNotices(shop, readDay, { skip = () => false, calendar = null } = {}) {
+  const tableDay = pdfDay(shop) ?? readDay;
   const items = [];
   for (const notice of shop.notices ?? []) {
     if (!notice?.text || skip(notice)) continue;
@@ -638,14 +648,14 @@ function periodsFromNotices(shop, today, { skip = () => false, calendar = null }
     items.push({ text: notice.text, reference: newsDay(notice) });
   }
   const special = (shop.news ?? []).filter((notice) => notice?.kind === 'special-hours' && notice.text);
-  const { undated, spans } = noticeSpans(items, today);
+  const { undated, spans } = noticeSpans(items, readDay);
   if (undated) return { reason: 'period_undatable', detail: `notice-undated ${norm(undated)}` };
   const specialSpans = [];
   for (const notice of special) {
-    const found = noticeSpans([{ text: notice.text, reference: null }], today);
+    const found = noticeSpans([{ text: notice.text, reference: null }], readDay);
     const clean = noticeText(notice.text);
     // 特別営業時間の欄に日付が無ければ、いつのことか分からない
-    if (!yearRules(today, null).some((yearOf) => spansOf(clean, dateItems(clean), yearOf).length)) {
+    if (!yearRules(readDay, null).some((yearOf) => spansOf(clean, dateItems(clean), yearOf).length)) {
       return { reason: 'notice_unclear', detail: `special-hours ${norm(notice.text)}` };
     }
     specialSpans.push(...found.spans);
@@ -786,6 +796,8 @@ const OLD_SOLO_GENERAL = /^(?:お1人様料金は|お1人様でご利用の場�
 // 1 名様は料金が違うかもしれない（1 名様の表も一律価格も無ければ 1 名様は "?"。v2 の soloDiffers と同じ）
 const OLD_SOLO_HEDGE = /^お1人様でご利用の場合は、?料金が異なる場合がございます$/;
 const OLD_NON_MEMBER = /^非会員でご利用の場合は、?料金が異なります$/;
+// 1 名様の料金を変えないと書いた文・表の金額が 1 人あたりだと書いた文（CONV2-04）。1 名様を不明にしない（30 分の料金にも関わらない）
+const OLD_SOLO_SAME = /^表記は全て税込かつ、?お一人様あたりの(?:室料)?価格です$|^(?:非会員・)?1名様割増料金はございません$|^お1人様でご利用の場合でも、?お?料金は異なりません$/;
 // 載せないプランだけの話（文の頭がプランの名前）
 const OLD_OTHER_PLAN = /^(?:朝うた|ZEROカラ|まふ|小中学生|(?:昼|夜|深夜|週末)?フリー|\d時間パック)/;
 const OLD_SOLO_WORD = /1人|1名|一人|ひとり|名様[~〜]|名様以上|名様から/;
@@ -814,6 +826,7 @@ export function classifyOldNote(text, firstStart) {
   if (OLD_SOLO_GENERAL.test(text)) return 'solo_general';
   if (OLD_SOLO_HEDGE.test(text)) return 'solo_hedge';
   if (OLD_NON_MEMBER.test(text)) return 'non_member';
+  if (OLD_SOLO_SAME.test(text)) return null;
   if (OLD_OTHER_PLAN.test(text) && !/時間以上|30分|通常料金|一般料金/.test(text)) return null;
   if (/朝うた/.test(text) && !OLD_SOLO_WORD.test(text) && !/時間以上|30分|通常料金|一般料金|円/.test(text)) return null;
   if (OLD_SOLO_WORD.test(text)) return 'solo';
@@ -855,7 +868,7 @@ function feesFromFlat(flat) {
   return fees.length ? fees : null;
 }
 
-function rowFromV2(id, shop, converted, today) {
+function rowFromV2(id, shop, converted, readDay) {
   const odd = implausiblePrice(converted);
   if (odd) return unknown(id, 'implausible', odd);
   const regular = tableFromV2(converted.regular?.[0]?.plans);
@@ -875,7 +888,7 @@ function rowFromV2(id, shop, converted, today) {
     tables.push(solo);
     soloIndex = 1;
   }
-  const notice = periodsFromNotices(shop, today);
+  const notice = periodsFromNotices(shop, readDay);
   if (notice.reason) return unknown(id, notice.reason, notice.detail);
   const unclear = notes.find((note) => note.kind === 'unclear'
     || (note.kind === 'non_member' && regular.table.customers.includes('一般')));
@@ -923,7 +936,7 @@ function patternTable(read, label) {
   };
 }
 
-function rowFromCalendar(id, shop, today) {
+function rowFromCalendar(id, shop, readDay) {
   const pages = (shop.tables ?? []).filter((raw) => raw?.length);
   const patternPages = pages.filter(hasPatternTable);
   if (!patternPages.length) return unknown(id, 'unreadable', 'calendar-without-pattern-table');
@@ -991,7 +1004,7 @@ function rowFromCalendar(id, shop, today) {
   if (!raw.length) return unknown(id, 'unreadable', 'pattern-not-in-calendar');
   const { tables, index } = dedupeTables(raw);
 
-  const notice = periodsFromNotices(shop, today, {
+  const notice = periodsFromNotices(shop, readDay, {
     skip: isCalendarNotice,
     calendar: { first: dayNumber(calendar.days[0].date), last: dayNumber(calendar.days.at(-1).date) },
   });
@@ -1039,17 +1052,49 @@ function rowFromCalendar(id, shop, today) {
 
 // ---- 全店 ----
 
-// 1 店を v3 の行にする。today は "YYYY-MM-DD"（日本時間の変換する日）。looks は commonLooks の結果
-export function convertShop(id, shop, { today, looks }) {
-  const day = dayNumber(today);
+// 店を読んだ日（日本時間 "YYYY-MM-DD"）: 店の checked_at、無ければ元データの updated_at（どちらも UNIX 秒）、どちらも無ければ today
+export function readDateOf(shop, { updatedAt = null, today = null } = {}) {
+  if (Number.isInteger(shop?.checked_at) && shop.checked_at > 0) return jstDate(shop.checked_at);
+  if (Number.isInteger(updatedAt) && updatedAt > 0) return jstDate(updatedAt);
+  return today;
+}
+
+// 全店で共通の画像の look（v2 の commonLooks）。v2 は「その店に SETTLED_DAYS より前から載っている画像」を変換する日から数えるが、
+// v3 はその店を読んだ日（readDateOf）から数える（変換する日が進んだだけで、新しく全店に入った画像の告知を共通の案内として通さない。
+// 画像が読んだ日にまだ新しければ、次に読んで日数が足りるまで読まない）。v2 の関数を変えずに使うため、各店の page.since を
+// 「基準の日 ref から見て、読んだ日から見たのと同じ古さ」にずらして渡す（日の番号で since + (ref − 読んだ日)。ref は全店の読んだ日の
+// 最大なので since は正のまま）。結果は ref に依らない
+export function looksAsRead(shops, { updatedAt = null, today = null } = {}) {
+  const readDays = new Map();
+  for (const [id, shop] of Object.entries(shops ?? {})) {
+    const date = readDateOf(shop, { updatedAt, today });
+    if (isDate(date ?? '')) readDays.set(id, dayNumber(date));
+  }
+  if (!readDays.size) return commonLooks(shops, dayNumber(today));
+  const ref = Math.max(...readDays.values());
+  const shifted = {};
+  for (const [id, shop] of Object.entries(shops ?? {})) {
+    const lag = ref - (readDays.get(id) ?? ref);
+    shifted[id] = !shop?.pages || !lag ? shop : {
+      ...shop,
+      pages: shop.pages.map((page) => (Number.isInteger(page?.since) && page.since > 0 ? { ...page, since: page.since + lag * 86400 } : page)),
+    };
+  }
+  return commonLooks(shifted, ref);
+}
+
+// 1 店を v3 の行にする。readDate は店を読んだ日（"YYYY-MM-DD"。readDateOf）、省略すれば店の checked_at、無ければ today（変換する日）。
+// looks は looksAsRead の結果
+export function convertShop(id, shop, { today, readDate = readDateOf(shop, { today }), looks }) {
+  const day = dayNumber(readDate);
   const blocked = recordRow(id, shop, looks);
   if (blocked) return blocked;
   if ((shop.notices ?? []).some(isCalendarNotice) || (shop.tables ?? []).some(hasPatternTable)) {
     if (!(shop.notices ?? []).some(isCalendarNotice)) return unknown(id, 'unreadable', 'pattern-without-calendar');
     return rowFromCalendar(id, shop, day);
   }
-  // 古い形: 告知を外して v2 の表の読み方だけを使い、告知は v3 で読み直す
-  const converted = convertManeki(shop.tables, { ...shop, notices: [], news: [] }, { today, commonLooks: looks, explicitDays: true });
+  // 古い形: 告知を外して v2 の表の読み方だけを使い、告知は v3 で読み直す（告知を外すので v2 の変換は日付を使わない。読んだ日を渡す）
+  const converted = convertManeki(shop.tables, { ...shop, notices: [], news: [] }, { today: readDate, commonLooks: looks, explicitDays: true });
   if (converted.reason) {
     if (converted.reason === 'tax-excluded') return unknown(id, 'tax_excluded', converted.reason);
     return unknown(id, 'unreadable', converted.reason);
@@ -1060,12 +1105,13 @@ export function convertShop(id, shop, { today, looks }) {
 export function convertManekiV3(source, { today, precedence } = {}) {
   if (!isDate(today)) throw new TypeError('today は YYYY-MM-DD です');
   const shops = source?.shops ?? {};
-  const looks = commonLooks(shops, dayNumber(today));
+  const updatedAt = source?.updated_at ?? null;
+  const looks = looksAsRead(shops, { updatedAt, today });
   const rows = [];
   for (const [id, shop] of Object.entries(shops)) {
     let row;
     try {
-      row = convertShop(id, shop, { today, looks });
+      row = convertShop(id, shop, { today, readDate: readDateOf(shop, { updatedAt, today }), looks });
     } catch (error) {
       row = unknown(id, 'conversion_error', `exception ${error?.message ?? error}`);
     }

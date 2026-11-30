@@ -345,6 +345,42 @@ test('例のファイルがすべて検査を通る', () => {
   }
 });
 
+test('例の飲み物の欄が SPEC 5.9・6.4・10 の今の約束に合う', () => {
+  // common の chain/maneki に order_min_yen（data/v3/policies.json の値。common.mjs の出力と同じく expires を持たない形）
+  const maneki = rowsOf('common').find((row) => row.id === 'chain/maneki');
+  const policies = JSON.parse(readFileSync(join(ROOT, 'data', 'v3', 'policies.json'), 'utf8'));
+  assert.equal(maneki.rules.order_min_yen.v, 451);
+  assert.equal(maneki.rules.order_min_yen.v, policies.chains.maneki.rules.order_min_yen.v);
+  assert.deepEqual(Object.keys(maneki.rules.order_min_yen).sort(), ['basis', 'checked', 'src', 'v']);
+  // 10.4: まねきねこは店の行で drink_bar false と 1ドリンク
+  const mn = rowOf('maneki', 'mn-example');
+  assert.equal(mn.drink_bar, false);
+  assert.deepEqual(mn.order_requirements.map((item) => item.code), ['one_drink']);
+  // 10.5: カラオケ館は 1ドリンク制のコースが false と one_drink、ドリンクバー付きのコースが true で義務なし
+  for (const table of rowOf('kan', 'kan-example').tables) {
+    for (const plan of table.plans) {
+      const drink = plan.course === 'ドリンクバー付き';
+      assert.equal(plan.drink_bar, drink, plan.course);
+      assert.deepEqual((plan.order_requirements ?? []).map((item) => item.code), drink ? [] : ['one_drink'], plan.course);
+    }
+  }
+  // 10.2: ビッグエコーの be-example はどのプランもドリンクバー付（true・義務なし）
+  for (const plan of rowOf('bigecho', 'be-example').tables[0].plans) {
+    assert.equal(plan.drink_bar, true, plan.name);
+    assert.equal(plan.order_requirements, undefined, plan.name);
+  }
+  // 飲み物の注文の義務は one_drink・one_order・unknown。other は金額に関わらない条件だけ（ENG-01）
+  for (const name of ['jankara', 'bigecho', 'cotedazur', 'maneki', 'kan']) {
+    for (const row of rowsOf(name)) {
+      const lists = [row.order_requirements, ...(row.tables ?? []).flatMap((table) => table.plans.map((plan) => plan.order_requirements))];
+      for (const item of lists.filter(Boolean).flat()) {
+        assert.ok(['one_drink', 'one_order', 'unknown', 'other'].includes(item.code), `${name} ${item.code}`);
+        if (item.code === 'other') assert.doesNotMatch(item.text, /ドリンク|オーダー|注文|飲み放題/, name);
+      }
+    }
+  }
+});
+
 test('ジャンカラ 4 番の例: 注記の日は不明、1 名様は期間のタブに表が無ければ不明', () => {
   const row = rowOf('jankara', 4);
   const periods = row.schedule.regular.periods;
@@ -538,6 +574,19 @@ test('飲み物の欄（SPEC.md 5.9）: drink_bar は true・false・"?"、min_y
   row = priced();
   plan0(row).order_requirements = [{ code: 'unknown', text: '確認' }, { code: 'one_drink', text: '1ドリンク' }];
   assert.ok(hasError(errorsOf(row), /code unknown の義務は 1 つだけ/));
+  // ENG-01: other は金額に関わらない条件（会員証の提示など）だけ。飲み物の注文を思わせる文は one_drink・one_order・unknown で書く
+  for (const text of ['ドリンクオプション制', '1オーダー制', '飲み物のご注文をお願いします', 'ソフトドリンク飲み放題+590円']) {
+    for (const where of ['row', 'plan']) {
+      row = priced();
+      const list = [{ code: 'other', text }];
+      if (where === 'row') row.order_requirements = list;
+      else plan0(row).order_requirements = list;
+      assert.ok(hasError(errorsOf(row), /code other/), `${where} ${text}`);
+    }
+  }
+  row = priced();
+  row.order_requirements = [{ code: 'other', text: '入室時に会員証を提示' }];
+  assert.deepEqual(errorsOf(row), []);
   // ドリンクバー込みのプランに、プラン自身の 1 ドリンクの義務（店の行の既定が true のときも）
   for (const where of ['plan', 'row']) {
     row = priced();

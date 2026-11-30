@@ -493,6 +493,48 @@ test('CONVC-04: 学生グループ限定のフリータイムは、学生会員�
   assert.ok(odd.notes.some((note) => note.includes('「学生限定 500円」')));
 });
 
+test('CONV2-05: 学生グループ限定の「受付：18:00～翌4:00」は受付の範囲（窓は閉店まで、受付の終わりは last_entry）。括弧の日の例外は条件付き', () => {
+  const entry = parseStudentOnly('受付：18:00～翌4:00\n ドリンクバー込み');
+  assert.deepEqual([entry.window, entry.last_entry, entry.drink], [{ from: '18:00', to: 'CLOSE' }, '28:00', { drink_bar: true }]);
+  assert.equal(entry.qualifier, undefined);
+  // 「受付：18:00～CLOSE」は閉店まで受付（last_entry なし）。「OPEN～20:00（受付18:00まで）」は窓と受付の終わり（今までどおり）
+  const close = parseStudentOnly('受付：18:00～CLOSE\nドリンクバー込み');
+  assert.deepEqual([close.window, close.last_entry], [{ from: '18:00', to: 'CLOSE' }, undefined]);
+  const open = parseStudentOnly('OPEN～20:00（受付18:00まで）\nドリンクバー込');
+  assert.deepEqual([open.window, open.last_entry, open.drink], [{ from: 'OPEN', to: '20:00' }, '18:00', { drink_bar: true }]);
+  // 括弧の中の日の例外（「(9日は23:00～COSE)」）: その日だけ窓が違う。日付の条件を表せないので条件付き（見積りに使わない）。飲み物は読む
+  const paren = parseStudentOnly('受付：18:00～CLOSE\n(9日は23:00～COSE)\nドリンクバー込み');
+  assert.deepEqual([paren.window, paren.qualifier, paren.drink], [{ from: '18:00', to: 'CLOSE' }, '(9日は23:00～CLOSE)', { drink_bar: true }]);
+  const plan = item('12月4日');
+  plan.night_weekday = group([330, 430, 530], {
+    ...nightFree([1800, 2100, 2600]),
+    student_only_freetime1_text: '受付：23:00～CLOSE\n(29日は18:00～CLOSE)\nドリンクバー込み', student_only_freetime1_tax: '1300',
+  });
+  const row = rowOf(shopOf([plan]));
+  const student = row.tables[0].plans.find((p) => p.name === '学生グループ限定フリータイム');
+  assert.deepEqual(student.conditions, [{ code: 'other', text: '(29日は18:00～CLOSE)' }]);
+  assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
+});
+
+test('ENG-01: 飲み物の注文の義務は one_order・unknown で配り、other にしない。義務でない注記（ソフトクリーム有料）は店の notes に移す', () => {
+  // ドリンクバー無料と言いながらドリンクバーに追加料金が書いてある: 義務があるか決まらないので unknown（文は残す）
+  for (const extra of ['ソフトクリーム付ドリンクバー＋590円\n学生会員はドリンクバー無料', 'ドリンクバー＋590円\n学生会員は無料']) {
+    const row = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: 'ソフトクリーム付ドリンクバー無料', drink_type_text: extra, drink_type_tax: '' }] })]));
+    const plan = row.tables[0].plans[0];
+    assert.equal(plan.order_requirements.length, 1, extra);
+    assert.equal(plan.order_requirements[0].code, 'unknown', extra);
+    assert.match(plan.order_requirements[0].text, /ドリンクバー無料/);
+    assert.equal(plan.drink_bar, '?');
+  }
+  // 「ドリンクバー無料・ソフトクリーム有料（ソフトクリーム食べ放題＋100円）」: 飲み物の義務は無い（ドリンクバー込み）。
+  // ソフトクリームは任意の追加なので order_requirements に入れず、店の notes に書く
+  const cream = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: 'ドリンクバー無料・ソフトクリーム有料', drink_type_text: 'ソフトクリーム食べ放題＋100円', drink_type_tax: '' }] })]));
+  assert.equal(cream.tables[0].plans[0].order_requirements, undefined);
+  assert.equal(cream.tables[0].plans[0].drink_bar, true);
+  assert.ok(cream.notes.some((note) => note.includes('ソフトクリーム食べ放題+100円')), JSON.stringify(cream.notes));
+  for (const row of [cream]) assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
+});
+
 test('飲み放題付きフリータイム（窓の書かれていない ftfd）は、店の notes に書く（IINTENT-06）', () => {
   const plan = item('12月4日');
   plan.night_weekday = group([330, 430, 530], { ...nightFree([1800, 2100, 2600]), ftfd_soft: '2500' });
@@ -593,9 +635,9 @@ test('飲み物: 1 ドリンクオーダーは one_order と drink_bar false、�
   const free = rowOf(shopOf([item('12月4日', { drink: FREE_DRINK })])).tables[0];
   assert.equal(free.plans[0].order_requirements, undefined);
   for (const plan of free.plans) assert.equal(plan.drink_bar, true, plan.name);
-  // ドリンクバー無料と言いながらドリンクバーに追加料金がある: 義務は other（表示のみ）、込みかは "?"
+  // ドリンクバー無料と言いながらドリンクバーに追加料金がある: 義務があるか決まらないので unknown（ENG-01）、込みかは "?"
   const odd = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: 'ソフトクリーム付ドリンクバー無料', drink_type_text: 'ドリンクバー＋590円\n学生会員は無料', drink_type_tax: '' }] })])).tables[0];
-  assert.equal(odd.plans[0].order_requirements[0].code, 'other');
+  assert.equal(odd.plans[0].order_requirements[0].code, 'unknown');
   assert.equal(odd.plans[0].drink_bar, '?');
   // 学生会員だけドリンクバー無料（区分で違う）は "?"、ソフトクリームだけ有料のドリンクバー無料は true
   const student = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: '1ドリンクオーダー', drink_type_text: 'ソフトクリーム付ドリンクバー＋590円\n学生会員はドリンクバー無料', drink_type_tax: '' }] })])).tables[0];
