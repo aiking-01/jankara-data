@@ -1,0 +1,550 @@
+// scripts/v3/maneki.mjs（まねきねこの v3 変換）の試験。公式には行かない。今日の日付は引数で渡す。
+// 入力は tests/fixtures/v3/maneki/shops.json（2026-11-30 の source/maneki_prices.json から写した 21 店）と、それを試験の中で書き換えた写し。
+// 実データ（source/maneki_prices.json・build/maneki.json）を使う試験は、ファイルがなければ飛ばす。
+// 実行: node --test tests/v3_maneki.test.mjs
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { implausiblePrice } from '../scripts/plausible.mjs';
+import { manekiConverter } from '../scripts/web/maneki.js';
+import { addDays, dayNumber, fromDayNumber, jstDate, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
+import {
+  convertManekiV3, convertShop, noticeSpans, pricedOn, readCalendarText, readCalendarTokens, readPatternTable,
+} from '../scripts/v3/maneki.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const fixture = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'maneki', 'shops.json'), 'utf8'));
+const TODAY = fixture.today; // 2026-11-30
+const LOOKS = new Set(fixture.looks);
+const SOURCE = join(ROOT, 'source', 'maneki_prices.json');
+const BUILD = join(ROOT, 'build', 'maneki.json');
+const haveReal = existsSync(SOURCE) && existsSync(BUILD);
+
+const ONE_DRINK = { code: 'one_drink', text: '1ドリンク別（ワンドリンクの注文が必要）' };
+const GOTEMBA = 'mn-gotemba-store'; // カレンダー（文字の並び）＋パターン A〜D の表（2026-11-29〜2027-01-23）
+const ASAKUSABASHI = 'mn-asakusabashi-higashiguchi-store'; // 古い形の表。PDF の日付は 2026-11-21（日本時間）
+
+const shopOf = (id) => structuredClone(fixture.shops[id]);
+const convert = (id, shop = shopOf(id), { today = TODAY, looks = LOOKS } = {}) => convertShop(id, shop, { today, looks });
+const assertValid = (row) => assert.deepEqual(validateRow(row, { name: 'maneki', idType: 'str' }), []);
+const periodOn = (row, date, part = 'regular') => row.schedule[part].periods
+  .find((period) => period.from <= date && (period.to === null || date <= period.to));
+// その日の表。番号なら表そのもの、"?" ならそのまま返す
+const tableOn = (row, date, part = 'regular') => {
+  const period = periodOn(row, date, part);
+  const index = period ? period.table : row.schedule[part].base;
+  return Number.isInteger(index) ? row.tables[index] : index;
+};
+const pricesOf = (table, band) => table.plans.find((plan) => plan.band === band).rows.map((row) => row.prices);
+const rowsText = (table, band) => table.plans.find((plan) => plan.band === band).rows
+  .map((row) => `${row.label}:${row.days.join(',')}:${row.prices.join('/')}`);
+const reasonOf = (row) => [row.status, row.reason, row.detail];
+
+// 御殿場店のパターンの表（PDF の 2 ページ目。文字は [text, left, top, right, bottom]）を書き換える
+const lineY = (token) => (token[2] + token[4]) / 2;
+const tokenOf = (raw, text, y) => {
+  const found = raw.filter((token) => token[0] === text && (y === undefined || Math.abs(lineY(token) - y) < 3));
+  assert.equal(found.length, 1, `${text} が 1 つ`);
+  return found[0];
+};
+const patternPageOf = (shop) => shop.tables.find((raw) => raw.some((token) => token[0] === 'パターンごと料金'));
+const editPattern = (edit) => {
+  const shop = shopOf(GOTEMBA);
+  edit(patternPageOf(shop));
+  return shop;
+};
+
+// ---- パターンごと料金の表 ----
+
+test('パターンの表を座標で読む: 載せるのは昼・夜の通常（30 分）だけ。注記と表題から 1 名様・非会員・注文の条件を読む', () => {
+  const read = readPatternTable(patternPageOf(shopOf(GOTEMBA)));
+  assert.equal(read.reason, undefined);
+  assert.equal(read.kind, 'all');
+  assert.deepEqual(read.columns, ['A', 'B', 'C', 'D']);
+  assert.deepEqual(read.rows.map((row) => [row.group, row.window, row.cells]), [
+    ['昼', { from: '11:00', to: '18:00' }, [350, 350, 450, 520]],
+    ['夜', { from: '18:00', to: '31:00' }, [420, 500, 500, 730]],
+  ]);
+  assert.deepEqual(read.flags, ['nonMemberSolo']); // 「※非会員の方、お一人様の場合料金が異なります」
+  assert.deepEqual(read.requirement, { order: ONE_DRINK }); // 「※ワンドリンクオーダー制」
+  assert.equal(read.minStay, 0);
+});
+
+test('非会員の注記: 「非会員の場合、料金が異なる」なら一般は "?"。1 名様の注記があれば 1 名様は "?"。注記が無ければ一般も同じ金額', () => {
+  let row = convert(GOTEMBA);
+  assertValid(row);
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 0), [[350, '?']]);
+  assert.deepEqual(row.schedule.solo, { base: '?', periods: [] });
+
+  const nonMember = editPattern((raw) => {
+    tokenOf(raw, '※非会員の方')[0] = '※非会員の場合';
+    tokenOf(raw, '、お一人様の場合料金が異なります')[0] = '、料金が異なる場合がございます';
+  });
+  row = convert(GOTEMBA, nonMember);
+  assertValid(row);
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 0), [[350, '?']]);
+  assert.equal(row.schedule.solo, undefined); // 全員の表で、1 名様が違うとは書いていない
+
+  const none = editPattern((raw) => {
+    const kept = raw.filter((token) => lineY(token) < 700 || !['※非会員の方', '、お一人様の場合料金が異なります', '。'].includes(token[0]));
+    raw.splice(0, raw.length, ...kept);
+  });
+  row = convert(GOTEMBA, none);
+  assertValid(row);
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 0), [[350, 350]]);
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 1), [[420, 420]]);
+});
+
+test('未実施は null。上から貼って直した数字・2000 円以上の 30 分料金は読まない', () => {
+  let row = convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '420円', 364)[0] = '未実施'; }));
+  assertValid(row);
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 1), [[null, '?']]); // 12/1 はパターン A
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-04'), 1), [[500, '?']]); // B はそのまま
+
+  row = convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '420円', 364)[0] = '2,420円'; }));
+  assert.deepEqual(reasonOf(row), ['unknown', 'implausible', 'pattern-price 夜']);
+
+  row = convert(GOTEMBA, editPattern((raw) => { raw.push(['450円', 278, 359, 316, 369]); })); // 420円 の上に 450円
+  assert.deepEqual(reasonOf(row), ['unknown', 'unreadable', 'covered-number']);
+});
+
+test('表の外の注記: 決まった文と、載せないプランだけの話は読む。ほかの注記（閉店・パターンの日など）がある表は notice_unclear', () => {
+  let row = convert(GOTEMBA, editPattern((raw) => { raw.push(['※混雑状況によってフリータイムがご利用頂けない場合がございます', 76, 725, 400, 735]); }));
+  assert.equal(row.status, 'priced');
+  row = convert(GOTEMBA, editPattern((raw) => { raw.push(['※まふは学生証の提示が必要です', 76, 725, 300, 735]); }));
+  assert.equal(row.status, 'priced');
+
+  row = convert(GOTEMBA, editPattern((raw) => { raw.push(['※12/31は5時閉店', 76, 725, 200, 735]); }));
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'pattern-note ※12/31は5時閉店']);
+  row = convert(GOTEMBA, editPattern((raw) => { raw.push(['※フリータイムはA料金日のみ', 76, 725, 250, 735]); }));
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'pattern-note ※フリータイムはA料金日のみ']);
+  // 行の中の注記（「(週末5:00)」など）も読まない
+  row = convert(GOTEMBA, editPattern((raw) => { raw.push(['（週末5:00）', 158, 389, 199, 397]); })); // 夜の「翌7:00」の下
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'pattern-row-note 夜 (週末5:00)']);
+  // コース名の欄に足した語は、知らない行の名前として読まない
+  row = convert(GOTEMBA, editPattern((raw) => { raw.push(['（土日）', 92, 380, 117, 388]); }));
+  assert.equal(row.status, 'unknown');
+  assert.match(row.detail, /^pattern-row /);
+});
+
+test('ルームチャージの表・時間帯が重なる表・1 人あたりの価格と書いていない表は読まない', () => {
+  let row = convert(GOTEMBA, editPattern((raw) => { raw.push(['ルームチャージ', 200, 125, 260, 135]); }));
+  assert.deepEqual(reasonOf(row), ['unknown', 'unreadable', 'pattern-room-charge']);
+  row = convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '18:00', 268)[0] = '19:00'; })); // 昼 11:00〜19:00 と 夜 18:00〜
+  assert.deepEqual(reasonOf(row), ['unknown', 'unreadable', 'pattern-band-overlap']);
+  row = convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '、お一人様あたりの室料価格です')[0] = '、1部屋あたりの価格です'; }));
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'notice_unclear');
+  row = convert(GOTEMBA, editPattern((raw) => {
+    raw.splice(0, raw.length, ...raw.filter((token) => !['※表記は全て税込かつ', '、お一人様あたりの室料価格です'].includes(token[0])));
+  }));
+  assert.equal(row.status, 'unknown');
+});
+
+test('表題の注文の条件: ワンドリンクオーダー制は order_requirements（金額に足さない）、ドリンクオプション制も条件、ドリンクバーオプション制は金額 "?" の fees', () => {
+  const gotemba = convert(GOTEMBA);
+  assert.deepEqual(gotemba.order_requirements, [ONE_DRINK]);
+  assert.equal(gotemba.fees, undefined);
+  assert.deepEqual(pricesOf(tableOn(gotemba, '2026-12-01'), 0), [[350, '?']]); // 表の金額のまま
+
+  const shinjuku = convert('mn-shinjuku-higashiguchi-store');
+  assertValid(shinjuku);
+  assert.deepEqual(shinjuku.order_requirements, [{ code: 'other', text: 'ドリンクオプション制' }]);
+  assert.equal(shinjuku.fees, undefined);
+
+  const oizumi = convert('mn-oizumi-gakuen-store');
+  assertValid(oizumi);
+  assert.deepEqual(oizumi.fees, [{ code: 'other', text: 'ドリンクバーオプション制（金額は公式の表に無い）', per: 'person_visit', amount: '?' }]);
+  assert.equal(oizumi.order_requirements, undefined);
+});
+
+// ---- カレンダー → 期間 ----
+
+test('カレンダーの日付→パターンを periods に。表に無いパターン（通常）の日は "?"、カレンダーの後は calendar_end、base は "?"', () => {
+  const row = convert(GOTEMBA);
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.equal(row.schedule.regular.base, '?');
+  assert.deepEqual(periodOn(row, TODAY), {
+    from: '2026-11-29', to: '2026-11-30', table: '?', label: '通常（公式の料金表に無い）', reason: 'period_unknown',
+  });
+  // カレンダーの文: 12/1〜12/3 A、12/4 B、12/5 C … 12/26〜1/6 D … 1/15 B
+  const cases = { '2026-12-01': ['パターンA', 350, 420], '2026-12-04': ['パターンB', 350, 500], '2026-12-05': ['パターンC', 450, 500],
+    '2026-12-31': ['パターンD', 520, 730], '2027-01-15': ['パターンB', 350, 500] };
+  for (const [date, [label, day, night]] of Object.entries(cases)) {
+    assert.equal(periodOn(row, date).label, label, date);
+    const table = tableOn(row, date);
+    assert.deepEqual(table.customers, ['会員', '一般']);
+    assert.deepEqual(table.bands, [{ from: '11:00', to: '18:00' }, { from: '18:00', to: '31:00' }]);
+    assert.deepEqual([pricesOf(table, 0)[0][0], pricesOf(table, 1)[0][0]], [day, night], date);
+  }
+  const tail = row.schedule.regular.periods.at(-1);
+  assert.deepEqual(tail, { from: addDays(row.notices[0].to, 1), to: null, table: '?', label: '特別料金表カレンダーの外', reason: 'calendar_end' });
+  // どの表も periods から指される（カレンダーに出るパターンの表だけを作る）
+  const used = new Set(row.schedule.regular.periods.map((period) => period.table).filter(Number.isInteger));
+  assert.deepEqual([...used].sort(), row.tables.map((_, index) => index));
+  // 告知の文は空白を残して表示できる形
+  assert.match(row.notices[0].text, /^特別料金表カレンダー 日 月 火 水 木 金 土 11\/29 11\/30 12\/1 /);
+  assert.equal(row.notices[0].from, '2026-11-29');
+});
+
+test('カレンダーに出ないパターンの表は作らない（指されない表は誤り）', () => {
+  const shop = shopOf(GOTEMBA);
+  const notice = shop.notices.find((item) => item.text.includes('特別料金表カレンダー'));
+  notice.text = '特別料金表カレンダー 日 月 火 水 木 金 土 11/29 11/30 12/1 12/2 12/3 12/4 12/5 A A A A A B B';
+  const row = convert(GOTEMBA, shop);
+  assertValid(row);
+  assert.equal(row.tables.length, 2);
+  assert.deepEqual(row.schedule.regular.periods.map((period) => [period.from, period.to, period.table]), [
+    ['2026-11-29', '2026-12-03', 0], ['2026-12-04', '2026-12-05', 1], ['2026-12-06', null, '?'],
+  ]);
+});
+
+test('見出しの数が週の日数と合わない週は、その週の日を読めない日（"?"）にする', () => {
+  // 八王子北口店: 11/29〜12/5 の 7 日に見出しが 5 つ（空の枠がどの日か文字の並びでは分からない）
+  const row = convert('mn-hachioji-kitaguchi-store');
+  assertValid(row);
+  assert.deepEqual(periodOn(row, TODAY), {
+    from: '2026-11-29', to: '2026-12-05', table: '?', label: '特別料金表カレンダー（読めない日）', reason: 'period_unknown',
+  });
+  assert.equal(periodOn(row, '2026-12-06').label, 'パターンC');
+});
+
+test('日曜でない日から始まるカレンダー（呉中通店）と、未実施の欄（広島流川店）', () => {
+  const kure = convert('mn-kure-nakadori-store');
+  assertValid(kure);
+  assert.deepEqual(periodOn(kure, '2026-11-27'), { from: '2026-11-27', to: '2026-12-24', table: 0, label: 'パターンA' });
+  assert.deepEqual([pricesOf(kure.tables[0], 0), pricesOf(kure.tables[0], 1)], [[[185, '?']], [[400, '?']]]);
+  assert.deepEqual([pricesOf(tableOn(kure, '2026-12-25'), 0), pricesOf(tableOn(kure, '2026-12-25'), 1)], [[[230, '?']], [[450, '?']]]);
+
+  const nagarekawa = convert('mn-hiroshima-nagarekawa-store');
+  assertValid(nagarekawa);
+  assert.equal(periodOn(nagarekawa, TODAY).label, 'パターンA');
+  assert.deepEqual(pricesOf(tableOn(nagarekawa, TODAY), 0), [[null, '?']]); // 昼の A は「未実施」
+  assert.deepEqual(pricesOf(tableOn(nagarekawa, TODAY), 1), [[500, '?']]);
+});
+
+test('カレンダーの文を読む: 週ごとに日付と見出しの数が合うときだけ。店名・見出しの無い週・途中から始まる週・年の変わり目', () => {
+  const head = '特別料金表カレンダー 日 月 火 水 木 金 土';
+  let result = readCalendarText(`${head} 11/29 11/30 12/1 12/2 12/3 12/4 12/5 A A A B B C C 12/6 12/7 12/8 12/9 12/10 12/11 12/12 A A A B B ※2026/11/28時点`, '2026-12-20');
+  assert.equal(result.asOf, '2026-11-28');
+  assert.deepEqual(result.days.slice(0, 7), ['A', 'A', 'A', 'B', 'B', 'C', 'C'].map((label, i) => ({ date: addDays('2026-11-29', i), label })));
+  assert.deepEqual(result.days.slice(7).map((day) => day.label), Array(7).fill(null));
+
+  // 題の後の店名、見出しの無い週が続く（14 日 → 見出し 7 つは後の週のもの）、最後の曜日の見出しは捨てる
+  result = readCalendarText(`特別料金表カレンダー 広大前店 日 月 火 水 木 金 土 11/29 11/30 12/1 12/2 12/3 12/4 12/5 12/6 12/7 12/8 12/9 12/10 12/11 12/12 A A A A B C 通常 日 月 火 水 木 金 土`, '2026-11-30');
+  assert.deepEqual(result.days.map((day) => day.label), [...Array(7).fill(null), 'A', 'A', 'A', 'A', 'B', 'C', '通常']);
+
+  // 途中から始まる最初の週（11/28 の 1 日だけ）
+  result = readCalendarText(`${head} 11/28 B 11/29 11/30 12/1 12/2 12/3 12/4 12/5 A A A A A A A`, '2026-11-30');
+  assert.deepEqual(result.days.slice(0, 2), [{ date: '2026-11-28', label: 'B' }, { date: '2026-11-29', label: 'A' }]);
+
+  // 年の変わり目（基準日の前後 60 日の年）、見出しでない語のある週は読めない日
+  result = readCalendarText(`${head} 12/27 12/28 12/29 12/30 12/31 1/1 1/2 D D D D D 休 D`, '2026-12-01');
+  assert.deepEqual(result.days.map((day) => day.date), ['2026-12-27', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02']);
+  assert.deepEqual(result.days.map((day) => day.label), Array(7).fill(null));
+
+  // 読めないもの: 日付が続かない、途中の週が 7 日でない、基準日から遠い、曜日の見出しが無い
+  assert.equal(readCalendarText(`${head} 11/29 11/30 12/2 A A A`, '2026-11-30').detail, 'calendar-dates');
+  assert.equal(readCalendarText(`${head} 11/29 11/30 12/1 12/2 12/3 12/4 12/5 A A A A A A A 12/6 12/7 A A 12/8 A`, '2026-11-30').detail, 'calendar-week');
+  assert.equal(readCalendarText(`${head} 6/1 6/2 A A`, '2026-11-30').detail, 'calendar-dates');
+  assert.equal(readCalendarText('特別料金表カレンダー 11/29 A', '2026-11-30').detail, 'calendar-head');
+});
+
+test('カレンダーを座標で読む: 曜日の列に合う日付と、その下の見出しを組にする。2 つある枠・空の枠は読めない日', () => {
+  const columns = [100, 150, 200, 250, 300, 350, 400];
+  const at = (text, x, y) => [text, x - 8, y - 5, x + 8, y + 5];
+  const raw = [
+    ['特別料金表カレンダー', 100, 35, 300, 45],
+    ...['日', '月', '火', '水', '木', '金', '土'].map((text, i) => at(text, columns[i], 70)),
+    ...['11/29', '11/30', '12/1', '12/2', '12/3', '12/4', '12/5'].map((text, i) => at(text, columns[i], 100)),
+    ...['A', 'A', 'A', 'B', 'B', 'C', 'C'].map((text, i) => at(text, columns[i], 115)),
+    at('D', columns[6], 127), // 12/5 の枠に 2 つ
+    ...['12/6', '12/7', '12/8'].map((text, i) => at(text, columns[i], 150)),
+    ...['A', 'B'].map((text, i) => at(text, columns[i], 165)), // 12/8 は空の枠
+  ];
+  const result = readCalendarTokens(raw, '2026-11-30');
+  assert.deepEqual(result.days.map((day) => [day.date, day.label]), [
+    ['2026-11-29', 'A'], ['2026-11-30', 'A'], ['2026-12-01', 'A'], ['2026-12-02', 'B'], ['2026-12-03', 'B'], ['2026-12-04', 'C'],
+    ['2026-12-05', null], ['2026-12-06', 'A'], ['2026-12-07', 'B'], ['2026-12-08', null],
+  ]);
+  // 列の外の見出しがある週は、その週をまるごと読めない日にする
+  const stray = readCalendarTokens([...raw, at('A', 430, 165)], '2026-11-30');
+  assert.deepEqual(stray.days.slice(7).map((day) => day.label), [null, null, null]);
+  // 最初の週が日曜の列から始まらないものは読まない
+  const shifted = raw.map((token) => (/^\d+\/\d+$/.test(token[0]) && lineY(token) === 100 ? [token[0], token[1] + 50, token[2], token[3] + 50, token[4]] : token));
+  assert.equal(readCalendarTokens(shifted.filter((token) => token[0] !== '12/5'), '2026-11-30').detail, 'calendar-week');
+});
+
+test('料金表と同じページのカレンダーは座標で読み、文字の並びで読んだものと食い違わない（下総中山店）', () => {
+  const shop = shopOf('mn-shimousa-nakayama-store');
+  const page = shop.tables.find((raw) => raw.some((token) => token[0] === '特別料金表カレンダー'));
+  assert.ok(page);
+  const reference = jstDate(shop.checked_at);
+  const byTokens = readCalendarTokens(page, reference);
+  const byText = readCalendarText(shop.notices.find((notice) => notice.text.includes('特別料金表カレンダー')).text, reference);
+  assert.deepEqual(byTokens.days.map((day) => day.date), byText.days.map((day) => day.date));
+  for (const [i, day] of byTokens.days.entries()) if (day.label !== null && byText.days[i].label !== null) assert.equal(day.label, byText.days[i].label, day.date);
+  const row = convert('mn-shimousa-nakayama-store');
+  assertValid(row);
+  assert.equal(periodOn(row, '2026-11-29').label, 'パターンA');
+  assert.equal(periodOn(row, TODAY).label, '通常（公式の料金表に無い）');
+  assert.deepEqual(pricesOf(tableOn(row, '2026-11-29'), 0), [[220, '?']]);
+});
+
+// ---- 告知 → 期間 ----
+
+test('告知の期間: 表の日付より後に始まる期間は "?"、表の日付以前から続く期間は period_no_table、日付の無い告知は period_undatable', () => {
+  const withNews = (...news) => {
+    const shop = shopOf(ASAKUSABASHI);
+    shop.news.push(...news);
+    return convert(ASAKUSABASHI, shop);
+  };
+  let row = withNews({ date: '2026-11-25', text: '12/29～1/3は年末年始特別料金となります' });
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.equal(row.schedule.regular.base, 0);
+  assert.deepEqual(row.schedule.regular.periods, [
+    { from: '2026-12-29', to: '2027-01-03', table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' },
+  ]);
+  assert.deepEqual(row.notices, [{ text: '12/29~1/3は年末年始特別料金となります', from: '2026-12-29', to: '2027-01-03' }]);
+  assert.equal(tableOn(row, '2026-12-15'), row.tables[0]);
+  assert.equal(tableOn(row, '2027-01-01'), '?');
+
+  row = withNews({ date: '2026-11-25', text: '12/20～ 新料金になります' });
+  assert.deepEqual(row.schedule.regular.periods, [
+    { from: '2026-12-20', to: null, table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' },
+  ]);
+
+  row = withNews({ date: '2026-11-01', text: '11/1～12/10は特別料金です' }); // 表の PDF（11/21）は期間の中で取った
+  assert.equal(row.reason, 'period_no_table');
+  row = withNews({ date: '2026-11-25', text: '年末年始は特別料金です' });
+  assert.equal(row.reason, 'period_undatable');
+  row = withNews({ date: '2026-11-25', text: '年末年始の営業について', cut: true });
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'notice-cut']);
+  row = withNews({ date: '2026-11-25', text: '特別営業時間のお知らせ', kind: 'special-hours' });
+  assert.equal(row.reason, 'notice_unclear');
+  // 終わった期間は無視する
+  row = withNews({ date: '2026-10-01', text: '10/10～10/20は特別料金です' });
+  assert.deepEqual(row.schedule.regular.periods, []);
+});
+
+test('noticeSpans: 年は、今日に近い年と、告知の日の 30 日前以降の最初の年の両方で読む', () => {
+  const today = dayNumber('2026-11-30');
+  const days = (spans) => spans.map((span) => [fromDayNumber(span.start), Number.isFinite(span.end) ? fromDayNumber(span.end) : null]);
+  // 告知の日が 2026-11-25 なら 1/5 は 2027 年
+  let { undated, spans } = noticeSpans([{ text: '1/5～1/10は特別料金です', reference: dayNumber('2026-11-25') }], today);
+  assert.equal(undated, null);
+  assert.deepEqual([...new Set(days(spans).map(String))], ['2027-01-05,2027-01-10']);
+  // 告知の日が分からないときも今日以降だけ
+  ({ spans } = noticeSpans([{ text: '9/1～9/5は休業します', reference: null }], today));
+  assert.deepEqual(spans, []);
+  // 「年末年始などの特別期間は料金が異なる場合がございます」の決まり文句は期間の語に数えない（v2 と同じ）。
+  // 「年末年始は料金が異なる場合がございます」はいつのことか分からないので undated（店は period_undatable）
+  ({ undated } = noticeSpans([{ text: '年末年始などの特別期間は料金が異なる場合がございます', reference: null }], today));
+  assert.equal(undated, null);
+  ({ undated } = noticeSpans([{ text: '年末年始は料金が異なる場合がございます', reference: null }], today));
+  assert.equal(undated, '年末年始は料金が異なる場合がございます');
+});
+
+// ---- 店の記録 ----
+
+test('読まない店: 画像のページ（料金表かもしれない）は unreadable の image_only、古い取り出しは not_collected、PDF の数・状態', () => {
+  assert.deepEqual(reasonOf(convert('mn-omama-store')), ['unknown', 'unreadable', 'image_only (image-page)']);
+  // 浅草橋東口店の 2 ページ目の画像は、多くの店に共通の広告（commonLooks）なので読む。共通でなければ読まない
+  assert.equal(convert(ASAKUSABASHI).status, 'priced');
+  assert.deepEqual(reasonOf(convert(ASAKUSABASHI, shopOf(ASAKUSABASHI), { looks: new Set() })), ['unknown', 'unreadable', 'image_only (image-page)']);
+  const onTable = shopOf(ASAKUSABASHI);
+  onTable.pages[0].image_area = 0.5;
+  assert.deepEqual(reasonOf(convert(ASAKUSABASHI, onTable)), ['unknown', 'unreadable', 'image_only (image-on-table)']);
+
+  assert.deepEqual(reasonOf(convert('mn-aqeru-maebashi-store')), ['unknown', 'not_collected', 'old-extract']);
+  const several = { ...shopOf(ASAKUSABASHI), pdfs: 2 };
+  assert.deepEqual(reasonOf(convert(ASAKUSABASHI, several)), ['unknown', 'unreadable', 'several-pdfs']);
+  const none = { ...shopOf(ASAKUSABASHI), pdfs: 0 };
+  assert.deepEqual(reasonOf(convert(ASAKUSABASHI, none)), ['unknown', 'not_collected', 'no-pdf']);
+  const closed = { ...shopOf(ASAKUSABASHI), status: 'closed' };
+  assert.deepEqual(reasonOf(convert(ASAKUSABASHI, closed)), ['unknown', 'closed', 'closed']);
+});
+
+test('実際の店で、読めない理由を正しく分ける', () => {
+  const expected = {
+    'mn-yachiyodai-higashiguchi-store': ['period_undatable', /^notice-undated 長期お休み期間/],
+    'mn-takamatsu-lion-dori-store': ['period_no_table', /^notice /],
+    'mn-sankitadori-2nd-store': ['notice_unclear', /^pattern-note ※時間帯はA,B,Cによって異なる/],
+    'mn-kawaguchi-ryoke-store': ['notice_unclear', /^pattern-row-note 夜 \(週末5:00\)$/],
+    'mn-kyodo-nodaidori-store': ['unreadable', /^pattern-room-charge$/],
+    'mn-hamura-ekimae-store': ['unreadable', /^pattern-band-overlap$/],
+    'mn-nagoya-nakagawa-store': ['unreadable', /^calendar-without-pattern-table$/],
+    'mn-hiroshima-yokogawa-store': ['unreadable', /^pattern-unit 夜$/],
+  };
+  for (const [id, [reason, detail]] of Object.entries(expected)) {
+    const row = convert(id);
+    assertValid(row);
+    assert.equal(row.status, 'unknown', id);
+    assert.equal(row.reason, reason, id);
+    assert.match(row.detail, detail, id);
+  }
+});
+
+// ---- 古い形の表（v2 の読み方） ----
+
+test('古い形の表: v2 の時間帯と曜日の行をそのまま表に。1ドリンク別は order_requirements、「ご利用は1時間から」は min_stay', () => {
+  const row = convert(ASAKUSABASHI);
+  assertValid(row);
+  assert.deepEqual(row.schedule, { regular: { base: 0, periods: [] } });
+  assert.equal(row.tables.length, 1);
+  const table = row.tables[0];
+  assert.deepEqual(table.customers, ['会員', '一般']);
+  assert.deepEqual(table.bands, [{ from: '11:00', to: '18:00' }, { from: '18:00', to: '30:00' }]);
+  // PDF: 昼 会員 月～金・祝前 132 / 土・日・祝 220、一般 220 / 363。夜 会員 月～木 440 / 金・祝前・土・日・祝 660、一般 660 / 935
+  assert.deepEqual(rowsText(table, 0), ['土日祝:sat,sun,hol:220/363', '平日:rest:132/220']);
+  assert.deepEqual(rowsText(table, 1), ['金土日祝祝前:fri,sat,sun,hol,pre_hol:660/935', '平日:rest:440/660']);
+  assert.deepEqual(row.order_requirements, [ONE_DRINK]);
+  assert.equal(row.min_stay, 60);
+  assert.equal(row.fees, undefined);
+});
+
+test('一律価格は fees（1 名様・非会員）。両方に当たるときの重なりは分からないので fee_overlap は "?"', () => {
+  const row = convert('mn-ayase-ekimae-store');
+  assertValid(row);
+  assert.deepEqual(row.fees, [
+    { code: 'flat', text: '一律価格（1名様）', per: 'person_visit', amount: 330, when: { people: 1 }, applies_to: ['unit'] },
+    { code: 'flat', text: '一律価格（非会員）', per: 'person_visit', amount: 330, when: { customers: ['学生', 'シニア', '一般'] }, applies_to: ['unit'] },
+  ]);
+  assert.equal(row.fee_overlap, '?');
+  assert.deepEqual(rowsText(row.tables[0], 0), ['土日祝:sat,sun,hol:260/260', '平日:rest:170/170']); // 一般は会員の金額＋一律価格
+});
+
+test('1 名様: 公式に 1 名様の表があれば schedule.solo に完全な表、1 名様が違うとだけ書いてあれば "?"', () => {
+  const beppu = convert('mn-beppu-ekimae-store');
+  assertValid(beppu);
+  assert.deepEqual(beppu.schedule.solo, { base: 1, periods: [] });
+  assert.deepEqual(beppu.tables[1].bands, beppu.tables[0].bands);
+  assert.deepEqual(rowsText(beppu.tables[1], 0), ['土日祝:sat,sun,hol:330/?', '平日:rest:280/?']);
+  assert.deepEqual(rowsText(beppu.tables[0], 0), ['土日祝:sat,sun,hol:230/330', '平日:rest:180/280']);
+
+  const ishibashi = convert('mn-ishibashi-store');
+  assertValid(ishibashi);
+  assert.deepEqual(ishibashi.schedule.solo, { base: '?', periods: [] });
+  // 告知「2/15~…」は表の日付より後に始まる期間なので "?"（終わりが無い）
+  assert.deepEqual(ishibashi.schedule.regular.periods, [
+    { from: '2027-02-15', to: null, table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' },
+  ]);
+});
+
+// ---- 全体 ----
+
+test('写した 21 店を書き出し、検査に通る。1 店の例外は conversion_error にして全体を止めない', () => {
+  const source = { updated_at: 0, shops: structuredClone(fixture.shops) };
+  const rows = convertManekiV3(source, { today: TODAY });
+  assert.equal(rows.length, Object.keys(fixture.shops).length);
+  for (const row of rows) assertValid(row);
+  const dir = mkdtempSync(join(tmpdir(), 'v3-maneki-'));
+  try {
+    const path = join(dir, 'maneki.jsonl');
+    writeLines(path, 'maneki', rows);
+    const { header, rows: read } = readLines(path, { name: 'maneki' });
+    assert.deepEqual(header, { format: 3, id_type: 'str', kind: 'prices', name: 'maneki', schema: 1 });
+    assert.equal(read.length, rows.length);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const broken = { shops: { 'mn-broken-store': structuredClone(fixture.shops[GOTEMBA]) } };
+  Object.defineProperty(broken.shops['mn-broken-store'], 'tables', { get() { throw new Error('boom'); } });
+  const [row] = convertManekiV3(broken, { today: TODAY });
+  assert.deepEqual(reasonOf(row), ['unknown', 'conversion_error', 'exception boom']);
+  assert.throws(() => convertManekiV3(source, { today: '2026/11/30' }), TypeError);
+});
+
+test('pricedOn（報告の店数の数え方）: "?" の日・注意する時期・確かめた日から 60 日より先は数えない', () => {
+  const options = { holidays: new Set(), today: TODAY, lastSeen: TODAY };
+  const gotemba = convert(GOTEMBA);
+  assert.equal(pricedOn(gotemba, TODAY, options), false); // 通常の日（表なし）
+  assert.equal(pricedOn(gotemba, '2026-12-01', options), true);
+  assert.equal(pricedOn(gotemba, '2027-01-30', options), false); // 60 日より先
+  const old = convert(ASAKUSABASHI);
+  assert.equal(pricedOn(old, '2026-12-15', options), true);
+  assert.equal(pricedOn(old, '2026-12-31', options), false); // 年末年始は期間の表が無ければ数えない
+  assert.equal(pricedOn(old, '2026-12-15', { ...options, lastSeen: '2026-11-01' }), false); // 確かめたのが古い
+});
+
+// ---- 実データ ----
+
+const FIELDS = ['regular', 'solo', 'week', 'flat', 'minStay', 'alerts', 'source_rates'];
+const isEmpty = (value) => value === undefined || value === null || (Array.isArray(value) && !value.length);
+// scripts/convert.mjs の maneki の部分と同じ作り方（build/maneki.json の中身）
+function v2Text(source, date) {
+  const saved = process.env.CONVERT_DATE;
+  process.env.CONVERT_DATE = date;
+  try {
+    const convert2 = manekiConverter(source.shops);
+    const shops = {};
+    for (const [id, shop] of Object.entries(source.shops)) {
+      let converted;
+      try {
+        converted = convert2(shop);
+      } catch {
+        continue;
+      }
+      if (converted.reason || implausiblePrice(converted)) continue;
+      shops[id] = { checked_at: shop.checked_at };
+      for (const field of FIELDS) if (!isEmpty(converted[field])) shops[id][field] = converted[field];
+    }
+    return JSON.stringify({ updated_at: source.updated_at, shops });
+  } finally {
+    if (saved === undefined) delete process.env.CONVERT_DATE;
+    else process.env.CONVERT_DATE = saved;
+  }
+}
+
+test('実データ: 全店を 1 行ずつ書き、検査に通る。元データを書き換えず、v2 の出力（build/maneki.json）は変わらない', { skip: !haveReal && '実データが無い' }, () => {
+  const text = readFileSync(SOURCE, 'utf8');
+  const source = JSON.parse(text);
+  const today = jstDate(source.updated_at);
+  const before = v2Text(JSON.parse(text), today);
+  const rows = convertManekiV3(source, { today });
+  assert.equal(JSON.stringify(source), JSON.stringify(JSON.parse(text)), '元データを書き換えない');
+  assert.equal(rows.length, Object.keys(source.shops).length);
+  assert.deepEqual(rows.filter((row) => row.reason === 'conversion_error').map((row) => [row.id, row.detail]), []);
+  assert.ok(rows.some((row) => row.status === 'priced'));
+  const dir = mkdtempSync(join(tmpdir(), 'v3-maneki-real-'));
+  try {
+    const path = join(dir, 'maneki.jsonl');
+    writeLines(path, 'maneki', rows);
+    assert.equal(readLines(path, { name: 'maneki' }).rows.length, rows.length);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.equal(v2Text(source, today), before, 'v3 の変換の後も v2 の出力は同じ');
+  const build = readFileSync(BUILD, 'utf8');
+  if (JSON.parse(build).updated_at === source.updated_at) {
+    // build/maneki.json は元データと同じ日か翌日に変換したもの
+    assert.ok([today, addDays(today, 1)].some((date) => v2Text(source, date) === build), 'build/maneki.json とバイト単位で同じ');
+  }
+});
+
+test('実データ: カレンダーを座標でも文字の並びでも読める店で、両方が見出しを読んだ日は食い違わない', { skip: !haveReal && '実データが無い' }, () => {
+  const { shops } = JSON.parse(readFileSync(SOURCE, 'utf8'));
+  let compared = 0;
+  for (const [id, shop] of Object.entries(shops)) {
+    const page = (shop.tables ?? []).find((raw) => raw.some((token) => token[0] === '特別料金表カレンダー'));
+    const notice = (shop.notices ?? []).find((item) => item.text.includes('特別料金表カレンダー'));
+    if (!page || !notice) continue;
+    const reference = jstDate(shop.checked_at);
+    const byTokens = readCalendarTokens(page, reference);
+    const byText = readCalendarText(notice.text, reference);
+    if (byTokens.reason || byText.reason) continue;
+    const labels = new Map(byTokens.days.map((day) => [day.date, day.label]));
+    for (const day of byText.days) {
+      const other = labels.get(day.date);
+      if (day.label === null || other === null || other === undefined) continue;
+      assert.equal(other, day.label, `${id} ${day.date}`);
+      compared += 1;
+    }
+  }
+  assert.ok(compared > 0);
+});

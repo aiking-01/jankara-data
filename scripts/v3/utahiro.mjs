@@ -1,0 +1,216 @@
+// 歌広場の v3 変換（D3f）。仕様は schema/v3/SPEC.md、共通の部品は megabig.mjs。
+//
+// 読むもの: source/utahiro_prices.json。v2 の scripts/web/utahiro.js（convertUtahiro の検査と営業時間の読み）は import するだけで、変えない。
+// 書くもの: build/v3/utahiro.jsonl だけ。
+//
+// v2 との違い:
+// - 「2026年12月4日(金)～2027年1月8日(金)まで、一部料金を変更させていただきます」のような料金の告知は、店ごと外さず、期間を "?" にする。
+//   表を告知の始まりより前に取っていれば、期間の外は通常の表。期間の中で取った表は period_no_table（R4(b) は採らない）。
+// - 「営業時間・オープン時間を変更」の告知は、料金の告知と区別して hours.overrides にする（変更後の時間が読めなければ "?"）。
+// - 使うのは v2 と同じ「ソフトドリンク飲み放題」の表だけ。アルコール飲み放題と、画像のウタ学プランは含めず、注記に書く。
+// - 「※2名様より受付」の列は、2 名以上の料金として表に書き、1 名様（schedule.solo）では null（受付なし）にする。
+//   v2 は金額を出さなかった（エンジンに人数の条件がなかったため）。
+// - 列が「-」の日は null（公式に提供なし）。
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { convertUtahiro, parseUtahiroHours } from '../web/utahiro.js';
+import { dedupeTables, jstDate, minutesToClock, parseWindow, writeLines } from './lib.mjs';
+import {
+  ROOT, analyzeNotices, finalizeRow, overridesFromEvents, periodsToSchedule, registryIds, todayJst, unknownRow,
+} from './megabig.mjs';
+
+export const NAME = 'utahiro';
+
+const norm = (text) => String(text ?? '').normalize('NFKC').replace(/[～〜]/g, '~').replace(/[ \t]+/g, ' ').trim();
+const lines = (text) => String(text ?? '').split('\n').map(norm).filter(Boolean);
+const cut = (text, n = 200) => (text.length > n ? `${text.slice(0, n - 1)}…` : text);
+
+// 列見出し → v3 の days。同じ段（昼・夜）の 2 列は、1 列目が「ほかの日すべて」(rest)、2 列目が明記の曜日
+const COLUMN_DAYS = new Map([
+  ['月~金(祝日を除く)', ['rest']], ['土・日・祝日', ['sat', 'sun', 'hol']],
+  ['日~木(祝前日を除く)', ['rest']], ['金・土・祝前日', ['fri', 'sat', 'pre_hol']],
+  ['月~木(祝日・祝前日を除く)', ['rest']], ['金・土・日・祝日・祝前日', ['fri', 'sat', 'sun', 'hol', 'pre_hol']],
+]);
+const CUSTOMER = new Map([['ウタ学', '学生会員'], ['一般', '一般']]);
+const SOFT = 'ソフトドリンク飲み放題';
+const SLOT_TITLE = 'お一人様30分料金';
+const FREE_TITLE = 'お一人様フリータイム料金';
+const GROUP_ONLY = /^※\d名様より受付$/;
+const RANGE = /\d{1,2}:\d{2}~翌?\d{1,2}:\d{2}/;
+
+const priceOf = (text) => {
+  const value = norm(text);
+  if (value === '-') return null; // 公式に提供なし
+  return Number(value.replace(/,/g, ''));
+};
+
+// 表の列 [{label, days, groupOnly}]
+function columnsOf(header) {
+  return header.slice(1).map((cell) => {
+    const [head, ...notes] = lines(cell);
+    return { label: head, days: COLUMN_DAYS.get(head), groupOnly: notes.some((note) => GROUP_ONLY.test(note)) };
+  });
+}
+
+// フリータイムの見出しから、列ごとの時間（v2 の freeRanges と同じ 3 つの形）
+function freeRanges(title, columns) {
+  const [, base, extra] = lines(title);
+  if (extra === undefined) return columns.map(() => base);
+  let match = /^土日祝(\d{1,2}:\d{2}~翌?\d{1,2}:\d{2})$/.exec(extra);
+  if (match && columns[1].days.includes('sat')) return [base, match[1]];
+  match = /^\(金・土・祝前日 (\d{1,2}:\d{2}~翌?\d{1,2}:\d{2})\)$/.exec(extra);
+  if (match) return [base, match[1]];
+  return null;
+}
+
+const MINUTES = (pairValue) => pairValue;
+
+// v2 の week（分）→ v3 の hours.week。歌広場は祝日・祝前日の営業時間を v2 が曜日ごとに狭い方で出している
+function weekOf(week) {
+  const pair = (value) => (Array.isArray(value) && value[1] > value[0] && value[1] - value[0] <= 1440 && value[1] <= 2880
+    ? [minutesToClock(value[0]), minutesToClock(value[1])] : '?');
+  const out = {};
+  for (const [kanji, key] of Object.entries({ 月: 'mon', 火: 'tue', 水: 'wed', 木: 'thu', 金: 'fri', 土: 'sat', 日: 'sun', 日祝: 'hol', 祝前: 'pre_hol' })) {
+    out[key] = pair(MINUTES(week?.[kanji]));
+  }
+  return out;
+}
+
+// 営業時間の変更の告知から、変更後の時間。読めなければ "?"
+function hoursOfEvent(event, week) {
+  const text = norm(event.text);
+  if (/24時間/.test(text)) return ['00:00', '24:00'];
+  const range = /(\d{1,2}時(?:\d{1,2}分)?)~(翌?\d{1,2}時(?:\d{1,2}分)?)/.exec(text);
+  if (range) {
+    const window = parseWindow(`${range[1]}~${range[2]}`);
+    if (window && /^\d{2}:/.test(window.from) && /^\d{2}:/.test(window.to)) return [window.from, window.to];
+    return '?';
+  }
+  const open = /オープン時間を(\d{1,2})時(?:へ|に)変更/.exec(text);
+  if (open) {
+    // 閉店は変わらない。曜日で閉店が違う店は、どの閉店か決められない
+    const closes = new Set(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map((key) => (Array.isArray(week[key]) ? week[key][1] : '?')));
+    if (closes.size !== 1 || closes.has('?')) return '?';
+    const from = `${String(Number(open[1])).padStart(2, '0')}:00`;
+    const [to] = [...closes];
+    return from < to ? [from, to] : '?';
+  }
+  return '?';
+}
+
+// 1 店の行を作る。shop は source/utahiro_prices.json の 1 店
+export function utahiroRow(id, shop, { today }) {
+  const bad = (reason, detail, extra) => unknownRow(id, reason, { detail, ...extra });
+  if (!shop || typeof shop !== 'object') return bad('not_collected', 'record');
+  const v2 = convertUtahiro(shop);
+  if (v2.reason) return bad(v2.reason === 'missing' ? 'not_collected' : 'unreadable', `v2: ${v2.reason}`);
+  const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
+  const analysis = analyzeNotices(shop.notices ?? [], { today, captured });
+  if (analysis.reason) return bad(analysis.reason, analysis.detail, { notices: analysis.notices, notes: analysis.notes });
+
+  const hours = parseUtahiroHours(shop.hours);
+  const week = weekOf(hours.week);
+  const priced = shop.bands.filter((band) => Array.isArray(band.courses) && band.courses.length);
+  const tables = { regular: { customers: ['学生会員', '一般'], bands: [], plans: [] } };
+  const solo = { customers: ['学生会員', '一般'], bands: [], plans: [] };
+  let soloDiffers = false;
+  for (const [bandIndex, band] of priced.entries()) {
+    const window = parseWindow(norm(band.label));
+    if (!window) return bad('conversion_error', `band: ${band.label}`);
+    tables.regular.bands.push(window);
+    solo.bands.push(window);
+    const course = band.courses.find((item) => norm(item.name) === SOFT);
+    for (const table of course.tables) {
+      const columns = columnsOf(table.header);
+      if (columns.some((column) => !column.days)) return bad('conversion_error', 'column');
+      const title = norm(table.title);
+      const slot = title === SLOT_TITLE;
+      const rows = (table.rows ?? []).map((row) => ({ customer: CUSTOMER.get(norm(row[0])), cells: row.slice(1).map(priceOf) }));
+      const customers = ['学生会員', '一般'].filter((customer) => rows.some((row) => row.customer === customer));
+      const ranges = slot ? null : freeRanges(table.title, columns);
+      if (!slot && !ranges) return bad('conversion_error', 'free-title');
+      const variants = slot ? [null] : [...new Set(ranges)];
+      for (const range of variants) {
+        const build = (forSolo) => columns.map((column, index) => {
+          const inRange = slot || ranges[index] === range;
+          const prices = customers.map((customer) => {
+            if (!inRange) return null; // この曜日にこの時間のプランはない
+            const cell = rows.find((row) => row.customer === customer).cells[index];
+            if (cell !== null && forSolo && column.groupOnly) return null; // 2 名様より受付 → 1 名様は受付なし
+            return cell;
+          });
+          return { label: column.label, days: column.days, prices };
+        });
+        const regularRows = build(false);
+        const soloRows = build(true);
+        if (JSON.stringify(regularRows) !== JSON.stringify(soloRows)) soloDiffers = true;
+        const plan = { drink: 'ドリンクバー付' };
+        if (customers.length !== 2) plan.customers = customers;
+        if (slot) {
+          Object.assign(plan, { kind: 'unit', name: '30分', category: 'slot', band: bandIndex, unit: 30 });
+        } else {
+          const w = parseWindow(range);
+          if (!w) return bad('conversion_error', `free-range: ${range}`);
+          Object.assign(plan, { kind: 'free', name: `フリータイム ${range.replace(/~/g, '～')}`, category: 'free', window: w });
+        }
+        tables.regular.plans.push({ ...plan, rows: regularRows });
+        solo.plans.push({ ...plan, rows: soloRows });
+      }
+    }
+  }
+  const periods = periodsToSchedule(analysis.periods);
+  const { tables: unique, index } = dedupeTables(soloDiffers ? [tables.regular, solo] : [tables.regular]);
+  const schedule = { regular: { base: index[0], periods } };
+  if (soloDiffers && index[1] !== index[0]) schedule.solo = { base: index[1], periods: periodsToSchedule(analysis.periods) };
+
+  const notes = [...analysis.notes];
+  if (priced.some((band) => band.courses.some((course) => norm(course.name) !== SOFT))) {
+    notes.push('アルコール飲み放題コースの料金は含めていません（ソフトドリンク飲み放題の料金です）');
+  }
+  if (shop.bands.some((band) => !band.courses?.length)) notes.push('ウタ学のアプリ会員限定プラン（画像で掲載）は含めていません');
+  if ((shop.tail ?? []).some((text) => /混雑時、フリータイムのご利用は制限/.test(norm(text).replace(/\s/g, '')))) {
+    notes.push('混雑時、フリータイムのご利用は制限される場合があります');
+  }
+  const row = { id, status: 'priced', tables: unique, schedule };
+  const hoursField = { text: cut(norm(shop.hours).replace(/\n/g, ' / '), 2000), week };
+  if (analysis.hours.length) hoursField.overrides = overridesFromEvents(analysis.hours, (event) => hoursOfEvent(event, week));
+  row.hours = hoursField;
+  if (analysis.notices.length) row.notices = analysis.notices;
+  if (notes.length) row.notes = [...new Set(notes)];
+  return finalizeRow(row, { name: NAME });
+}
+
+// records: source/utahiro_prices.json の shops。ids: chains.json の歌広場の店の id（元データに無い店は not_collected）
+export function utahiroRows(records, { today, ids = [] } = {}) {
+  const rows = [];
+  for (const id of new Set([...Object.keys(records ?? {}), ...ids])) {
+    let row;
+    try {
+      row = records?.[id] ? utahiroRow(id, records[id], { today }) : unknownRow(id, 'not_collected', { detail: 'source にありません' });
+    } catch (error) {
+      row = unknownRow(id, 'conversion_error', { detail: `例外: ${error?.message ?? error}` });
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+export function run({ root = ROOT, today = todayJst(), out = join(root, 'build', 'v3', `${NAME}.jsonl`) } = {}) {
+  const source = JSON.parse(readFileSync(join(root, 'source', 'utahiro_prices.json'), 'utf8'));
+  const ids = existsSync(join(root, 'chains.json')) ? registryIds('歌広場', root) : [];
+  const rows = utahiroRows(source.shops, { today, ids });
+  return { rows, today, ...writeLines(out, NAME, rows) };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const arg = process.argv.indexOf('--today');
+  const today = arg > 0 ? process.argv[arg + 1] : todayJst();
+  const { rows, count } = run({ today });
+  const by = {};
+  for (const row of rows) {
+    const key = row.status === 'priced' ? 'priced' : `unknown:${row.reason}`;
+    by[key] = (by[key] ?? 0) + 1;
+  }
+  console.log(`utahiro v3: ${count} 店 (${today})`, JSON.stringify(by));
+}

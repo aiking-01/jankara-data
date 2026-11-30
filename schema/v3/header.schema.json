@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "header.schema.json",
+  "title": "本体の 1 行目（見出し。SPEC.md 3.2）",
+  "type": "object",
+  "required": ["format", "kind", "name", "schema", "id_type"],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "const": 3 },
+    "kind": {
+      "description": "common は common、chains は chains、それ以外（jankara とチェーン）は prices",
+      "enum": ["prices", "chains", "common"]
+    },
+    "name": { "$ref": "defs.schema.json#/$defs/name" },
+    "schema": { "const": 1 },
+    "id_type": {
+      "description": "id の型。jankara は int、それ以外は str",
+      "enum": ["int", "str"]
+    }
+  }
+}

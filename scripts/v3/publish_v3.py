@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""v3 の配信物を作る: dist/v3/manifest.json と dist/v3/f/<name>.<seq>.jsonl.xz（schema/v3/SPEC.md 2 章）。
+
+入力は変換の出力 build/v3/<name>.jsonl（common・chains・jankara とチェーン）。v2（dist/manifest.json・dist/*.json.xz）には
+一切触れない。
+
+手順:
+1. build/v3/<name>.jsonl を決まった書き方に組み直し（format.py）、lib.mjs の checkLines で確かめる。
+   チェーンの day_precedence は、公開する common の chain/<name> の規則を渡す。
+   - 店が 0 の名前、build/v3 に無い名前は manifest に載せない（端末から消える）。
+   - 検査に通らない名前は、前回の項目をそのまま残し（seq・sha256・checked_at・fresh も前回のまま）、::error:: で知らせる。
+   - 必須の common・chains・jankara がそろわなければ、何も書かずに失敗する。
+2. 店ごとの確認日時から checked_at と fresh を決める（2.3）。
+   - source/seen.json で追うチェーン（ジャンカラを含む）は、seen の最終確認日時と元データの checked_at の新しい方
+     （scripts/seen.py の last_seen。v2 の publish.py と同じ）。
+   - seen の外: カラオケ館は source/ocr.json（scripts/web/ocr.js の convertKanShop と同じ読み方）、BanBan・ROUND1 は元データの checked_at。
+   - 確認日時の分からない、金額のある店は fresh を checked_at と同じにする（最後に確かめた日時を 0 とみなし、読む側で stale になる）。
+   - not_collected の店と、確認日時の分からない unknown の店は fresh に書かない。
+   - chains は chains.json の updated_at、common は本体に書かれた日付（祝日の retrieved・規則の checked）の最も新しい日の 0 時（日本時間）。
+3. rev = max(前の rev + 1, 公開の時刻)。本体の sha256 が前回と同じ名前は seq を変えず、違えば seq = rev にして f/ に書く。
+   同じパスに違うバイト列があれば、何も書き換えずに失敗する。f/ を書いてから manifest を書く。
+   files が前回とまったく同じなら manifest を書き直さない（新しい rev を出さない）。
+4. 古い f/ を片付ける。今の manifest が指すものと、manifest から外れて 24 時間以内のものは残す。
+   外れた時刻は dist/v3/retired.json（{"f/<file>": 外れた UNIX 秒}）に残す。記録の無いファイルは、見つけた時刻から数える。
+
+使い方: python scripts/v3/publish_v3.py [--root <jankara-data>] [--now <UNIX 秒>]
+終了コード: 0 は manifest が正しい組を指している（検査に通らず前回のまま残した名前があっても 0。::error:: で知らせる）。
+1 は何も書き換えていない（必須の名前がそろわない、前の manifest が読めない、同じパスに違う中身、lib を動かせない）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+for _path in (HERE.parent, HERE):  # scripts/（seen.py）と scripts/v3/（format.py）
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import format as v3  # noqa: E402  scripts/v3/format.py
+import seen as seen_state  # noqa: E402  scripts/seen.py
+
+ROOT = HERE.parents[1]
+LIB = HERE / "lib.mjs"
+JST = timezone(timedelta(hours=9))
+RETIRE_SECONDS = 24 * 3600
+RETIRED_FILE = "retired.json"
+FILE_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})\.jsonl\.xz$")
+ENTRY_KEYS = ("seq", "schema", "sha256", "size", "xz", "count", "checked_at", "fresh")
+
+# カラオケ館の確認日時。scripts/web/ocr.js の convertKanShop（438-445 行）と同じ読み方で、定数も同じ
+# （同じことを tests/test_v3_publish.py が ocr.js を読んで確かめる）
+KAN_LEGACY_VERIFIED_AT = int(datetime(2026, 11, 25, 22, 10, tzinfo=timezone.utc).timestamp())
+KAN_LEGACY_UNCHECKED = frozenset({"123", "167", "205", "24", "63", "84"})
+KAN_IMAGE_RE = re.compile(r"/shop2price/image/(\d+)/")
+
+
+def _time(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def kan_last_seen(item: dict) -> int:
+    """画像が読んだもの（key）と同じだと最後に確かめた時刻。latest_key の無い古い店は 11-25 に確かめた扱い。"""
+    seen = max(_time(item.get("verified_at")), _time(item.get("checked_at")))
+    match = KAN_IMAGE_RE.search(str(item.get("url") or ""))
+    if "latest_key" not in item and match and match.group(1) not in KAN_LEGACY_UNCHECKED:
+        seen = max(seen, KAN_LEGACY_VERIFIED_AT)
+    return seen
+
+
+# seen の外のチェーン: 元データと、店の確認日時の読み方
+OUTSIDE_SEEN = {
+    "kan": ("source/ocr.json", kan_last_seen),
+    "banban": ("source/banban_prices.json", seen_state.checked_at),
+    "round1": ("source/round1_b30.json", seen_state.checked_at),
+}
+
+# lib.mjs の checkLines と validateManifest を 1 つの node で動かす
+NODE_CHECK = """\
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const job = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const lib = await import(pathToFileURL(job.lib).href);
+const out = { bodies: {}, manifest: null };
+for (const item of job.bodies ?? []) {
+  const text = readFileSync(item.file, 'utf8');
+  out.bodies[item.name] = lib.checkLines(text, { name: item.name, precedence: item.precedence ?? undefined }).errors;
+}
+if (job.manifest) out.manifest = lib.validateManifest(job.manifest);
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+class PublishError(Exception):
+    """公開を止める誤り（何も書き換えない）。"""
+
+
+@dataclass
+class Result:
+    code: int = 0
+    manifest: dict | None = None          # 公開した（か、変わらなかった）manifest
+    written: bool = False                  # manifest を書き直したか
+    errors: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+    kept: list = field(default_factory=list)      # 検査に通らず前回の項目を残した名前
+    dropped: list = field(default_factory=list)   # manifest から外した名前
+    deleted: list = field(default_factory=list)   # 片付けで消した f/ のファイル
+
+
+def file_path(name: str, seq: int) -> str:
+    return f"f/{name}.{seq}.jsonl.xz"
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_bytes(data)
+    os.replace(temp, path)
+
+
+def _json_bytes(value) -> bytes:
+    return (json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def read_previous(path: Path) -> dict | None:
+    """前の manifest。無ければ None。読めない・形が違うときは PublishError（rev を下げないため、推測で進めない）。"""
+    if not path.exists():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise PublishError(f"{path}: 前の manifest を読めません（{error}）") from None
+    if (not isinstance(doc, dict) or doc.get("format") != v3.FORMAT or not _is_int(doc.get("rev"))
+            or doc["rev"] < 1 or not isinstance(doc.get("files"), dict)):
+        raise PublishError(f"{path}: 前の manifest の形が違います")
+    for name, entry in doc["files"].items():
+        if (not isinstance(entry, dict) or not v3.NAME_RE.match(name) or not _is_int(entry.get("seq"))
+                or not _is_int(entry.get("xz")) or not isinstance(entry.get("sha256"), str)):
+            raise PublishError(f"{path}: 前の manifest の files.{name} の形が違います")
+    return doc
+
+
+def _records(path: Path) -> dict:
+    """元データの店（id の文字列 → 記録）。ファイルが無ければ空。"""
+    if not path.exists():
+        return {}
+    return seen_state.records(json.loads(path.read_text(encoding="utf-8")))
+
+
+def shop_times(name: str, root: Path, state: dict) -> dict | None:
+    """店の id（文字列）→ 最後に公式で確かめた UNIX 秒。出どころの決まっていない名前は None。"""
+    if name in seen_state.TRACKED:
+        source = seen_state.TRACKED[name]
+        records = _records(root / source)
+        keys = set(records) | set(state["files"].get(source, {}))
+        return {key: seen_state.last_seen(state, source, key, records.get(key, {})) for key in keys}
+    if name in OUTSIDE_SEEN:
+        source, reader = OUTSIDE_SEEN[name]
+        return {key: reader(item) for key, item in _records(root / source).items()}
+    return None
+
+
+def shop_freshness(body: v3.Body, times: dict) -> tuple[int, dict, int]:
+    """料金の本体の (checked_at, fresh, 確認日時の分からない金額のある店の数)。"""
+    known, undated = {}, []
+    for row in body.rows:
+        if row.get("status") == "unknown" and row.get("reason") == "not_collected":
+            continue  # 取得していない店に確認日時は無い
+        key = str(row["id"])
+        seen = times.get(key, 0)
+        if seen > 0:
+            known[key] = seen
+        elif row.get("status") != "unknown":
+            undated.append(key)
+    checked_at = max(known.values(), default=0)
+    if undated and checked_at == 0:
+        raise PublishError("金額のある店の確認日時が 1 店も分かりません")
+    fresh = {key: checked_at - seen for key, seen in known.items() if checked_at - seen > 0}
+    # 確認日時の分からない店は、最後に確かめた時刻を 0 とみなす（読む側の stale_days で不明になる）
+    fresh.update({key: checked_at for key in undated})
+    return checked_at, fresh, len(undated)
+
+
+def common_checked_at(body: v3.Body) -> int:
+    """common の確認日時: 本体に書かれた日付（祝日の retrieved・規則の checked）の最も新しい日の 0 時（日本時間）。"""
+    days = []
+    for row in body.rows:
+        if isinstance(row.get("retrieved"), str):
+            days.append(row["retrieved"])
+        for rule in (row.get("rules") or {}).values():
+            if isinstance(rule, dict) and isinstance(rule.get("checked"), str):
+                days.append(rule["checked"])
+    if not days:
+        raise PublishError("確かめた日付（retrieved・checked）が 1 つもありません")
+    latest = max(date.fromisoformat(day) for day in days)
+    return int(datetime(latest.year, latest.month, latest.day, tzinfo=JST).timestamp())
+
+
+def chains_checked_at(root: Path) -> int:
+    try:
+        updated_at = json.loads((root / "chains.json").read_text(encoding="utf-8")).get("updated_at")
+    except (OSError, ValueError, AttributeError) as error:
+        raise PublishError(f"chains.json を読めません（{error}）") from None
+    if not _time(updated_at):
+        raise PublishError("chains.json に updated_at がありません")
+    return updated_at
+
+
+def precedences(common: v3.Body | None) -> dict:
+    """チェーンの名前 → day_precedence の v（common の chain/<name>。unknown の名前は入れない＝lib の既定）。"""
+    result = {}
+    for row in common.rows if common else []:
+        rule = (row.get("rules") or {}).get("day_precedence") if row.get("kind") == "chain" else None
+        if isinstance(rule, dict) and isinstance(row.get("name"), str):
+            result[row["name"]] = rule.get("v")
+    return result
+
+
+def run_lib(job: dict, *, node: str, lib: Path, work: Path) -> dict:
+    """lib.mjs の検査を node で動かす。動かせなければ PublishError。"""
+    script, job_file = work / "check.mjs", work / "job.json"
+    script.write_text(NODE_CHECK, encoding="utf-8")
+    job_file.write_text(json.dumps({**job, "lib": str(lib)}, ensure_ascii=False), encoding="utf-8")
+    try:
+        proc = subprocess.run([node, str(script), str(job_file)], capture_output=True, text=True,
+                              encoding="utf-8", timeout=600)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PublishError(f"lib.mjs の検査を動かせません（{error}）") from None
+    if proc.returncode != 0:
+        raise PublishError(f"lib.mjs の検査を動かせません（{proc.stderr.strip()[-500:]}）")
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        raise PublishError(f"lib.mjs の検査の結果を読めません（{proc.stdout[:200]}）") from None
+
+
+def check_bodies(bodies: dict, prec: dict, *, node: str, lib: Path, work: Path) -> dict:
+    """名前 → lib の checkLines の誤り。決まった書き方に直したバイト列（配るもの）を確かめる。"""
+    items = []
+    for name, body in bodies.items():
+        path = work / f"{name}.jsonl"
+        path.write_bytes(body.payload)
+        items.append({"file": str(path), "name": name, "precedence": prec.get(name)})
+    if not items:
+        return {}
+    return run_lib({"bodies": items}, node=node, lib=lib, work=work)["bodies"]
+
+
+def _previous_file_ok(out: Path, name: str, entry: dict) -> bool:
+    path = out / file_path(name, entry["seq"])
+    return path.is_file() and path.stat().st_size == entry["xz"]
+
+
+def _previous_common(out: Path, entry: dict | None) -> v3.Body | None:
+    if not entry or not _previous_file_ok(out, "common", entry):
+        return None
+    try:
+        return v3.load((out / file_path("common", entry["seq"])).read_bytes(), "common",
+                       sha256=entry["sha256"], size=entry.get("size"))
+    except v3.FormatError:
+        return None
+
+
+def collect_garbage(out: Path, files: dict, previous_files: dict, now: int, result: Result) -> None:
+    """今の manifest が指さない f/ のファイルを、外れてから 24 時間たったら消す。"""
+    retired_path = out / RETIRED_FILE
+    retired: dict = {}
+    broken = False
+    if retired_path.exists():
+        try:
+            loaded = json.loads(retired_path.read_text(encoding="utf-8"))
+            retired = {path: when for path, when in loaded.items() if isinstance(path, str) and _is_int(when)}
+            broken = len(retired) != len(loaded)
+        except (OSError, ValueError, AttributeError):
+            broken = True
+            result.warnings.append(f"{RETIRED_FILE} を読めないので、manifest の外のファイルは今から 24 時間残します")
+    before = dict(retired)
+    current = {file_path(name, entry["seq"]) for name, entry in files.items()}
+    for path in {file_path(name, entry["seq"]) for name, entry in previous_files.items()} - current:
+        retired.setdefault(path, now)
+    for path in current:
+        retired.pop(path, None)
+    folder = out / "f"
+    if folder.is_dir():
+        for file in sorted(folder.iterdir()):
+            rel = f"f/{file.name}"
+            if file.name.endswith(".tmp") and file.is_file():
+                file.unlink()  # 中断した書き込みの残り（公開は 1 つずつ動く）
+                continue
+            if not FILE_RE.match(file.name) or rel in current:
+                continue
+            since = retired.setdefault(rel, now)  # 記録の無いファイル（中断した公開の残りなど）は今から数える
+            if now - since >= RETIRE_SECONDS:
+                file.unlink()
+                retired.pop(rel)
+                result.deleted.append(rel)
+    retired = {path: when for path, when in retired.items() if (out / path).exists()}
+    if retired != before or broken:
+        _atomic_write(retired_path, _json_bytes(retired))
+
+
+def publish(root: Path = ROOT, *, now: int | None = None, node: str = "node", lib: Path = LIB,
+            out: Path | None = None) -> Result:
+    """build/v3 から dist/v3 を作る。結果の code が 0 なら manifest は正しい組を指している。"""
+    now = int(time.time()) if now is None else now
+    out = out or root / "dist" / "v3"
+    build = root / "build" / "v3"
+    manifest_path = out / "manifest.json"
+    result = Result()
+    try:
+        previous = read_previous(manifest_path)
+        with tempfile.TemporaryDirectory(prefix="publish_v3_") as work:
+            _publish(root, build, out, manifest_path, previous, now, node, lib, Path(work), result)
+    except PublishError as error:
+        result.errors.append(str(error))
+        result.code = 1
+    return result
+
+
+def _publish(root, build, out, manifest_path, previous, now, node, lib, work, result) -> None:
+    previous_files = previous["files"] if previous else {}
+    names = []
+    for path in sorted(build.glob("*.jsonl")) if build.is_dir() else []:
+        if v3.NAME_RE.match(path.stem):
+            names.append(path.stem)
+        else:
+            result.warnings.append(f"{path.name}: 名前が ^[a-z0-9_]{{1,32}}$ ではないので配りません")
+
+    # 1. 組み直しと検査
+    bodies, failed, empty = {}, {}, set()
+    for name in names:
+        try:
+            body = v3.rebuild((build / f"{name}.jsonl").read_bytes(), name)
+        except v3.FormatError as error:
+            failed[name] = error.messages
+            continue
+        except OSError as error:
+            failed[name] = [str(error)]
+            continue
+        if body.count == 0:
+            empty.add(name)
+        else:
+            bodies[name] = body
+    # common を先に確かめ、公開する common のチェーンの規則（day_precedence）でほかを確かめる
+    if "common" in bodies:
+        errors = check_bodies({"common": bodies["common"]}, {}, node=node, lib=lib, work=work).get("common", [])
+        if errors:
+            failed["common"] = errors
+            del bodies["common"]
+    common = bodies.get("common") or _previous_common(out, previous_files.get("common"))
+    others = {name: body for name, body in bodies.items() if name != "common"}
+    for name, errors in check_bodies(others, precedences(common), node=node, lib=lib, work=work).items():
+        if errors:
+            failed[name] = errors
+            del bodies[name]
+
+    # 2. 確認日時
+    state = seen_state.load(root / "source" / "seen.json")
+    times = {}
+    for name, body in list(bodies.items()):
+        try:
+            if name == "common":
+                times[name] = (common_checked_at(body), {})
+            elif name == "chains":
+                times[name] = (chains_checked_at(root), {})
+            else:
+                shops = shop_times(name, root, state)
+                if shops is None:
+                    raise PublishError("店の確認日時の出どころが決まっていません（publish_v3.py の OUTSIDE_SEEN に足します）")
+                checked_at, fresh, undated = shop_freshness(body, shops)
+                if undated:
+                    result.warnings.append(f"{name}: 確認日時の分からない {undated} 店は、読む側で古い金額（stale）として扱われます")
+                times[name] = (checked_at, fresh)
+        except (PublishError, OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            failed[name] = [f"確認日時を決められません（{error}）"]
+            del bodies[name]
+
+    # 3. manifest の項目
+    files, changed = {}, {}
+    for name in sorted(set(names) | set(previous_files)):
+        prev = previous_files.get(name)
+        prev_ok = prev is not None and _previous_file_ok(out, name, prev)
+        if name in bodies:
+            body = bodies[name]
+            checked_at, fresh = times[name]
+            entry = {"schema": v3.SCHEMA, "sha256": body.sha256, "size": body.size, "count": body.count,
+                     "checked_at": checked_at, "fresh": fresh}
+            if prev_ok and prev["sha256"] == body.sha256:
+                entry.update(seq=prev["seq"], xz=prev["xz"])
+            else:
+                data = v3.compress(body.payload)
+                if len(data) > v3.MAX_XZ:
+                    failed[name] = [f"xz が 8 MiB を超えています（{len(data)} バイト）"]
+                else:
+                    entry.update(seq=None, xz=len(data))
+                    changed[name] = data
+            if name not in failed:
+                files[name] = entry
+                continue
+        if name in failed:
+            shown = "\n  ".join(failed[name][:20])
+            result.errors.append(f"{name}: 検査に通りません（{len(failed[name])} 件）\n  {shown}")
+            if prev_ok:
+                files[name] = prev
+                result.kept.append(name)
+                result.errors.append(f"{name}: 前回の項目（seq {prev['seq']}）をそのまま残します")
+            elif prev is not None:
+                result.errors.append(f"{name}: 前回のファイルも無いので manifest に載せません")
+                result.dropped.append(name)
+        elif name in empty:
+            result.warnings.append(f"{name}: 配る店がないので manifest に載せません")
+            if prev is not None:
+                result.dropped.append(name)
+        elif name not in names:
+            result.warnings.append(f"{name}: build/v3 に無いので manifest から外します（端末から消えます）")
+            result.dropped.append(name)
+    missing = [name for name in v3.REQUIRED_NAMES if name not in files]
+    if missing:
+        raise PublishError(f"必須の {', '.join(missing)} を配れないので、公開しません")
+
+    # 4. 変わっていなければ manifest を書き直さない
+    if previous and not changed and files == previous_files and previous.get("requires") == []:
+        result.manifest = previous
+        collect_garbage(out, files, previous_files, now, result)
+        return
+    rev = max((previous["rev"] if previous else 0) + 1, now)
+    writes = {}
+    for name, data in changed.items():
+        files[name]["seq"] = rev
+        path = out / file_path(name, rev)
+        if path.exists() and path.read_bytes() != data:
+            raise PublishError(f"{file_path(name, rev)} に違う中身が既にあります（同じパスは書き換えません）")
+        writes[path] = (name, data)
+    manifest = {"format": v3.FORMAT, "rev": rev, "published_at": now, "requires": [], "files": files}
+    errors = run_lib({"manifest": manifest}, node=node, lib=lib, work=work)["manifest"]
+    if errors:
+        raise PublishError("manifest が lib の validateManifest に通りません: " + " / ".join(errors[:20]))
+
+    # 5. f/ を書いて読み直し、それから manifest を書く
+    for path, (name, data) in writes.items():
+        if not path.exists():
+            _atomic_write(path, data)
+        entry = files[name]
+        try:
+            v3.load(path.read_bytes(), name, sha256=entry["sha256"], size=entry["size"])
+        except v3.FormatError as error:
+            raise PublishError(f"{path.name}: 書いたファイルを読み直せません（{error}）") from None
+    _atomic_write(manifest_path, _json_bytes(manifest))
+    result.manifest, result.written = manifest, True
+    collect_garbage(out, files, previous_files, now, result)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="v3 の配信物（dist/v3）を作る")
+    parser.add_argument("--root", type=Path, default=ROOT, help="jankara-data の場所")
+    parser.add_argument("--now", type=int, default=None, help="公開の時刻（UNIX 秒。試験用）")
+    args = parser.parse_args(argv)
+    result = publish(args.root, now=args.now)
+    # GitHub Actions の注記は 1 行。% と改行を書き換える
+    def annotate(level: str, message: str) -> None:
+        text = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::{level}::v3 {text}", flush=True)
+
+    for message in result.warnings:
+        annotate("warning", message)
+    for message in result.errors:
+        annotate("error", message)
+    if result.code == 0 and result.manifest:
+        files = result.manifest["files"]
+        state = "書き直しました" if result.written else "変わっていないので書き直しません"
+        print(f"v3: rev {result.manifest['rev']}、{len(files)} 本（{', '.join(sorted(files))}）。manifest を{state}", flush=True)
+        for rel in result.deleted:
+            print(f"v3: 古い {rel} を消しました", flush=True)
+    return result.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

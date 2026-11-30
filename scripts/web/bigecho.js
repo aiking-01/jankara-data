@@ -256,7 +256,7 @@ function readSection(section, allStudents, soloExtra = null) {
 }
 
 // 同じ時間帯・同じ飲み物の条件の列を 1 つのプランにまとめる。曜日ごとに別の表になっている店があるため
-function buildPlans(columns) {
+function buildPlans(columns, { keepAmbiguous = false } = {}) {
   const groups = new Map();
   for (const column of columns) {
     const key = `${column.hours}|${column.drinks.drink}`;
@@ -306,6 +306,8 @@ function buildPlans(columns) {
     });
   }
   const hasPrices = (plan) => plan.days.some((row) => Object.keys(row.prices).length);
+  // v3 の変換は、飲み物の条件ごとの 1 人の料金をそのまま持つ（v2 は 1 つに絞る）
+  if (keepAmbiguous) return { plans: plans.filter(hasPrices), solos: solos.map((solo) => ({ ...solo.plan, drink: solo.drink })) };
   return { plans: plans.filter(hasPrices), solos: soloPlans };
 }
 
@@ -494,7 +496,7 @@ export function fixedReasons(sections, shopTax = false) {
 }
 
 // 同じ名前、時間帯、飲み物の条件の列を 1 つのプランにまとめる。読めないまとまりは捨てる（30 分料金だけで比べる）
-function buildFixed(columns) {
+function buildFixed(columns, { keepAmbiguous = false } = {}) {
   const groups = new Map();
   for (const column of columns) {
     const key = `${column.name}|${column.hours}|${column.lastEntry}|${column.drinks.drink}`;
@@ -506,7 +508,7 @@ function buildFixed(columns) {
   const rank = (row) => (row.day.includes('祝前') ? 0 : row.day.includes('祝') ? 1 : 2);
   for (const group of groups.values()) {
     const mapped = dayLabels(group.map((column) => column.days));
-    if (!mapped || mapped.holidayUnknown) continue;
+    if (!mapped || (mapped.holidayUnknown && !keepAmbiguous)) continue;
     const days = group.map((column, index) => ({ day: mapped.labels[index], prices: column.prices }))
       .sort((a, b) => rank(a) - rank(b));
     const soloDays = group.map((column, index) => ({ day: mapped.labels[index], prices: column.solo === null ? {} : { 会員: column.solo } }))
@@ -515,12 +517,21 @@ function buildFixed(columns) {
       days.push({ day: '平日', prices: {} });
       soloDays.push({ day: '平日', prices: {} });
     }
+    // v3 の変換だけ: 祝日の記載がない表は、祝日の料金を不明の行で表して残す（v2 は黙って落とす）
+    if (mapped.holidayUnknown) {
+      days.unshift({ day: '祝', prices: {} });
+      soloDays.unshift({ day: '祝', prices: {} });
+    }
     const { name, hours, lastEntry, drinks } = group[0];
     plans.push({ name, hours, last_entry: lastEntry, days, ...drinks });
-    if (soloDays.some((row) => Object.keys(row.prices).length)) solos.push({ name, hours, last_entry: lastEntry, days: soloDays });
+    if (soloDays.some((row) => Object.keys(row.prices).length)) {
+      solos.push({ name, hours, last_entry: lastEntry, days: soloDays, ...(keepAmbiguous ? { drink: drinks.drink } : {}) });
+    }
   }
-  // 同じ名前と時間帯のプランが飲み物の条件違いで 2 つあると、どちらが定価か決められない
-  const twice = (plan) => plans.filter((other) => other.name === plan.name && other.hours === plan.hours).length > 1;
+  // 同じ名前と時間帯のプランが飲み物の条件違いで 2 つあると、どちらが定価か決められない。
+  // v3 の変換は飲み物の条件（コース）で分けて残す（同じ条件が 2 つあるときだけ落とす）
+  const sameDrink = (plan, other) => !keepAmbiguous || (plan.drink ?? '') === (other.drink ?? '');
+  const twice = (plan) => plans.filter((other) => other.name === plan.name && other.hours === plan.hours && sameDrink(plan, other)).length > 1;
   // 誤記ですべての列の金額を空にしたプランは配らない
   const hasPrices = (plan) => plan.days.some((row) => Object.keys(row.prices).length);
   return { plans: plans.filter((plan) => !twice(plan) && hasPrices(plan)), solos: solos.filter((plan) => !twice(plan)) };
@@ -751,8 +762,10 @@ const ALERT_WORDS = /特別料金|特別期間|年末年始|お盆|GW|ゴール�
 
 // { regular, solo, week, alerts } か { reason } を返す。
 // options: notice（店舗からのお知らせ）、priceNotes（料金欄の表のない見出し）、today（'YYYY-MM-DD'。省略すると日本時間の今日）
-export function convertBigEcho(sections, hoursText, { notice = '', priceNotes = [], today } = {}) {
-  if (specialPeriod({ sections, notice, priceNotes }, dayOf(today))) return { reason: 'special-period' };
+// periodCheck: false なら料金が変わる期間の告知で止めない（v3 の変換だけが渡す。告知は v3 が期間として読む。省略は true で v2 と同じ）
+// keepAmbiguous: true なら、飲み物の条件違いのプランと祝日の記載のない表を v2 のように落とさず残す（v3 の変換だけ。省略は false で v2 と同じ）
+export function convertBigEcho(sections, hoursText, { notice = '', priceNotes = [], today, periodCheck = true, keepAmbiguous = false } = {}) {
+  if (periodCheck && specialPeriod({ sections, notice, priceNotes }, dayOf(today))) return { reason: 'special-period' };
   const week = parseWeekHours(hoursText);
   if (!week) return { reason: 'no-hours' };
   const candidates = (sections ?? []).filter(isSlotSection);
@@ -776,11 +789,11 @@ export function convertBigEcho(sections, hoursText, { notice = '', priceNotes = 
   }
   const columns = bySection.flat();
   if (!columns.length) return { reason: 'unreadable-table' };
-  const built = buildPlans(columns);
+  const built = buildPlans(columns, { keepAmbiguous });
   if (!built) return { reason: 'unreadable-days' };
   const problem = checkCoverage(built.plans, week);
   if (problem) return { reason: problem };
-  const fixed = buildFixed((sections ?? []).flatMap((section) => readFixed(section, allStudents, shopTax).columns ?? []));
+  const fixed = buildFixed((sections ?? []).flatMap((section) => readFixed(section, allStudents, shopTax).columns ?? []), { keepAmbiguous });
   const tables = (slot, free) => [
     { band: '30分', customers: CUSTOMERS, plans: slot, note: '' },
     ...(free.length ? [{ band: 'フリータイム', customers: CUSTOMERS, plans: free, note: '' }] : []),
@@ -796,3 +809,11 @@ export function convertBigEcho(sections, hoursText, { notice = '', priceNotes = 
     alerts,
   };
 }
+
+// v3 の変換（scripts/v3/bigecho.mjs）が、v2 と同じ読み方の部品を使うための公開。v2 の変換の動作は変えない
+export {
+  ALERT_WORDS, ALL_DAYS, CLOSE_NOTE, CONDITIONAL, CUSTOMERS, DAY, MAYBE, OPEN_NOTE, PRICE_WORD, SEASON_LABEL, SLOT, STUDENT_IS_MEMBER, TABLE_WORD,
+  buildFixed, buildPlans, checkCoverage, dateTokens, isDated, isDatedChange, isPriceChange, isSeasonPrice, isSlotSection,
+  labelsOf, lastDayOf, norm, overlapsWindow, periodItems, rangeText, readFixed, readSection, resolvePeriod, sectionParagraph,
+  sentencesOf, soloNoteExtra, tablePeriods, taxExcluded, westernYear,
+};

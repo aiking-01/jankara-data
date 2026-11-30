@@ -1,0 +1,663 @@
+# v3 料金データの仕様（本体の schema 1）
+
+## 0. この文書について
+
+- 正は `jankara/docs/report/06-integrated-design.md`（以下 06）。この文書は、06 をほかの担当が迷わず実装できる細かさに書き下したもの。
+  04（中身）と 05（運び方）は根拠と測定の記録。食い違うときは 06、次にこの文書に従う。
+- 形は `schema/v3/*.schema.json`、形で言えない検査（期間の重なり、日付の実在、行の覆い方、番号の範囲など）は
+  `scripts/v3/lib.mjs`。3 つが食い違うときはこの文書が正。**この文書・schema・lib は Spec 担当だけが変える。**
+- 例は `schema/v3/examples/`（どれも `node scripts/v3/lib.mjs check` に通る）。ジャンカラ 4 番は実データから作った。
+  ほかのチェーンの例の id は `-example` で終わり、金額は例示（公式の値ではない）。
+- **大原則:** 料金を推測しない。公式から確定できないものは unknown。特別期間の表が無ければ、その期間に通常料金を出さない。
+  誤った金額を出すより、出さないほうがよい。
+
+## 1. 全体
+
+```
+dist/manifest.json, dist/*.json.xz      v2。中身も作り方も変えない
+dist/v3/manifest.json                   v3 の目録（2 章）
+dist/v3/f/<name>.<seq>.jsonl.xz         本体（3 章）。版ごとのパス。一度出したら変えない
+build/v3/<name>.jsonl                   変換の出力（xz にしていない本体）。publish_v3 が読む
+```
+
+- 名前（`name`、`^[a-z0-9_]{1,32}$`）: `common`（祝日・注意する時期・チェーンの規則）、`chains`（店の一覧）、`jankara`、
+  ほかのチェーン名（`bigecho`・`megabig`・`maneki`・`kan`・`joyjoy`・`banban`・`round1`・`joysound`・`cotedazur`・`utahiro` など）。
+- **必須は `common`・`chains`・`jankara` の 3 つだけ。** ほかは任意。manifest に無い名前は端末から消す（05-MISS-05）。
+- 本体の種類（`kind`）は名前で決まる: `common` → `common`、`chains` → `chains`、それ以外 → `prices`。
+- 書く担当（06 §4）: `common` は D2、チェーンの `prices` は D3、`chains` は D4（か D1）、manifest と `f/` は D1 の `publish_v3`。
+- `meta.json` は作らない。店ごとの確認日時は manifest の `fresh`（2.3）。
+
+## 2. manifest（`dist/v3/manifest.json`、`manifest.schema.json`）
+
+### 2.1 形
+
+```jsonc
+{
+  "format": 3,
+  "rev": 1796012345,             // 版。max(前の rev + 1, published_at)。下がらない
+  "published_at": 1796012345,    // 公開した時刻（UNIX 秒）
+  "requires": [],                // 読む側が知っていなければならない機能の名前。第 1 段は空
+  "files": {
+    "jankara": {
+      "seq": 1796012345,         // 本体が最後に変わった公開の rev。パスに使う
+      "schema": 1,               // 本体の形の版（見出し行の schema と同じ）
+      "sha256": "…64 桁…",       // xz を解いた本体のバイト列の sha256
+      "size": 5189,              // xz を解いた本体のバイト数（32 MiB まで）
+      "xz": 1200,                // f/jankara.1796012345.jsonl.xz のバイト数（8 MiB まで）
+      "count": 2,                // 本体の行数 − 1（見出しを除いた店の数。1〜100000）
+      "checked_at": 1796001566,  // 店の確認日時の最大（2.3）
+      "fresh": {"9999": 86400}   // 店の確認日時が checked_at より何秒前か。0 秒の店は書かない
+    }
+    // "common", "chains" と任意のチェーンが続く
+  }
+}
+```
+
+- `d`（第 2 段の差分の一覧）は予約。**第 1 段の配信は書かない**（lib の検査が誤りにする）。読む側は無視する。
+- epoch は無い（05-MISS-C2）。版の比較は `rev` だけで行う。
+
+### 2.2 rev・seq・パス
+
+- `rev = max(前の manifest の rev + 1, published_at)`。
+- 名前ごとに、本体の sha256 が前の manifest と同じなら `seq` を変えない。違えば `seq = rev` にして、`f/<name>.<seq>.jsonl.xz` を書く。
+- `f/` のパスに、違うバイト列を上書きしない（同じパスが既にあり中身が違えば公開を止める）。`f/` を書いてから manifest を書く。
+- `files` が前の manifest とまったく同じなら、manifest を書き直さない（新しい rev を出さない。05-MISS-C3）。
+- manifest から外れた `f/` のファイルは、外れてから 24 時間は消さない（取得中の端末のため。外れた時刻の記録の仕方は D1 が決める）。
+- 取り消しは新しい rev で出し直して行う。`dist/v3` の git revert と削除はしない（06 §1）。
+- xz は v2 と同じ設定: LZMA2、preset 9 | extreme、dict 2 MiB（`1 << 21`）、lc 4・lp 0・pb 0、検査は CRC32（`scripts/publish.py` の `XZ_FILTERS`）。
+
+### 2.3 checked_at と fresh
+
+- 店ごとの確認日時 `last_seen`（UNIX 秒）の出どころ（06 §1、04-MISS-05）:
+  - `source/seen.json` で追っているチェーン（ジャンカラを含む）: その店の `last_seen`。
+  - カラオケ館など seen の外のチェーン: 元データの確認日時（カラオケ館は `scripts/web/ocr.js:438-445` と同じく `max(verified_at, checked_at)`）。
+  - 確認日時の無い店（`not_collected` など）は `fresh` に書かない。
+- `checked_at` = その本体の店の `last_seen` の最大。`fresh[String(id)] = checked_at − last_seen`（0 なら書かない）。
+- `common`・`chains` は、元データを確かめた時刻を `checked_at` にし、`fresh` は `{}`。
+- 読む側: `last_seen(id) = checked_at − (fresh[String(id)] ?? 0)`。ジャンカラの店 4 のキーは `"4"`。
+
+### 2.4 公開（publish_v3、D1）の手順
+
+1. `build/v3/<name>.jsonl` を読み、lib と同じ検査（`node scripts/v3/lib.mjs check <file>`）に通す。通らない名前は、
+   その名前の項目を前回のまま残し（`seq`・`sha256`・`checked_at`・`fresh` も前回のまま）、`::error::` で知らせる。
+2. 各行を決まった書き方（3.5）で書き直したバイト列から、`sha256`・`size`・`count` を出す。
+3. 2.2 と 2.3 で `seq`・`checked_at`・`fresh` を決める。`schema` は 1、`requires` は `[]`。
+4. 書いた manifest を lib の `validateManifest` と同じ決まりで確かめる。
+
+### 2.5 読む側（A2・A3・A4）の決まり
+
+1. manifest を `If-None-Match`（ETag）で取る。
+2. 200 のとき: `format` が 3 でない、または `requires` に知らない名前がある → v3 を使わず v2 に戻る。
+   `rev` が手元の rev より小さい → 取り込まない（手元のまま）。
+3. 名前ごとに、手元の本体の sha256 と manifest の `sha256` を比べる。違う・無いときだけ `f/<name>.<seq>.jsonl.xz` を取り、
+   xz を解いて `size` と `sha256` を確かめ、見出し行（3.2）を確かめる。
+4. **304 のときも、rev が同じときも、保存した remote の manifest と手元の各本体の sha256 を毎回照合する**（05-MISS-07）。
+   合わない・欠けている名前は取り直す。
+5. 必須の 3 つのどれかがそろわなければ、前の完全な組を使い続ける（切り替えは全部そろってから原子的に。05 の `current.json`）。
+   任意の名前の失敗は、その名前だけを使わない。
+6. manifest に無い名前は端末から消す。
+7. `files.<name>.schema` が読む側の知っている版より大きい名前は使わない（必須の名前なら v3 を使わない）。
+8. 知らない欄は無視する。
+
+## 3. 本体（JSON Lines）
+
+### 3.1 バイト列
+
+- UTF-8（BOM なし）、改行は LF、各行が 1 つの JSON の object、最後の行も改行で終わる。空行を入れない。
+- 1 行目は見出し（3.2）。2 行目から 1 行に 1 店（common は 1 行に 1 項目）。`count = 行数 − 1`。
+- 1 行は 1 MiB まで、本体は 32 MiB まで、xz は 8 MiB まで、店は 1〜100000。0 店の名前は manifest に載せない。
+- 数は整数だけ。例外は緯度・経度（小数 5 桁まで。publish_v3 が丸める）。
+- object のキーは ASCII。例外は common の `labels` と、プランの `drink_for` のキー（区分の名前）。
+
+### 3.2 見出し行（`header.schema.json`）
+
+```json
+{"format":3,"id_type":"int","kind":"prices","name":"jankara","schema":1}
+```
+
+- `kind` は 1 章の決まり、`id_type` はジャンカラだけ `int`、ほかは `str`。読む側は `name`・`kind`・`schema` を manifest と照合する。
+
+### 3.3 id
+
+- 値と型は v2 と同じ: **ジャンカラは整数（店番号）、ほかのチェーンと `chains` は文字列**（`be-0077`、`dam-Resort Do Music Café 松江駅前通り店` など）。
+  文字列の id は 1〜128 文字で、改行・制御文字を含まない。
+- common の id: `settings`・`seasons`・`holidays/<年>`・`chain/<name>`。
+- 並び: 整数は数の順、文字列は UTF-8 のバイト順（= コードポイント順。JS の既定の `sort` とは違う。lib の `compareIds`）。重ねない。
+
+### 3.4 読む側の組み立て（05-MISS-06 への答え）
+
+- 読む側は行を `Map(id → 行)` にするか、ファイルの順の配列にする。id の型を変えない（`4` を `"4"` にしない）。
+- **v2 の形（`{schema_version, shops}`、辞書）へ組み直さない。** v2 の `chains`・`jankara` は配列で、並びも id のバイト順ではない
+  （ジャンカラは 4, 5, 8, 10…の数の順）。v2 と v3 を、バイト列・並び・件数の一致で比べる自己検査は作らない。
+- v2 と v3 の比較は、id（型込み）ごとの値で行う（04 §7.2 の影で動かす比較）。
+
+### 3.5 決まった書き方と sha256
+
+- 各行を Python の `json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"))` にして `"\n"` を足したもの。
+  キーは UTF-8 のバイト順（Python の `sort_keys` と同じ）。
+- lib の `canonicalJson` は、整数・文字列・真偽・null・配列・object で、これと同じ文字列になる（例の 7 ファイルで確かめた）。
+  **sha256 は publish_v3 が Python で書き直したバイト列から取る**ので、変換が書く `build/v3/*.jsonl` のバイト列は一致しなくてよい。
+
+## 4. 共通の値（`defs.schema.json`）
+
+| 名前 | 形 | 意味 |
+|---|---|---|
+| date | `YYYY-MM-DD` | 日本時間の暦の日付。実在する日付（lib が確かめる） |
+| month_day | `MM-DD` | 毎年くり返す日付（注意する時期）。`02-29` も書ける |
+| clock | `HH:MM`（`00:00`〜`48:00`） | 営業日の時計。営業日 d の 0:00 からの時刻。24:00 を超える値は d+1 の暦日 |
+| edge | clock か `OPEN`・`CLOSE` | 窓・時間帯の端。`OPEN` は開店、`CLOSE` は閉店（9.5 で営業時間から決める） |
+| window | `{from, to}` | 営業日 d の `[d+from, d+to)`。`from < to`、長さは 24 時間まで。`OPEN` は from だけ、`CLOSE` は to だけ |
+| open_close | `[開店, 閉店]` | その日の営業時間。閉店は開店より後で、開店から 24 時間以内 |
+| cell | 整数・`null`・`"?"` | 整数は税込の円（0〜100000）。`null` は公式の表で提供なし（「－」）。`"?"` は欄はあるが読めない・載っていない |
+| customers | 区分の配列 | アプリの 5 つの区分 `学生会員`・`学生`・`会員`・`シニア`・`一般` から 1〜5 個、重ねない |
+| days | 語の配列 | 下の表。1〜10 個、重ねない |
+
+日付の属性（`days` に書ける語）:
+
+| 語 | 意味 |
+|---|---|
+| `mon`〜`sun` | 曜日 |
+| `hol` | 祝日（common の祝日の一覧。振替休日・国民の休日を含む。12/29〜1/3 は 1/1 以外は祝日にしない） |
+| `pre_hol` | 翌日が `hol`。例: 12/31 は 1/1 の前日なので祝前日 |
+| `mid3` | 前日・当日・翌日がどれも休み（土・日・`hol`）。3 連休以上の中日 |
+| `rest` | 同じ `rows` のほかの行に当たらない日すべて。単独で、1 つの `rows` に 1 つまで |
+
+時刻の正規化（lib の `parseWindow`・`parseLastEntry`）:
+
+- 「18時～5時」→ `18:00`〜`29:00`、「24:00～5:00」→ `24:00`〜`29:00`、「22時～10時」→ `22:00`〜`34:00`、「18:00～0:00」→ `18:00`〜`24:00`。
+- 終わりが始まり以前なら終わりに 24 時間を足す。始まりと終わりが両方 5:00 より前の数（「0:30～8:00」「2:30～8:00」）は、書いてあるとおり。
+- 片方が `OPEN`・`CLOSE` のとき、5:00 より前の時刻は次の暦日として読む（「開店～2時」→ `OPEN`〜`26:00`）。
+- 最終受付は窓の中の時刻にする（窓の始まりより前なら +24 時間。窓が `OPEN` で始まるなら 5:00 より前を +24 時間）。
+  「3時※金土祝前 2:30」（窓 23:00〜29:00）→ `[{"days":["rest"],"at":"27:00"},{"days":["fri","sat","pre_hol"],"at":"26:30"}]`。
+
+## 5. 料金の行（`kind: prices`、`shop.schema.json`）
+
+### 5.1 status
+
+| status | 必須 | 意味 |
+|---|---|---|
+| `priced` | `id`・`status`・`tables`・`schedule` | 表がある店。日付や条件によっては不明になる（9 章） |
+| `unknown` | `id`・`status`・`reason` | 金額を出せない店。`reason` は 8 章の店の理由。任意で `detail`（変換の内部の理由。画面に出さない）・`price_hint`（「〜円から」。見積りではなく、価格順に使わない）・`hours`・`notes`・`notices` |
+
+- 変換はチェーンの全店を書く。行の無い店は `not_collected` として扱う（画面は「料金不明（取得していません）」）。
+- 両方に任意で `changed_at`（その店の本体の中身が最後に変わった UNIX 秒）。
+
+### 5.2 店の情報（ジャンカラの行だけ）
+
+`name`・`url`（`https://`）・`prefecture`・`address`・`lat`・`lng` は**ジャンカラの行に必須**、`access`・`closed` は任意。
+**ほかのチェーンの行には書かない**（`chains` にある）。lib が両方を確かめる。
+
+### 5.3 表（`tables`）
+
+- 表 1 つ = ある期間・パターン・1 名様の、料金表の全部。v2 の「昼・夜・深夜」の欄は 1 つの表にまとめる（`group` に欄の名前を残す）。
+- `{customers, bands, plans, notes?}`。`customers` は表の区分の並びで、プランが `customers` を持てばそちらを使う。
+- 表は 1〜64 個。同じ中身の表は 1 つにまとめる（lib の `dedupeTables`）。**どの表も `schedule` のどこかから指す**（指されない表は誤り）。
+
+### 5.4 時間帯（`bands`）
+
+- 単位料金のプランだけが使う時間帯の窓（12 個まで）。`from` の順に並べ、重ねない。最後の時間帯は翌日の最初の時間帯に重ねない
+  （`last.to − 24:00 ≤ first.from`）。
+- `OPEN` は最初の時間帯の `from` だけ、`CLOSE` は最後の時間帯の `to` だけに書ける。時間帯の間のすき間は「単位料金なし」。
+
+### 5.5 プラン（`plans`）
+
+| kind | 必須 | 意味 |
+|---|---|---|
+| `unit` | `name`・`category: "slot"`・`band`・`unit`・`rows` | 単位料金。`unit` は 10・15・30・60 分。`first_minutes`（5 の倍数）があれば初回だけその長さで、各行に `first` が要る |
+| `free` | `name`・`category`・`window`・`rows` | フリータイム。窓の終わり（と閉店）まで |
+| `pack` | `name`・`category`・`window`・`minutes`・`rows` | 時間パック。`minutes`（30〜720）だけ居られ、窓の終わりと閉店で切る。`minutes` は窓より長くしない |
+
+- `category` は v2 の `planCategory` と同じ（lib の `categoryOf`）: 単位料金は `slot`、名前に「エンドレス」→ `endless`、
+  「ナイトパック」→ `night`、「時間パック」→ `pack`、それ以外 → `free`。
+- 共通の任意の欄: `group`（表示の欄の名前）、`customers`、`course`（「1ドリンク制」「ドリンクバー付き」など、利用者が選ぶもの）、
+  `last_entry`（5.7）、`people_min`（2〜30。満たさなければプランを作らない）、`conditions`、`drink`・`drink_for`（表示）、
+  `order_requirements`（5.9）。
+- 単位料金で、同じ `band` と同じ `course` のプランは 1 つ。同じ `band` に `course` のあるプランと無いプランを並べない
+  （コースの区別のない重なりは変換で止める。04 §2）。
+
+### 5.6 行（`rows`）
+
+```json
+{"label":"金土祝前","days":["fri","sat","pre_hol"],"prices":[2720,2930,3080,3080,3400]}
+```
+
+- `label` は公式の表記（表示用）、`days` は 4 章の語、`prices` は `customers` の順のセル。`unit` は 1 単位、`free`・`pack` は 1 回の
+  1 人あたりの金額。`first` は `first_minutes` のあるプランの初回の金額。
+- 覆い方: `rest` の行があるか、7 つの曜日がどれかの行に入っていること（lib が確かめる）。
+- 「平日」: 同じプランにほかの行があれば `["rest"]`。1 行だけなら月〜金で、土・日・祝日の行を変換が足す（lib の `completeRows`。
+  `null` か `"?"` を変換が選ぶ。迷ったら `"?"`）。「全日」は 7 つの曜日。
+- ROUND1 の「土」は、公式の意味（土曜と 3 連休の中日）なので変換が `["sat", "mid3"]` にする。
+- 同じ優先の段（9.3）で 2 つ以上の行が当たり、値が違う表は誤り（lib の検査。チェーンの優先は `writeLines` の `precedence` で渡す）。
+- v2 の `null` は「－」と「読めない」を区別していない。lib の `rowsFromV2` は既定で `"?"` にする。
+
+### 5.7 最終受付（`last_entry`）
+
+- プランの `last_entry`:
+  - 書かない・`null`: プランの最終受付の記載なし。
+  - `"HH:MM"`: 全日同じ。窓の中の時刻にする。
+  - `{"before_close": 分}`: 閉店の何分前か。
+  - `"?"`: 記載はあるが読めない → **そのプランはどの入店時刻でも不明**（`last_entry_unknown`）。
+  - 配列 `[{days, at}]`: 曜日ごと。行と同じ選び方（9.3）。
+- 店の `last_entry`: 全プランに効く。`"?"` は注記（`last_entry_unread`）だけで、確かさは変えない。
+
+### 5.8 schedule
+
+```jsonc
+"schedule": {
+  "regular": {"base": 0, "periods": [...], "seasons": ["nenmatsu"]},   // 必須
+  "solo":    {"base": 1, "periods": [...]}                             // 任意。1 名様
+}
+```
+
+- `base`: 期間の外の表の番号。`"?"` は期間の外も不明（`base_unknown`）。
+- `periods`: `{from, to, table, label, reason?}`。日付は両端を含む。`from` の順に並べ、重ねない。`from: null`（始まりなし）は最初の
+  期間だけ、`to: null`（終わりなし）は最後の期間だけ。
+  - `table`: 番号はその表。`"?"` は不明（`reason` は `period_unknown`（既定）か `calendar_end`）。番号の配列（2〜4 個）は
+    「どれかだが公式で決まらない」（幅、`period_choice`）。`reason` は `"?"` の期間にだけ書く。
+  - `label`: 公式のタブ名・パターン名など（表示用）。
+- `seasons`: 店のデータが「この時期も通常どおり」と明示している注意する時期（6.2）の id。無ければその時期は不明になる（9.4）。
+- 本体に `until` は書かない。先の日付の上限は common の日数で決める（06 §2）。
+
+変換の決まり:
+
+| 場面 | 書き方 |
+|---|---|
+| 告知の期間に表が無い | その期間を `{"table": "?", "reason": "period_unknown"}` |
+| 告知の期間の中で取った表しか無い | 店を `unknown`（`period_no_table`）。期間の外で取り直すまで通常の表も不明（R4(b) は採らない） |
+| 告知の日付が読めない | 店を `unknown`（`period_undatable`） |
+| 日ごとのカレンダー | 日→表の対応を `periodsFromDays` でまとめ、最後の日の翌日から `{"to": null, "table": "?", "reason": "calendar_end"}`（終わりのない項目があればそれ） |
+| 「本日～」 | 変換した日（日本時間）から |
+| 期間の外 | 公式に終わりのない通常の表があるときだけ `base` に番号。無ければ `"?"` |
+| ジャンカラの年末年始（06 §2） | 注記「12月の金土日、12月21日～1月3日は年末年始料金を適用」の日付の集合を作り、その日のタブの表が注記の無い期間の表と同じなら `"?"`、違えばその表 |
+
+1 名様（`solo`）:
+
+- 公式に 1 名様の料金がある店は、`schedule.solo` に**完全な表**を作る。1 名様の欄に載る時間帯（`group`）のプランだけを差し替え、
+  ほかは通常の表を写す（チェーンの規則 `solo: overlay` の根拠で）。
+- 店に 1 名様の料金があるのに、ある期間のタブに 1 名様の欄が無い → その期間の `solo` は `"?"`（06 §3 の「未掲載」と同じ考え）。
+- 1 名様の欄が別の金額の足し算で書かれている（カラオケ館の「お一人様のご利用は上記金額+¥50」）→ 足した表を作り、注記の文を
+  表の `notes` に残す（例 10.5）。
+
+### 5.9 料金（`fees`）・注文の条件・条件
+
+- `fees`（金額が決まっていて必ず掛かるもの。足す）:
+  `{code: flat|solo_extra|room|course|other, text, per, amount, when?, applies_to?}`
+  - `per`: `person_visit`（1 人 1 回）、`person_unit`（1 人 1 単位ごと。`applies_to: ["unit"]` だけ）、`room_visit`（1 部屋 1 回。1 人あたりは ÷ 人数）。
+  - `amount`: 整数か `"?"`（当てはまれば `fee_unknown`）。
+  - `when`: すべて満たすときだけ掛かる。`people`（人数がちょうど）、`people_min`（以上）、`customers`（選んだ区分がこの中）、`course`（プランのコース）。
+  - `applies_to`: `unit`・`free`・`pack` のどれに掛かるか（書かなければ全部）。
+- `fee_overlap`: 2 つ以上の `fees` が当てはまるとき。`sum` は全部足す。`"?"`（書かないときも）は不明（`fee_overlap`）。
+- `order_requirements`（店と プランの両方に書ける）: `{code: one_drink|one_order|other, text}`。**金額に足さない。** 必ず表示する（06 §2）。
+- `conditions`（プラン）: `{code: coupon|app|reservation|campaign|other, text}`。条件のあるプランは見積りに使わない
+  （今の「条件付きプラン（見積り対象外）」に出す。04 §2.11）。
+
+### 5.10 営業時間・最低利用時間
+
+- `hours`: `{text?, week?, overrides?}`。
+  - `week`: `mon`〜`sun`・`hol`・`pre_hol` → `[開店, 閉店]`・`null`（休み）・`"?"`（分からない）。キーは任意。
+  - `overrides`: `[{from, to, hours, label?}]`。期間の営業時間（両端を含む、並べて重ねない）。
+  - 営業日 d の引き方: d を含む `overrides` → `hol`（d が祝日）→ `pre_hol`（d が祝前日）→ d の曜日。キーが無ければ次へ。
+- `min_stay`: 最低利用時間（分）。単位料金は `max(滞在, min_stay)` で数える。
+
+### 5.11 注記と告知
+
+- `notes`（店・表）: 表示だけ。**金額を変えない。** 金額に関わる注記は、変換が `"?"`・期間・店の `unknown`（`notice_unclear`）に直す。
+- `notices`: `{text, from, to}`。期間の告知の原文と読めた期間（表示用）。効き方は `schedule` に書く。
+
+### 5.12 lib の `validateRow` が確かめること
+
+schema に合う / id の型（見出しの `id_type`）/ ジャンカラだけ店の情報 / 日付の実在と `from ≤ to` / 期間の並びと重なり・`null` の位置 /
+表の番号の範囲 / 指されない表 / `reason` は `"?"` の期間だけ / 時間帯の並び・重なり・`OPEN`・`CLOSE` の位置 / 窓の向きと長さ /
+パックの長さ / `band` の範囲 / 同じ時間帯・コースの単位料金 / セルの数（区分の数と同じ）/ `first` と `first_minutes` /
+`rest` の書き方・行の覆い方・同じ優先の段での食い違い / 最終受付が窓の中 / `person_unit` の `applies_to` / 営業時間の向き。
+本体全体（`checkLines`）: 見出し、id の順と重なり、改行・BOM、1 行の大きさ、common の必須の行と祝日の年の続き。
+
+## 6. common（`kind: common`、`common.schema.json`）
+
+```jsonl
+{"format":3,"id_type":"str","kind":"common","name":"common","schema":1}
+{"id":"chain/jankara","kind":"chain","label":"ジャンカラ","name":"jankara","rules":{…}}
+{"dates":["2026-01-01",…],"id":"holidays/2026","kind":"holidays","retrieved":"2026-11-30","source":"内閣府「国民の祝日」","year":2026}
+{"id":"seasons","kind":"seasons","seasons":[{"from":"12-29","id":"nenmatsu","label":"年末年始","to":"01-03"}]}
+{"horizon_days":60,"id":"settings","kind":"settings","stale_days":14}
+```
+
+### 6.1 settings
+
+- `horizon_days`（60）: 店を最後に公式で確かめた日 ＋ この日数より先の日付は不明（`beyond_horizon`）。06 §2 の N。
+- `stale_days`（14）: 店を最後に確かめてからこの日数を過ぎたら、その店の金額は全部不明（`stale`）。publish.py の `STALE_DAYS` と同じ。
+
+### 6.2 seasons（注意する時期）
+
+- `{id, label, from: MM-DD, to: MM-DD}`。`from > to` は年をまたぐ。初期値は `nenmatsu` 12-29〜01-03 だけ。
+- その時期の日付で、店の期間に当たらず、店の `schedule.<part>.seasons` にその id が無ければ不明（`season_unconfirmed`）。
+
+### 6.3 holidays
+
+- 1 年に 1 行。`dates` はその年の国民の祝日・振替休日・国民の休日（内閣府の一覧）を昇順。`source`・`retrieved`（取った日）。
+- 年は続ける（前年〜2 年先を D2 が入れる）。**一覧の外の年**に当たる日付は、`hol`・`pre_hol`・`mid3` のありなしを両方試し、
+  金額が違えば不明（`holiday_unlisted`）。計算で祝日を出さない。
+
+### 6.4 チェーンの規則（`chain/<name>`）
+
+各規則は `"unknown"` か `{"v": 値, "basis": 公式の記述の要約か引用, "src": URL か資料の場所, "checked": 確かめた日}`。
+根拠は、公式の記述か、HANDOFF 2.5 の照合（公式の表と照合して誤りがなかった読み方）か、表そのもの（06 §2）。根拠のない推測は `"unknown"`。
+
+| 規則 | v | 決まっているとき | `unknown` のとき |
+|---|---|---|---|
+| `customers` | `{classes, map}` | 店の表にその区分の列があればそれ。無ければ `map[区分]` の列。`map` のキーはチェーンに**無い**区分、値はある区分 | 列が無ければ不明（`class_missing`） |
+| `solo` | `same`・`overlay` | `schedule.solo` の無い店で、1 名様は通常の表。`overlay` は「1 名様の欄に載らない時間帯は通常の表」で、変換が完全な表を作る根拠にもなる | `schedule.solo` の無い店の 1 名様は不明（`solo_unknown`） |
+| `unit_boundary` | `start` | 時間帯の境をまたぐ単位は、始まりの時間帯の金額 | 始まりと終わりの両方で計算し、違えば幅（`unit_boundary`） |
+| `overnight_day` | `band_start`・`calendar` | 24:00 以降の単位の曜日・祝日を、営業日 d で見るか、暦日 d+1 で見るか | 両方で計算し、違えば幅（`overnight_day`） |
+| `period_day` | `band_start`・`calendar` | 24:00 以降の単位の期間（表）を、d で見るか d+1 で見るか | 両方で表を選び、違えば幅（`period_day`）。片方でも不明なら不明 |
+| `day_precedence` | 属性の段の配列 | 9.3 の優先 | 既定 `[["hol"], ["mon",…,"sun"]]`（04 §5.3） |
+| `after_plan` | `unit_price` | フリータイム・パックの後の滞在は単位料金（9.7）で足す | 足さない。`covers_stay: false`、「X 時まで」 |
+| `horizon_days`（任意） | 日数 | settings の `horizon_days` の代わり | settings の値 |
+
+- `customers.map` は、そのチェーンの**全店の表にその区分の列が無い**と言えるときだけ書く（学生の列が無いチェーンで学生は一般、など）。
+  列が店によってあったり無かったりするなら書かない（06 §2）。lib はキーが `classes` に無いこと・値が `classes` にあることを確かめる。
+- 単位の数え方（始めた単位は 1 単位分払う）は定義で、規則ではない（04 §2.7）。
+- 想定の値（D2 が公式で確かめて決める）: ビッグエコー `day_precedence` `[["pre_hol"],["hol"],[月〜日]]`、ROUND1
+  `[["sat","mid3"],["sun","hol"],["fri","pre_hol"],["mon","tue","wed","thu"]]`、ジャンカラ `solo: overlay`。
+- `labels`: 公式の列の見出し → アプリの区分（変換の記録。エンジンは読まない。例: コート・ダジュール `student_30` → 学生会員）。
+
+## 7. chains の行（`kind: chains`、`chains.schema.json`）
+
+- v2 の `chains` の店の記録と同じ欄・同じ値: `id`・`chain`・`name`・`prefecture`・`address`・`hours`（文）・`lat`・`lng`・`url`・`reserve`、
+  任意で `modified`。これ以外の欄は写さない。ジャンカラの店は入れない（ジャンカラの行が持つ）。
+
+## 8. 理由のコード
+
+画面の文はアプリが持つ（下の文は lib の `REASONS` の既定）。データは店・期間のコードだけを持ち、見積りのコードはエンジンが付ける。
+
+| コード | どこ | 確かさ | 意味 |
+|---|---|---|---|
+| `not_collected` | 店 | 不明 | 公式の料金を取得していない（行が無い店もこれ） |
+| `unreadable` | 店 | 不明 | 公式の料金表を読み取れない |
+| `period_undatable` | 店 | 不明 | 料金が変わる期間の告知があり、日付を読めない |
+| `period_no_table` | 店 | 不明 | 料金が変わる期間の中で、公式に期間の料金が載っていない |
+| `notice_unclear` | 店 | 不明 | 料金に関わる注記を読めない |
+| `contact_only` | 店 | 不明 | 料金は店舗への問い合わせ |
+| `price_hint_only` | 店 | 不明 | 公式には最低料金（〜円から）だけ |
+| `tax_excluded` | 店 | 不明 | 公式の表が税抜の金額だけ |
+| `implausible` | 店 | 不明 | 読んだ金額が不自然 |
+| `closed` | 店 | 不明 | 閉店・休業中 |
+| `conversion_error` | 店 | 不明 | 変換で誤りが出た |
+| `period_unknown` | 期間 | 不明 | 特別期間で、公式に料金が載っていない |
+| `calendar_end` | 期間 | 不明 | 公式の料金カレンダーの外 |
+| `stale` | 見積り | 不明 | `stale_days` を過ぎて確かめていない |
+| `beyond_horizon` | 見積り | 不明 | 最後に確かめた日 ＋ `horizon_days` より先 |
+| `season_unconfirmed` | 見積り | 不明 | 注意する時期で、店のデータが通常どおりと言っていない |
+| `base_unknown` | 見積り | 不明 | 期間の外で `base` が `"?"` |
+| `solo_unknown` | 見積り | 不明 | 1 名様の料金が無い（`detail.cause` に元の理由） |
+| `class_missing` | 見積り | 不明 | 選んだ区分の列が無く、`map` も無い |
+| `cell_unknown` | 見積り | 不明 | 使うセルが `"?"` |
+| `fee_unknown` | 見積り | 不明 | 当てはまる料金の `amount` が `"?"` |
+| `fee_overlap` | 見積り | 不明 | 料金が 2 つ以上当てはまり、`fee_overlap` が `sum` でない |
+| `last_entry_unknown` | 見積り | 不明 | プランの `last_entry` が `"?"` |
+| `day_not_listed` | 見積り | 不明 | その日に当たる行が無い（lib の検査で覆い方を確かめるので、通常は起きない） |
+| `period_conflict` | 見積り | 不明 | 期間が重なる（lib の検査で防ぐ。エンジンの守り） |
+| `holiday_unlisted` | 見積り | 不明 | 祝日の一覧の外の年で、祝日かどうかで金額が変わる |
+| `too_ambiguous` | 見積り | 不明 | 読み方の組み合わせが 8 通りを超える |
+| `unit_boundary` | 見積り | 幅 | 時間帯の境をまたぐ単位の数え方が決まらない |
+| `overnight_day` | 見積り | 幅 | 0 時以降の曜日の数え方が決まらない |
+| `period_day` | 見積り | 幅 | 0 時以降の期間の数え方が決まらない |
+| `day_rule_ambiguous` | 見積り | 幅 | 祝日・祝前日・曜日のどの行か決まらない |
+| `period_choice` | 見積り | 幅 | 期間の表が番号の配列（どれかだが決まらない） |
+| `hours_unknown` | 見積り | 注記 | 営業時間が分からず、閉店を判定していない |
+| `last_entry_unread` | 見積り | 注記 | 店の最終受付を読めない |
+
+## 9. 確かさとエンジン（A1 の `web/engine3.js`）
+
+### 9.1 3 つの確かさ
+
+| certainty | 意味 | 価格順・「最安」 |
+|---|---|---|
+| `confirmed` | 公式の表と確かめた規則だけで 1 つの金額に決まる | 価格順と「最安」は confirmed だけで比べる |
+| `range` | 公式の金額のどれかだが、どれかが決まらない（最小〜最大） | confirmed の後に置く |
+| `unknown` | 公式から決められない | 安い順に出さない |
+
+- 1 つの選択肢の確かさは、使った部分のうち最も弱いもの（unknown ＜ range ＜ confirmed）。
+- 幅の理由が付いても、読み方のどれでも金額が同じならその理由は付けず confirmed のまま。
+- unknown の選択肢は `min`・`max` を `null` にする（金額を出さない）。
+
+### 9.2 入力
+
+`quote3(row, common, ctx)`。すべて端末の中のデータで、通信しない。
+
+- `row`: 本体の 1 行。`common`: common の本体（祝日・時期・settings・そのチェーンの規則）。
+- `ctx`: `{chain, entry, stay, people, customer, plan, today, last_seen}`。`entry` は入店の絶対分（日本時間の 1970-01-01 0:00 からの分。v2 の `toAbs`
+  と同じ）、`stay` は分か `null`（未定）、`customer` はアプリの区分、`plan` はプランの種類の絞り込みか `null`、`today` は端末の今日（日本時間）、
+  `last_seen` は 2.3 の店の確認日時。
+
+### 9.3 日付の属性と行の選び方（lib の `dateAttrs`・`pickRows` が手本）
+
+```
+候補 = rest でない行のうち、その日の属性のどれかを days に含む行
+候補が無い → rest の行（無ければ day_not_listed）
+for level in day_precedence:
+    この段の属性で当たる候補があれば chosen = それら、終わり
+どの段でも当たらない → chosen = 候補すべて
+extra = chosen でない候補のうち、優先の宣言に無い属性（既定では pre_hol・mid3）で当たる行
+chosen と extra の金額（first を含む）が違えば 幅（day_rule_ambiguous）
+```
+
+例（既定の優先 `[["hol"], [月〜日]]`。祝日は 2026〜2027 の一覧）:
+
+| 日 | 行 | 結果 |
+|---|---|---|
+| 祝日の月曜（11/23） | 平日（rest）／土日祝 | 土日祝 |
+| 祝日の月曜の前の日曜（11/22） | 日祝／金土祝前 | 日祝。金土祝前（祝前で当たる）の金額が違えば幅 |
+| 5/4（祝日で翌日も祝日） | 日祝／金土祝前 | 日祝。金土祝前と違えば幅 |
+| 祝日の金曜（2027-01-01） | 日祝／金土祝前 | 日祝（金土祝前は曜日で当たり、曜日は祝日より下の段） |
+| 祝日の水曜（2027-08-11） | 平日（rest）／金土祝前 | 平日 |
+| 12/31（木。1/1 の前日なので祝前日） | 平日（rest）／金土日祝祝前 | 金土日祝祝前（04 §5.3 の表の「平日」は誤り） |
+
+### 9.4 表の選び方
+
+```
+table_for(part, 日付 d):              // part は schedule.regular か schedule.solo
+    d > last_seen の日付 + horizon_days → 不明(beyond_horizon)
+    d を含む期間がある:
+        table が番号 → その表
+        table が "?" → 不明(期間の reason。無ければ period_unknown)
+        table が配列 → 幅(period_choice)。表ごとに計算する
+    d が注意する時期で、part.seasons にその id が無い → 不明(season_unconfirmed)
+    base が番号 → その表、"?" → 不明(base_unknown)
+```
+
+- 店全体: `row.status` が `unknown` → その `reason`。`today − last_seen の日付 > stale_days` → 不明（`stale`）。
+- 1 名（`people == 1`）: `schedule.solo` があればそれで選ぶ（不明はすべて `solo_unknown`、元の理由は `detail.cause`）。無ければ
+  チェーンの `solo` が `same`・`overlay` なら `regular`、`unknown` なら `solo_unknown`。
+- 24:00 以降の時刻の日付 d は `period_day`（表）と `overnight_day`（曜日・祝日）で決める（6.4）。
+
+### 9.5 営業日・時間帯・営業時間
+
+- 窓と時間帯は営業日 d ごとに `[d+from, d+to)`（絶対分）に置く。時刻 t を含む窓は、t の暦日とその前日の両方で探し、
+  両方にあれば前日（続いている営業日）を使う。
+- `OPEN`・`CLOSE` は d の営業時間（5.10）の開店・閉店。`null`（休み）の日は窓を作らない。分からない（`"?"`・キーが無い・`hours` が無い）
+  ときは `OPEN = 05:00`、`CLOSE = 29:00` で計算し、注記 `hours_unknown` を付ける（閉店で切らない。今の v2 と同じ）。
+- 滞在が閉店を越えれば閉店で切る（`covers_stay: false`）。
+
+### 9.6 区分と人数
+
+1. 列: 表（かプラン）の `customers` に `ctx.customer` があればその列。無ければ `customers.map[ctx.customer]` の列（規則が決まっているとき）。
+   それも無ければ不明（`class_missing`）。
+2. `people_min` を満たさないプランは作らない。`conditions` のあるプランは作らない。
+3. セル: 整数はその金額。`null` は提供なし（単位料金はそこで終わり、フリータイム・パックは作らない）。`"?"` は不明（`cell_unknown`）。
+
+### 9.7 単位料金
+
+```
+stay = max(stay ?? 120, min_stay ?? 0)              // 未定は v2 と同じく 120 分で比べる
+t = entry; 初回は first_minutes（あれば）、以降は unit
+while t < entry + stay:
+    t を含む時間帯（9.5）。無ければ終わり（covers_stay: false）
+    表は 9.4、行は 9.3、列は 9.6
+    単位 [t, t+長さ) が時間帯の境をまたぎ、金額が違う → unit_boundary の規則
+    プランの最終受付を過ぎた単位は始めない
+    金額を足し、t += 長さ                            // 始めた単位は 1 単位分
+```
+
+コースのあるプランは、コースごとに別の選択肢にする（同じ時刻の別のコースを混ぜない）。
+
+### 9.8 フリータイム・パック
+
+- 入店が窓（9.5）の中で、プランの最終受付（5.7）より前のときだけ作る。
+- 含む時間: `free` は窓の終わりと閉店の早い方まで、`pack` は `minutes`（窓の終わりと閉店で切る）。
+- 金額: 入店の日付で表（9.4）と行（9.3）を選んだセル。
+- 滞在が含む時間より長いとき: `after_plan` が `unit_price` なら、残りを 9.7 で足す。`unknown` なら足さず `covers_stay: false`、
+  `until` = プランの終わり。
+
+### 9.9 料金と注文の条件
+
+- 当てはまる `fees`（5.9）を足す。`room_visit` は ÷ 人数（並べ替えは割った値、表示は円未満を切り上げ）。
+  `amount: "?"` に当たれば `fee_unknown`、2 つ以上当たり `fee_overlap` が `sum` でなければ `fee_overlap`。
+- `order_requirements`（店とプラン）は足さず、選択肢に入れて表示する。
+
+### 9.10 幅の組み合わせ
+
+- 決まらない読み方（`unit_boundary`・`overnight_day`・`period_day`・`day_rule_ambiguous`・`period_choice`・`holiday_unlisted`）を次元とし、
+  **読み方の組み合わせごとに合計を出して、その最小と最大**を `min`・`max` にする（部分ごとの最小・最大を足さない。04 §5.8）。
+- 次元は、実際に金額が変わったものだけを数える。組み合わせが 8 通りを超えたら不明（`too_ambiguous`）。
+- 組み合わせのどれかが不明なら、その選択肢は不明。`holiday_unlisted` で金額が違えば、幅ではなく不明。
+
+### 9.11 出力
+
+```jsonc
+{
+  "status": "ok" | "unknown",        // unknown: 行が unknown、stale、beyond_horizon（入店の日）
+  "reasons": ["stale"],              // 店全体の理由
+  "options": [{
+    "plan": {"table": 0, "index": 3, "kind": "free", "name": "夜フリータイム", "category": "free", "course": null, "group": "夜"},
+    "certainty": "confirmed" | "range" | "unknown",
+    "min": 3080, "max": 3080,        // 1 人あたり税込の円。confirmed は同じ値、range は min < max、unknown は null
+    "reasons": [],                   // 確かさを下げた理由のコード（unknown の理由 → 幅の理由の順）
+    "detail": {},                    // 理由ごとの補い（solo_unknown の cause など。任意）
+    "notes": ["hours_unknown"],      // 注記のコード（確かさを変えない）
+    "covers_stay": true,
+    "until": 29600000,               // 居られる終わり（絶対分）
+    "parts": [{"kind": "free", "from": 0, "to": 0, "date": "2026-12-05", "table": 0, "row": "金土祝前", "count": 1, "min": 3080, "max": 3080}],
+    "fees": [{"code": "flat", "text": "一律価格", "min": 330, "max": 330}],
+    "order_requirements": [{"code": "one_drink", "text": "1ドリンク別（ワンドリンクの注文が必要）"}]
+  }],
+  "main": 0,                         // 主表示の options の添字（null あり）
+  "lowest": 0                        // 「最安」の印（null あり）
+}
+```
+
+`parts` の細かい欄は A1 が決めてよい（金額の内訳を画面と試験で使える形）。上の欄の名前と意味は変えない。
+
+### 9.12 並べ方と「最安」（06 §2、04 §5.9・§5.10）
+
+- 店の中: 滞在を賄う → 確かさ（confirmed・range・unknown）→ 金額（confirmed は金額、range は `max`）。
+- 主表示: 賄う confirmed の最安。無ければ range、それも無ければ unknown。
+- 「最安」の印: 賄う選択肢がすべて confirmed か、range の `min` が候補の金額以上のときだけ。賄う選択肢に unknown が 1 つでもあれば付けない。
+- 損益分岐は confirmed どうしだけ。
+- 一覧の安い順: 1) confirmed で滞在を賄う店を金額順 2) confirmed で途中まで 3) range の店を近い順。unknown の店は出さない
+  （ジャンカラも同じ）。近い順の一覧では unknown の店も出し「料金不明」と書く。
+
+## 10. 例（`schema/v3/examples/`）
+
+| ファイル | 中身 |
+|---|---|
+| `manifest.json` | 例の 7 本体の実際の sha256・size・xz・count |
+| `jankara.jsonl` | 4 番（洛北店。2026-11 の元データから lib で作った）と、`unknown` の 9999 番 |
+| `bigecho.jsonl` | 告知の期間の前に取った店（期間は `"?"`）と、期間の中で取った店（`period_no_table`） |
+| `cotedazur.jsonl` | 日付→表のカレンダー。日付の項目は幅 |
+| `maneki.jsonl` | パターンのカレンダー、`calendar_end`、一律価格、最低 60 分、1ドリンク別 |
+| `kan.jsonl` | 2 つのコースと、1 名様の昼 +50 円の表 |
+| `chains.jsonl`・`common.jsonl` | 店の一覧と common |
+
+### 10.1 ジャンカラ 4 番（期間タブと年末年始の注記）
+
+元データのタブは「12/3まで」「12/4〜12/17」「12/18〜1/3」の 3 つで、通常の表は 3 つとも同じ。1 名様の欄は「12/3まで」だけにある。
+注記「12月の金土日、12月21日～1月3日は年末年始料金を適用」の日は、タブの表が注記の無い期間の表と同じなので不明。
+
+```jsonc
+"tables": [ /* 0: 通常（昼・夜・深夜の 5 プラン） */, /* 1: 0 の昼の 2 プランを 1 名様の金額にした表 */ ],
+"schedule": {
+  "regular": {"base": "?", "periods": [
+    {"from": null,         "to": "2026-12-03", "table": 0,   "label": "12/3まで の料金"},
+    {"from": "2026-12-04", "to": "2026-12-06", "table": "?", "label": "年末年始料金（公式に表なし）", "reason": "period_unknown"},
+    {"from": "2026-12-07", "to": "2026-12-10", "table": 0,   "label": "12/4〜12/17 の料金"},
+    {"from": "2026-12-11", "to": "2026-12-13", "table": "?", "label": "年末年始料金（公式に表なし）", "reason": "period_unknown"},
+    {"from": "2026-12-14", "to": "2026-12-17", "table": 0,   "label": "12/4〜12/17 の料金"},
+    {"from": "2026-12-18", "to": "2027-01-03", "table": "?", "label": "年末年始料金（公式に表なし）", "reason": "period_unknown"}]},
+  "solo": {"base": "?", "periods": [
+    {"from": null,         "to": "2026-12-03", "table": 1,   "label": "12/3まで の料金"},
+    {"from": "2026-12-04", "to": "2026-12-17", "table": "?", "label": "12/4〜12/17 の料金", "reason": "period_unknown"},
+    {"from": "2026-12-18", "to": "2027-01-03", "table": "?", "label": "12/18〜1/3 の料金", "reason": "period_unknown"}]}
+}
+```
+
+- 深夜フリータイム: `window` `23:00`〜`29:00`、`last_entry` `[{"days":["rest"],"at":"27:00"},{"days":["fri","sat","pre_hol"],"at":"26:30"}]`。
+- 1/4 以降はどのタブにも無いので `base: "?"`（12 章の 1）。
+
+### 10.2 ビッグエコー（告知の期間）
+
+- `be-example`: 告知「12月4日〜1月3日は年末年始料金」の前に取った表。`base: 0`、期間 12-04〜01-03 は `"?"`（`period_unknown`）。
+  `notices` に原文。12/4 より前は確定、期間の中は不明。
+- `be-example2`: 期間の中で取り、期間の表が無い店 → `{"status":"unknown","reason":"period_no_table"}`。
+
+### 10.3 コート・ダジュール（カレンダー）
+
+```jsonc
+"schedule": {"regular": {"base": "?", "periods": [
+  {"from": "2026-11-30", "to": "2026-12-04", "table": 0,      "label": "本日～12月4日"},     // 「本日」は変換した日
+  {"from": "2026-12-05", "to": "2026-12-06", "table": [1, 2], "label": "12月5日～6日"},      // 日付の項目: 平日側と週末側の幅
+  {"from": "2026-12-11", "to": "2026-12-11", "table": [1, 2], "label": "12月11日、14日～17日"},
+  {"from": "2026-12-14", "to": "2026-12-17", "table": [1, 2], "label": "12月11日、14日～17日"},
+  {"from": "2026-12-18", "to": "2027-01-11", "table": [1, 2], "label": "12月18日～1月11日"},
+  {"from": "2027-01-12", "to": null,         "table": 0,      "label": "1月12日以降"}]}}
+```
+
+12/7〜12/10 はカレンダーに無いので `base: "?"` で不明（`base_unknown`）。表 1・2 は日付の項目の平日側・週末側の金額を全曜日に置いた表。
+
+### 10.4 まねきねこ（パターンのカレンダー）
+
+- 表 0 通常・1 パターン A・2 パターン B（「※非会員の場合、料金が異なる場合がございます」があるので一般の列は `"?"`）。
+- 期間: 11-28〜12-18 通常、12-19〜20 A、12-21〜23 通常、12-24〜25 B、12-26〜01-03 A、01-04〜01-17 通常、
+  `{"from":"2027-01-18","to":null,"table":"?","reason":"calendar_end"}`。`base: "?"`。
+- `fees`: 一律価格 330 円（1 人のとき）と 330 円（一般のとき）、どちらも `applies_to: ["unit"]`、`fee_overlap: "?"`（1 人の一般は不明）。
+- `min_stay: 60`、`order_requirements: [{"code":"one_drink","text":"1ドリンク別（ワンドリンクの注文が必要）"}]`（足さない）。
+
+### 10.5 カラオケ館（1 名様 +50 円）
+
+- 表 0: 昼・夜 × コース「1ドリンク制」（`order_requirements` に one_drink）と「ドリンクバー付き」の 4 つの単位料金。
+- 表 1: 表 0 の昼（`band` 0）の 2 つのコースの全セルに 50 円を足した表。注記「★会員・一般(OPEN~19:00)のお一人様のご利用は上記金額+¥50となります。」を
+  表 0・1 の `notes` に残す。`schedule`: `regular {base: 0}`、`solo {base: 1}`。
+
+## 11. 変換と公開の担当へ
+
+- 変換の書き方・lib の部品・試験の書き方は `scripts/v3/README.md`。
+- v2（`dist/manifest.json`・`dist/*.json.xz`・`scripts/web/*.js`・`scripts/convert.mjs`・`build/*.json`）の出力を変えない。
+- 変換は `build/v3/<name>.jsonl` を `writeLines` で書く。検査に通らない本体は書かれない。
+
+## 12. 公式で確かめること・未決のこと
+
+公式で確かめること（この仕様を書く間、公式サイトには行っていない）:
+
+1. **ジャンカラ:** 期間タブの最後（1/3）より後の料金。例では `base: "?"`（公式に書いていない）にしたので、1/4 以降の日はタブが
+   増えて取り直すまで不明になる。店ごとの取り直しは 3 日に 1 回（`crawl_plan.py` の `EVERY_DAYS`）なので、タブの境の翌日に
+   取り直す計画（D4）が無いと、1/4〜1/6 に不明の店が出る。
+2. **ジャンカラ:** 期間タブに 1 名様の欄が無いとき、1 名様は「未掲載」か「通常と同じ」か（例では `"?"`）。注記「12月の金土日…」が全店で同じか。
+3. **ジャンカラ:** `solo: overlay`（1 名様の欄に載らない時間帯は通常の料金）の根拠（HANDOFF 2.5 の実機照合で足りるか）。
+4. **コート・ダジュール:** 日付の項目の `day_of_week_select`（`''`・`False`）の意味（例では平日側と週末側の幅）。
+5. **まねきねこ:** 一律価格が「1 人」と「非会員」の両方に当たるときに両方掛かるか（`fee_overlap`）、一律価格が 30 分の料金だけに掛かるか。
+6. **カラオケ館:** 「+¥50」の範囲（曜日・時間帯・区分）が店ごとに注記どおりか。
+7. **チェーンの規則（D2）:** `unit_boundary`・`overnight_day`・`period_day`・`day_precedence`・`after_plan`・`solo`・`customers.map` を
+   公式の記述で確かめて書く。既定の優先（祝日 > 曜日）は 04 の既定で、公式の根拠は無い（04 の反論で C 以下とされた）。
+8. **祝日:** 例の 2027 年の春分・秋分は計算した値。D2 が内閣府の CSV から作る。
+9. **曜日の表記「金土日祝前」:** 金・土・日・祝前日（祝日を含まない）と読んだ。使っているチェーンの公式の意味。
+10. **ビッグエコーなど、コースごとに区分の列が違う表:** 「1ドリンク別」に会員・一般の列だけ、「ドリンクバー付」に学生会員・学生の列だけが
+    ある店（be-0408 など 5 店）。この仕様では、列の無いコースはその区分には不明（`class_missing`）になる。学生が 1ドリンク別を使えるか
+    （使えるなら何の料金か）、会員がドリンクバー付を使えるかを公式で確かめれば、`map` かプランの作り方で確定にできる。
+
+未決（この仕様で決めたが、利用者か実装で見直す余地があるもの）:
+
+- `stale_days` は 14（配信の `STALE_DAYS` と同じ）。v2 のアプリの 21 日とは違う（04-MISS-02 は 21 に触れている）。
+- 祝日の一覧の外は、04 の「計算して幅」ではなく「金額が違えば不明」（`holiday_unlisted`）。一覧は 2 年先まであるので、60 日の上限の中では起きない。
+- プランの `last_entry: "?"` は、04 の「終わりの前のプランの長さの間だけ不明」より厳しく、どの入店時刻でも不明。
+- パックの窓は「入店できる時間」かつ「終わりを切る時間」とした（v2 に区別が無い）。
+- 例の金額（ジャンカラ 4 番以外）は例示。チェーンの例の表の作りは、D3 がそのチェーンの元データで決める。

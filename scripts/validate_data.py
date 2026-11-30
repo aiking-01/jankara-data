@@ -1354,13 +1354,332 @@ def save_quarantine() -> None:
             path.write_text(payload, encoding="utf-8", newline="")
 
 
+# ---- v3（build/v3/*.jsonl。publish_v3 の前に確かめる。v2 の検査は上のまま変えない） ----
+#
+# 何を止めるか（料金を推測しない・誤った金額を出すより出さない、が基準）:
+# - 店ごとの異常（lib の行の検査に通らない・金額が範囲の外・期間の年が遠すぎる）: --repair ならその店だけ
+#   status unknown にして配る（金額を出さない側に倒す）。修復なしなら止める。
+#   1 つの名前で外す店が多すぎる（V3_REPAIR_LIMIT）ときは、変換の誤りとみなして v3 の公開を止める。
+# - 名前ごとの異常（決まった書き方にできない・見出し・並び・common や chains の誤り）: --repair なら publish_v3 に任せる
+#   （publish_v3 が前回の項目を残して ::error:: で知らせる。SPEC 2.4）。修復なしなら止める。
+# - 必須の common・chains・jankara が build/v3 に無い、行の数が急に減った: v3 の公開を止める（前回の v3 が残る）。
+#   行は元データの店（か店の一覧）ごとに 1 行なので、元データの検査（店の数の減りは 5〜10% で止める）を通った後に
+#   大きく減るのは変換の誤り。外すと端末から消えるので、止めて前回を残す。
+# - 金額のある店の数の大きな変化・名前が manifest から外れる: 注意（止めない）。期間に入って不明が増えるのは正しい動き。
+V3_BUILD = "build/v3"
+V3_DIST = "dist/v3"
+# 単位料金の上限（未満）を 30 分あたりで。単位の長さに比例させる（v2 の scripts/plausible.mjs の 30 分 2000 円未満と同じ）
+V3_UNIT_YEN_PER_30 = 2000
+# フリータイム・パックの 1 人 1 回の [下限, 上限)（v2 の plausible.mjs と同じ）
+V3_FREE_YEN = (100, 10000)
+# 料金（fees）の金額の上限（未満）
+V3_FEE_YEN = {"person_visit": 5000, "person_unit": 2000, "room_visit": 30000}
+V3_HINT_YEN = 10000
+# 期間の始まりが今日からこの日数より先なら、年の読み違いとみなす（近い日付を翌年に読むと 366 日を超える）
+V3_PERIOD_AHEAD_DAYS = 366
+# 行の数がこの割合より減り、かつこの行数以上減ったら止める
+V3_COUNT_DROP = (0.85, 5)
+# 金額のある店の数の変化で注意を出す（前回が 10 店以上のとき）
+V3_PRICED_SWING = (0.5, 1.5)
+# 1 つの名前で店ごとに外す数の上限: max(この数, 行の数 × この割合)
+V3_REPAIR_LIMIT = (10, 0.25)
+V3_INFO_FIELDS = ("name", "url", "prefecture", "address", "lat", "lng", "access", "closed")
+V3_ROW_ERROR = re.compile(r"^(\d+) 行目（id .*?） ")
+
+
+class V3Report:
+    """v3 の検査の結果。fatal があれば v3 を公開しない。"""
+
+    def __init__(self):
+        self.fatal: list[str] = []        # v3 の公開を止める
+        self.deferred: list[str] = []     # publish_v3 が前回の項目を残す名前の異常（--repair のとき）
+        self.warnings: list[str] = []
+        self.summary: list[str] = []
+        self.repaired: dict[str, dict] = {}  # 名前 → {id: (reason, 理由の文)}
+
+
+def _v3_modules():
+    """scripts/v3/format.py と publish_v3.py（lib.mjs の検査を node で動かす部品）を読む。"""
+    folder = str(ROOT / "scripts" / "v3")
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    import format as v3format  # noqa: E402  scripts/v3/format.py
+    import publish_v3  # noqa: E402
+    return v3format, publish_v3
+
+
+def _v3_today(text: str | None) -> date:
+    if text:
+        return date.fromisoformat(text)
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=9))).date()
+
+
+def _v3_previous(reference: str) -> dict | None:
+    """比較元の git ref で公開されていた v3。{"manifest": …, "bodies": 名前 → Body を返す関数}。無ければ None。"""
+    path = f"{V3_DIST}/manifest.json"
+    if _missing_at_reference(reference, path):
+        return None
+    try:
+        manifest = json.loads(_old_bytes(reference, path))
+        files = manifest["files"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise DataRejected(f"比較元 {reference}:{path} を読めません（{error}）") from None
+    v3format, _ = _v3_modules()
+    cache: dict = {}
+
+    def body(name: str):
+        if name not in cache:
+            entry = files.get(name) or {}
+            try:
+                data = _old_bytes(reference, f"{V3_DIST}/f/{name}.{entry['seq']}.jsonl.xz")
+                cache[name] = v3format.load(data, name, sha256=entry.get("sha256"), size=entry.get("size"))
+            except (DataRejected, KeyError, TypeError, v3format.FormatError):
+                cache[name] = None
+        return cache[name]
+
+    return {"manifest": manifest, "body": body}
+
+
+def _v3_cells(values, path: str, low: int, high: int, problems: list[str]) -> None:
+    for i, value in enumerate(values):
+        if isinstance(value, int) and not isinstance(value, bool) and not low <= value < high:
+            problems.append(f"{path}[{i}] {value} 円（{low}〜{high - 1} 円の外）")
+
+
+def _v3_row_problems(row: dict, today: date) -> list[tuple[str, str]]:
+    """料金の 1 行の、金額の範囲と期間の形の異常。[(理由のコード, 文)]。"""
+    found: list[tuple[str, str]] = []
+    hint = row.get("price_hint")
+    if isinstance(hint, dict) and isinstance(hint.get("min"), int) and not 0 <= hint["min"] < V3_HINT_YEN:
+        found.append(("implausible", f"price_hint {hint['min']} 円"))
+    if row.get("status") != "priced":
+        return found
+    amounts: list[str] = []
+    for ti, table in enumerate(row.get("tables") or []):
+        for pi, plan in enumerate(table.get("plans") or []):
+            where = f"tables[{ti}].plans[{pi}]（{plan.get('name')}）"
+            if plan.get("kind") == "unit":
+                high = V3_UNIT_YEN_PER_30 * int(plan.get("unit") or 30) // 30
+                first_high = V3_UNIT_YEN_PER_30 * int(plan.get("first_minutes") or 30) // 30
+                for ri, item in enumerate(plan.get("rows") or []):
+                    _v3_cells(item.get("prices") or [], f"{where}.rows[{ri}].prices", 0, high, amounts)
+                    _v3_cells(item.get("first") or [], f"{where}.rows[{ri}].first", 0, first_high, amounts)
+            else:
+                for ri, item in enumerate(plan.get("rows") or []):
+                    _v3_cells(item.get("prices") or [], f"{where}.rows[{ri}].prices", *V3_FREE_YEN, amounts)
+    for fi, fee in enumerate(row.get("fees") or []):
+        amount, high = fee.get("amount"), V3_FEE_YEN.get(fee.get("per"), V3_FEE_YEN["person_visit"])
+        if isinstance(amount, int) and not isinstance(amount, bool) and not 0 <= amount < high:
+            amounts.append(f"fees[{fi}] {amount} 円（0〜{high - 1} 円の外）")
+    if amounts:
+        found.append(("implausible", f"不自然な金額: {'、'.join(amounts[:3])}"))
+    latest = today.toordinal() + V3_PERIOD_AHEAD_DAYS
+    for part in ("regular", "solo"):
+        schedule = (row.get("schedule") or {}).get(part)
+        for pi, period in enumerate(schedule.get("periods") or [] if isinstance(schedule, dict) else []):
+            start = period.get("from")
+            try:
+                ahead = isinstance(start, str) and date.fromisoformat(start).toordinal() > latest
+            except ValueError:
+                ahead = False  # 実在しない日付は lib の検査が誤りにする
+            if ahead:
+                found.append(("period_undatable",
+                              f"schedule.{part}.periods[{pi}] の始まり {start} が今日から {V3_PERIOD_AHEAD_DAYS} 日より先（年の読み違いの疑い）"))
+                break
+    return found
+
+
+def _v3_unknown_row(name: str, row: dict, reason: str, message: str) -> dict:
+    fixed = {"id": row["id"], "status": "unknown", "reason": reason,
+             "detail": (f"validate_data: {message}")[:200]}
+    if name == "jankara":  # ジャンカラの行は店の情報が必須（SPEC 5.2）
+        fixed.update({key: row[key] for key in V3_INFO_FIELDS if key in row})
+    return fixed
+
+
+def run_v3_validation(reference: str, today: date, *, repair: bool = False, root: Path | None = None,
+                      previous: dict | None | bool = False, node: str = "node") -> V3Report:
+    """build/v3 の本体を確かめる。repair なら店ごとの異常をその店だけ unknown にして build/v3 を書き直す。
+
+    previous は試験用（False なら reference の dist/v3 を読む）。
+    """
+    import tempfile
+
+    v3format, publish_v3 = _v3_modules()
+    root = root or ROOT
+    build = root / V3_BUILD
+    report = V3Report()
+    if previous is False:
+        previous = _v3_previous(reference)
+    prev_files = (previous or {}).get("manifest", {}).get("files", {}) if previous else {}
+
+    names = sorted(path.stem for path in build.glob("*.jsonl") if v3format.NAME_RE.match(path.stem)) \
+        if build.is_dir() else []
+    for name in v3format.REQUIRED_NAMES:
+        if name not in names:
+            report.fatal.append(f"v3/{name}: build/v3 に本体がありません（必須の名前。変換が失敗しています）")
+
+    def chain_problem(name: str, messages: list[str]) -> None:
+        shown = " / ".join(messages[:5])
+        text = f"v3/{name}: 本体が検査に通りません（{len(messages)} 件）: {shown}"
+        if not repair:
+            report.fatal.append(text)
+        elif name in v3format.REQUIRED_NAMES and name not in prev_files:
+            report.fatal.append(f"{text}（必須の名前で、前回の公開もありません）")
+        else:
+            report.deferred.append(f"{text}（publish_v3 が前回の項目を残します）")
+
+    bodies = {}
+    for name in names:
+        try:
+            bodies[name] = v3format.rebuild((build / f"{name}.jsonl").read_bytes(), name)
+        except v3format.FormatError as error:
+            chain_problem(name, error.messages)
+        except OSError as error:
+            chain_problem(name, [str(error)])
+
+    with tempfile.TemporaryDirectory(prefix="validate_v3_") as work:
+        work_path = Path(work)
+
+        def lib_errors(selected: dict, precedence: dict) -> dict:
+            try:
+                return publish_v3.check_bodies(selected, precedence, node=node, lib=publish_v3.LIB, work=work_path)
+            except publish_v3.PublishError as error:
+                raise DataRejected(str(error)) from None
+
+        common = None
+        if "common" in bodies:
+            errors = lib_errors({"common": bodies["common"]}, {}).get("common", [])
+            if errors:
+                chain_problem("common", errors)
+                del bodies["common"]
+            else:
+                common = bodies["common"]
+        if common is None and previous and "common" in prev_files:
+            common = previous["body"]("common")
+        precedence = publish_v3.precedences(common)
+        others = {name: body for name, body in bodies.items() if name != "common"}
+        checked = lib_errors(others, precedence) if others else {}
+
+        for name in list(others):
+            body = bodies[name]
+            row_level: dict[int, list[tuple[str, str]]] = {}
+            whole: list[str] = []
+            for message in checked.get(name, []):
+                match = V3_ROW_ERROR.match(message)
+                index = int(match.group(1)) - 2 if match else -1
+                if body.header.get("kind") == "prices" and 0 <= index < body.count:
+                    row_level.setdefault(index, []).append(("conversion_error", message[match.end():]))
+                else:
+                    whole.append(message)
+            if whole:
+                chain_problem(name, whole)
+                del bodies[name]
+                continue
+            if body.header.get("kind") == "prices":
+                for index, row in enumerate(body.rows):
+                    problems = _v3_row_problems(row, today)
+                    if problems:
+                        row_level.setdefault(index, []).extend(problems)
+            if not row_level:
+                continue
+            listed = [f"v3/{name}/{body.rows[i]['id']}: {row_level[i][0][1]}" for i in sorted(row_level)]
+            limit = max(V3_REPAIR_LIMIT[0], int(body.count * V3_REPAIR_LIMIT[1]))
+            if not repair:
+                report.fatal.extend(listed)
+                continue
+            if len(row_level) > limit:
+                report.fatal.append(f"v3/{name}: 異常のある店が多すぎます（{len(row_level)} / {body.count} 店、上限 {limit}）。"
+                                    f"変換の誤りとみなして v3 を公開しません。例: {' / '.join(listed[:3])}")
+                continue
+            rows = list(body.rows)
+            fixed: dict = {}
+            for index in sorted(row_level):
+                reason, message = row_level[index][0]
+                rows[index] = _v3_unknown_row(name, rows[index], reason, message)
+                fixed[rows[index]["id"]] = (reason, message)
+            payload = "".join(v3format.canonical_line(value) for value in [body.header, *rows]).encode("utf-8")
+            try:
+                repaired = v3format.rebuild(payload, name)
+            except v3format.FormatError as error:
+                report.fatal.append(f"v3/{name}: 店を外した本体を組み直せません（{error}）")
+                continue
+            again = lib_errors({name: repaired}, precedence).get(name, [])
+            if again:
+                report.fatal.append(f"v3/{name}: 店を外した後も検査に通りません: {' / '.join(again[:5])}")
+                continue
+            path = build / f"{name}.jsonl"
+            temp = path.with_name(path.name + ".tmp")
+            temp.write_bytes(repaired.payload)
+            temp.replace(path)
+            bodies[name] = repaired
+            report.repaired[name] = fixed
+            shown = "、".join(f"{key}（{reason}）" for key, (reason, _) in list(fixed.items())[:10])
+            report.warnings.append(f"v3/{name}: {len(fixed)} 店を今回は金額なしで配ります: {shown}")
+            report.warnings.extend(listed[:MAX_ISSUES])
+
+    # 前回の公開との比べ
+    for name in sorted(set(prev_files) - set(names)):
+        report.warnings.append(f"v3/{name}: build/v3 に無いので、manifest から外れて端末から消えます")
+    for name, body in sorted(bodies.items()):
+        priced = sum(1 for row in body.rows if row.get("status") == "priced") if body.header.get("kind") == "prices" else None
+        line = f"v3/{name}: {body.count} 行" + (f"（金額あり {priced}）" if priced is not None else "")
+        entry = prev_files.get(name)
+        if isinstance(entry, dict) and isinstance(entry.get("count"), int):
+            old = entry["count"]
+            line += f"、前回 {old} 行"
+            ratio, rows_lost = V3_COUNT_DROP
+            if body.count < old * ratio and old - body.count >= rows_lost:
+                report.fatal.append(f"v3/{name}: 行の数が急に減りました（{old} → {body.count}）。"
+                                    "変換の誤りとみなして v3 を公開しません（前回の v3 が残ります）")
+            elif body.count > old * 1.25 + 10:
+                report.warnings.append(f"v3/{name}: 行の数が大きく増えました（{old} → {body.count}）")
+            before = previous["body"](name) if priced is not None else None
+            if before is not None:
+                old_priced = sum(1 for row in before.rows if row.get("status") == "priced")
+                line += f"（金額あり {old_priced}）"
+                low, high = V3_PRICED_SWING
+                if old_priced >= 10 and (priced < old_priced * low or priced > old_priced * high + 10):
+                    report.warnings.append(f"v3/{name}: 金額のある店の数が大きく変わりました（{old_priced} → {priced}）")
+        report.summary.append(line)
+    return report
+
+
+def main_v3(reference: str, repair: bool, today_text: str | None) -> int:
+    try:
+        report = run_v3_validation(reference, _v3_today(today_text), repair=repair)
+    except (DataRejected, OSError, ValueError) as error:
+        print(f"::error::v3 のデータ検査を実行できません: {error}", flush=True)
+        return 1
+    for line in report.summary:
+        print(f"[data-check] {line}", flush=True)
+    for warning in report.warnings:
+        print(f"::warning::{warning}", flush=True)
+    for message in report.deferred:
+        print(f"::error::{message}", flush=True)
+    if report.fatal:
+        print(f"::error::v3 のデータ検査で {len(report.fatal)} 件の異常。v3 は公開せず、前回の v3 を残します。", flush=True)
+        for message in report.fatal[:MAX_ISSUES]:
+            print(f"::error::{message}", flush=True)
+        if len(report.fatal) > MAX_ISSUES:
+            print(f"... 以下 {len(report.fatal) - MAX_ISSUES} 件省略", flush=True)
+        return 1
+    print("[data-check] PASS: v3 の形・金額の範囲・期間の形・行の数を検査", flush=True)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate karaoke source and published data against a trusted git ref")
     parser.add_argument("--baseline", default="HEAD", help="trusted committed git ref, e.g. HEAD or origin/main")
-    parser.add_argument("--stage", choices=("sources", "full"), default="full")
+    parser.add_argument("--stage", choices=("sources", "full", "v3"), default="full",
+                        help="v3 は build/v3/*.jsonl（v3 の変換の出力）を確かめる。v2 の検査とは別に動く")
     parser.add_argument("--repair", action="store_true",
                         help="異常のあった店またはチェーンだけを外して残りを通す（人の確認を待たない運用）")
+    parser.add_argument("--today", default=None, help="v3: 日本時間の今日 YYYY-MM-DD（期間の検査に使う。省略時は今）")
     args = parser.parse_args()
+    if args.stage == "v3":
+        return main_v3(args.baseline, args.repair, args.today)
     global REPAIR
     REPAIR = args.repair
     load_quarantine()

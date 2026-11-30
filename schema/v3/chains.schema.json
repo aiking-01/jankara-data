@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "chains.schema.json",
+  "title": "店の一覧の行（kind が chains の本体の 2 行目から。SPEC.md 7 章）",
+  "description": "chains.json の店の記録と同じ欄（v2 の dist/chains.json.xz と同じ値）。publish_v3 はここにある欄だけを写す",
+  "type": "object",
+  "required": ["id", "chain", "name", "prefecture", "address", "hours", "lat", "lng", "url", "reserve"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "$ref": "defs.schema.json#/$defs/str_id" },
+    "chain": { "type": "string", "minLength": 1, "maxLength": 50 },
+    "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "prefecture": { "type": "string", "maxLength": 10 },
+    "address": { "type": "string", "maxLength": 500 },
+    "hours": { "type": "string", "maxLength": 500 },
+    "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+    "lng": { "type": "number", "minimum": -180, "maximum": 180 },
+    "url": { "type": "string", "maxLength": 500 },
+    "reserve": { "type": "string", "maxLength": 500 },
+    "modified": { "type": "string", "maxLength": 40 }
+  }
+}

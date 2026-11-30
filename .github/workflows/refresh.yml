@@ -41,6 +41,11 @@ jobs:
           python-version: '3.12'
           cache: pip
 
+      # v2 の変換（convert.mjs）と v3 の変換・検査（scripts/v3）は Node 22 で動かす（data-safety.yml と同じ）
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Install dependencies
         run: |
           python -m pip install -r requirements.txt
@@ -155,7 +160,8 @@ jobs:
         run: python scripts/update_cotedazur_prices.py
 
       # 元データを先に積み、最新の main の上で金額への変換、確認、圧縮をしてプッシュする。
-      # ocr.yml と同時に動いて main が先に進んでも、dist を作り直して再試行するので結果を失わない
+      # ocr.yml と同時に動いて main が先に進んでも、dist を作り直して再試行するので結果を失わない。
+      # v3（dist/v3）は v2 の公開の後に作る。v3 が失敗しても v2 は公開し、出力 v3（ok・partial・failed）で知らせる
       - name: Publish data
         id: publish
         continue-on-error: true
@@ -189,12 +195,16 @@ jobs:
           for outcome in "${{ steps.publish.outcome }}" "${{ steps.freshness.outcome }}"; do
             if [[ "$outcome" != "success" ]]; then failed=1; fi
           done
+          # v3 だけが失敗した回（v2 は公開できた）も知らせる。v3 は前回のまま配られ続ける
+          v3='${{ steps.publish.outputs.v3 }}'
+          if [[ "${{ steps.publish.outcome }}" == "success" && "$v3" != "ok" ]]; then failed=1; fi
           title='[Data CI] Refresh requires attention'
           current="$(gh issue list --state open --limit 100 --json number,title \
             --jq '.[] | select(.title=="[Data CI] Refresh requires attention") | .number' | head -n 1)"
           if [[ "$failed" == 1 ]]; then
-            body="$(printf 'Refreshの失敗・配信鮮度の異常を検出しました。\n\n実行ログ: %s\n\n個別ステップの結果と公開manifestを確認してください。古い正常データは残し、検査を無効化しないでください。\n' \
-              "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+            body="$(printf 'Refreshの失敗・配信鮮度の異常を検出しました。\n\n実行ログ: %s\n\npublish=%s / v3=%s / manifest=%s\n\n個別ステップの結果と公開manifestを確認してください。古い正常データは残し、検査を無効化しないでください。\n' \
+              "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              "${{ steps.publish.outcome }}" "${v3:-none}" "${{ steps.freshness.outcome }}")"
             if [[ -z "$current" ]]; then
               gh issue create --title "$title" --body "$body"
             else
@@ -206,7 +216,7 @@ jobs:
           fi
 
       - name: Fail run when a step failed
-        if: steps.publish.outcome == 'failure' || steps.freshness.outcome == 'failure' || steps.notification.outcome == 'failure'
+        if: steps.publish.outcome == 'failure' || steps.freshness.outcome == 'failure' || steps.notification.outcome == 'failure' || (steps.publish.outcome == 'success' && steps.publish.outputs.v3 != 'ok')
         run: |
-          echo "::error::Publishing or manifest validation failed. Published data remains protected."
+          echo "::error::Publishing, v3 publishing (v3=${{ steps.publish.outputs.v3 }}) or manifest validation failed. Published data remains protected."
           exit 1

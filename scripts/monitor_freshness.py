@@ -4,6 +4,7 @@
 金額が不変でも正常Refreshでmanifest.checked_atを更新する。
 OCRのkanは変更を検出したときだけ読み直すため鮮度閾値からは除外するが、
 ハッシュ・サイズの完全性確認は全ファイルに行う。
+v3（dist/v3）は、manifest と本体の完全性と、v2 が進んだのに v3 の rev が 24 時間以上進まないことを確かめる。
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import argparse
 import hashlib
 import lzma
 import json
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -113,6 +115,106 @@ def inspect(dist: Path, now: int, max_age_hours: float = 72) -> list[str]:
     return issues
 
 
+# ---- v3（dist/v3。schema/v3/SPEC.md 2 章）----
+# v2 の公開（manifest の checked_at）が進んだのに、v3 の rev（published_at）がこれより長く止まっていたら異常。
+# v3 は v2 の公開の後に作り、失敗しても v2 は公開する（push_data.sh）ので、v3 だけが黙って止まるのをここで見つける
+V3_STALL_HOURS = 24
+V3_REQUIRED = ("common", "chains", "jankara")
+V3_NAME = re.compile(r"^[a-z0-9_]{1,32}$")
+V3_MAX_SIZE = 32 << 20
+V3_MAX_XZ = 8 << 20
+
+
+def _int(value) -> bool:
+    return type(value) is int
+
+
+def _v3_payload(compressed: bytes, size: int) -> bytes:
+    """xz を解く。manifest の size より 1 バイトでも長くなれば止める（圧縮爆弾・複数ストリームを拒む）。"""
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    payload = decoder.decompress(compressed, max_length=size + 1)
+    if len(payload) > size or not decoder.eof or decoder.unused_data:
+        raise ValueError("xz の中身が manifest の size と合わないか、ストリームが 1 つではありません")
+    return payload
+
+
+def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> list[str]:
+    """dist/v3 の manifest と本体の完全性と、v3 が v2 より遅れていないかを確かめる。v3 がまだ無ければ何もしない。"""
+    folder = dist / "v3"
+    path = folder / "manifest.json"
+    if not path.exists():
+        print("v3: dist/v3/manifest.json はまだありません（v3 の公開前）")
+        return []
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"v3: manifest.json が読めません: {exc}"]
+    if not isinstance(manifest, dict) or manifest.get("format") != 3:
+        return ["v3: manifest.json の format が 3 ではありません"]
+    rev, published_at, files = manifest.get("rev"), manifest.get("published_at"), manifest.get("files")
+    if not _int(rev) or not _int(published_at) or rev < published_at or published_at <= 0 or published_at > now + 3600:
+        return ["v3: manifest.json の rev・published_at が不正（rev は published_at 以上、published_at は過去）"]
+    if manifest.get("requires") != [] or not isinstance(files, dict):
+        return ["v3: manifest.json の requires・files が不正"]
+    issues: list[str] = []
+    for name in V3_REQUIRED:
+        if name not in files:
+            issues.append(f"v3/{name}: 必須の項目が manifest にありません")
+    for name, entry in sorted(files.items()):
+        if not V3_NAME.match(name) or not isinstance(entry, dict):
+            issues.append(f"v3: 未対応の manifest の項目 {name!r}")
+            continue
+        seq, sha, size, xz, count, checked_at = (entry.get(key) for key in
+                                                 ("seq", "sha256", "size", "xz", "count", "checked_at"))
+        if not (_int(seq) and 0 < seq <= rev and isinstance(sha, str) and len(sha) == 64
+                and all(c in "0123456789abcdef" for c in sha) and _int(size) and 0 < size <= V3_MAX_SIZE
+                and _int(xz) and 0 < xz <= V3_MAX_XZ and _int(count) and count >= 1 and entry.get("schema") == 1
+                and isinstance(entry.get("fresh"), dict)):
+            issues.append(f"v3/{name}: manifest の項目が不正（seq・sha256・size・xz・count・schema・fresh）")
+            continue
+        if not _int(checked_at) or checked_at < 0 or checked_at > now + 3600:
+            issues.append(f"v3/{name}: checked_at が不正または未来")
+        file = folder / "f" / f"{name}.{seq}.jsonl.xz"
+        try:
+            if file.stat().st_size != xz:
+                issues.append(f"v3/{name}: {file.name} の大きさが manifest の xz と不一致")
+                continue
+            payload = _v3_payload(file.read_bytes(), size)
+        except (OSError, lzma.LZMAError, EOFError, ValueError) as exc:
+            issues.append(f"v3/{name}: {file.name} を読めません: {exc}")
+            continue
+        if len(payload) != size or hashlib.sha256(payload).hexdigest() != sha:
+            issues.append(f"v3/{name}: {file.name} の中身が manifest の size・sha256 と不一致")
+            continue
+        lines = payload.split(b"\n")
+        try:
+            header = json.loads(lines[0])
+        except ValueError:
+            header = None
+        if not isinstance(header, dict) or header.get("format") != 3 or header.get("name") != name \
+                or header.get("schema") != 1:
+            issues.append(f"v3/{name}: {file.name} の見出し行が名前と合いません")
+        elif lines[-1] != b"" or len(lines) - 2 != count:
+            issues.append(f"v3/{name}: {file.name} の行の数が manifest の count と不一致")
+        else:
+            shown = _utc(checked_at) if _int(checked_at) and checked_at > 0 else "-"
+            print(f"v3/{name}: seq={seq} / {count}行 / checked_at={shown}")
+    # v2 が進んだのに v3 が止まっていないか（v2 の料金の最新の確認日時と、v3 を最後に公開した時刻を比べる）
+    try:
+        v2 = json.loads((dist / "manifest.json").read_text(encoding="utf-8")).get("files", {})
+    except (OSError, ValueError, AttributeError):
+        v2 = {}
+    v2_latest = max((entry.get("checked_at") for name, entry in v2.items()
+                     if name in REFRESHED and isinstance(entry, dict) and _int(entry.get("checked_at"))
+                     and entry["checked_at"] <= now + 3600), default=0)
+    if v2_latest - published_at > stall_hours * 3600:
+        issues.append(f"v3: v2 は {_utc(v2_latest)} まで進んだのに、v3 の rev が {(v2_latest - published_at) / 3600:.1f} 時間"
+                      f"進んでいません（最後の v3 の公開 {_utc(published_at)}、上限 {stall_hours:g} 時間）")
+    else:
+        print(f"v3: rev={rev} / 公開 {_utc(published_at)} / {len(files)} 本")
+    return issues
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
@@ -120,7 +222,8 @@ def main() -> int:
     args = parser.parse_args()
     if not 0 < args.max_hours <= 24 * 30:
         parser.error("--max-hours must be between 0 and 720")
-    issues = inspect(args.dist, int(time.time()), args.max_hours)
+    now = int(time.time())
+    issues = inspect(args.dist, now, args.max_hours) + inspect_v3(args.dist, now)
     if issues:
         for issue in issues:
             print(f"::error::{issue}", flush=True)

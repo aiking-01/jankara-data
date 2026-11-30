@@ -44,6 +44,9 @@ RATE_LIMIT_BUDGET = 8 * 60
 RATE_LIMIT_WAIT = 60
 rate_limit_waited = 0
 ALERT_WORDS = re.compile("特別料金|年末年始|お盆|GW|ゴールデンウィーク|繁忙|特定日")
+# 特別料金の期間を言う文に続けて書かれる「N 月 M 日以降は通常料金です」も残す（v3 の変換が期間を読む）
+RESUME_SENTENCE = re.compile(r"\d{1,2}月\d{1,2}日.*通常料金")
+ALERT_TEXT_LIMIT = 300
 # 料金比較に関わる項目。ここが変わったら「料金変更」とみなす
 PRICE_KEYS = ("regular", "solo", "period_tables")
 
@@ -247,6 +250,23 @@ def parse_period_tabs(soup, today: date) -> list[dict] | None:
     return spans
 
 
+def alert_sentences(section) -> list[str]:
+    """料金表の外に書かれた特別料金の告知の文（「12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。」など）。
+
+    alerts は語だけで、期間の日付が残らない。v3 の変換（scripts/v3/jankara.mjs）が日付を読めるよう、原文を残す。
+    ALERT_WORDS を含む文と、日付つきの「通常料金」の文を、出てきた順に重複なく返す。
+    """
+    sentences: list[str] = []
+    for text in section.stripped_strings:
+        for sentence in re.split(r"(?<=。)", clean(text)):
+            sentence = sentence.strip()
+            if not sentence or len(sentence) > ALERT_TEXT_LIMIT or sentence in sentences:
+                continue
+            if ALERT_WORDS.search(sentence) or RESUME_SENTENCE.search(sentence):
+                sentences.append(sentence)
+    return sentences
+
+
 def parse_shop(number: int, html: str, today: date | None = None) -> dict:
     today = today or jst_today()
     soup = BeautifulSoup(html, "html.parser")
@@ -302,11 +322,13 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
 
     # 料金表の外に書かれた特別料金の告知を拾う（表は解析済みなので取り除く）
     alerts = []
+    alert_texts: list[str] = []
     section = soup.find(id="price")
     if section:
         for tag in section.find_all(["style", "script", "table"]):
             tag.decompose()
         alerts = sorted(set(ALERT_WORDS.findall(section.get_text())))
+        alert_texts = alert_sentences(section)
 
     return {
         "id": number,
@@ -319,6 +341,8 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
         "lat": lat,
         "lng": lng,
         "alerts": alerts,
+        # alerts の語を含む告知の原文（期間の日付は v3 の変換が読む）。配信 v2 では外す
+        "alert_texts": alert_texts,
         "regular": regular,
         "solo": solo,
         # 期間ごとの料金タブ（「12/3まで」「12/4〜12/17」など）。タブのない店は None。

@@ -1,0 +1,82 @@
+{
+  "files": {
+    "bigecho": {
+      "checked_at": 1796001911,
+      "count": 2,
+      "fresh": {
+        "be-example2": 10800
+      },
+      "schema": 1,
+      "seq": 1796012345,
+      "sha256": "f2054b3ed30608f4de61a1c6bf625eaf8cdd4d0e6fae1000e2bcfb578905352f",
+      "size": 1965,
+      "xz": 836
+    },
+    "chains": {
+      "checked_at": 1795912317,
+      "count": 5,
+      "fresh": {},
+      "schema": 1,
+      "seq": 1795912400,
+      "sha256": "ab8071ec7f48c804ec0c44fc3b0d8c1b70ca2e79f76b2f1ea3b24a41141a1108",
+      "size": 1354,
+      "xz": 444
+    },
+    "common": {
+      "checked_at": 1795990000,
+      "count": 9,
+      "fresh": {},
+      "schema": 1,
+      "seq": 1795990000,
+      "sha256": "a495a78e45e14db053e90deb184dbb37dc9a8aeceb90985f906f531e79554ab9",
+      "size": 3313,
+      "xz": 1108
+    },
+    "cotedazur": {
+      "checked_at": 1796004683,
+      "count": 1,
+      "fresh": {},
+      "schema": 1,
+      "seq": 1796012345,
+      "sha256": "eb3d19b856f39b847a311c7fc79b5a14984ec36d94c1e5f8da795c898fa733dc",
+      "size": 2557,
+      "xz": 728
+    },
+    "jankara": {
+      "checked_at": 1796001566,
+      "count": 2,
+      "fresh": {
+        "9999": 86400
+      },
+      "schema": 1,
+      "seq": 1796012345,
+      "sha256": "bcf84fe666c7dc3544ef8a4558bd2cd1095d17dfc17ed0192cfb1bde8da21fc7",
+      "size": 5189,
+      "xz": 1200
+    },
+    "kan": {
+      "checked_at": 1795980000,
+      "count": 1,
+      "fresh": {},
+      "schema": 1,
+      "seq": 1796012345,
+      "sha256": "7bf30fdd9314b37134385c8f71814c61f4d7f63e929b7271e0849e05d76d12a6",
+      "size": 2891,
+      "xz": 632
+    },
+    "maneki": {
+      "checked_at": 1796003000,
+      "count": 1,
+      "fresh": {},
+      "schema": 1,
+      "seq": 1796012345,
+      "sha256": "d008dbd124167cc83f4c0e53c8189f957ce37e5d5b5e31e7c0c2dba102f36aa9",
+      "size": 2677,
+      "xz": 848
+    }
+  },
+  "format": 3,
+  "published_at": 1796012345,
+  "requires": [],
+  "rev": 1796012345
+}

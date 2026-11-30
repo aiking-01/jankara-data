@@ -1,0 +1,534 @@
+// メガビッグの v3 変換（D3f）。ほかの 3 チェーン（joyjoy・joysound・utahiro）が使う共通の部品もここから出す。
+// 仕様は schema/v3/SPEC.md。実装の正は jankara/docs/report/06-integrated-design.md。
+//
+// 読むもの: source/megabig_prices.json（update_megabig.py の記録）。v2 の scripts/web/megabig.js の部品（表の読み取りと期間告知の語）は
+// import するだけで、変えない（v2 の出力を変えないため）。書くもの: build/v3/megabig.jsonl だけ。
+//
+// v2 との違い:
+// - 期間の告知（年末年始・「11月30日～は年末年始料金」など）で店ごと外さない。日付が読めて、表を期間の前に取ったなら、
+//   期間を { table: "?" } にして、期間の外は通常の表（R4(b) は採らない）。
+// - 期間の中で取った表は、期間の表か通常の表か分からないので店を unknown（period_no_table）。日付が読めなければ period_undatable。
+// - 日付のない常時の注意書き（「場合がございます」型）は、期間の告知にせず注記。ただし金額に関わる語（料金が異なる など）なら
+//   範囲が決まらないので店を unknown（notice_unclear）。
+// - v2 が読めずに外したプランは、黙って落とさず、金額のセルを "?" にしたプランとして残す（落とすと、ほかのプランを誤って
+//   「最安」と言いうる）。窓が読めないものだけ、注記にして数を報告する。
+// - 列がすべて「－」の日は null（公式に提供なし）。読めない日・決められない日は "?"。
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { convertMegabig, noticeWindows, parseMegabigHours } from '../web/megabig.js';
+import { dayLabels, parseDays, parseTimeRange } from '../web/bigecho.js';
+import {
+  CUSTOMERS, WEEK, addDays, categoryOf, clockToMinutes, completeRows, dayNumber, dedupeTables, fromDayNumber, jstDate,
+  minutesToClock, parseLastEntry, parseWindow, presentCustomers, rowsFromV2, validateRow, writeLines,
+} from './lib.mjs';
+
+export const NAME = 'megabig';
+export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+const soft = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+const norm = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
+const cut = (text, n = 200) => (text.length > n ? `${text.slice(0, n - 1)}…` : text);
+
+// ---- 行の作り方（共通） ----
+
+// 金額を出せない店の行。detail は変換の内部の理由（画面に出さない）
+export function unknownRow(id, reason, extra = {}) {
+  const row = { id, status: 'unknown', reason };
+  if (extra.detail) row.detail = cut(String(extra.detail), 200);
+  for (const key of ['price_hint', 'hours']) if (extra[key]) row[key] = extra[key];
+  for (const key of ['notes', 'notices']) if (extra[key]?.length) row[key] = extra[key];
+  return row;
+}
+
+// 検査に通らない行は、その店だけ conversion_error の unknown にする（本体全体を書けなくしない）
+export function finalizeRow(row, { name, precedence } = {}) {
+  const errors = validateRow(row, { name, idType: 'str', precedence });
+  if (!errors.length) return row;
+  return unknownRow(row.id, 'conversion_error', { detail: `${errors.length} 件: ${errors[0]}`, notes: row.notes, notices: row.notices });
+}
+
+// ---- 告知の分類 ----
+
+// 期間で料金が変わる告知の語（scripts/web/megabig.js の PERIOD_SOURCE と同じ）
+const PERIOD_SOURCE = '年末年始|年末|年始|正月|大晦日|元日|元旦|三が日|お盆|夏季|冬季|夏期|冬期|春休み|夏休み|冬休み|GW|ゴールデンウィーク|シルバーウィーク|連休|繁忙期|特別料金|特別期間|期間限定|期間中|期間料金|期間の料金|料金改定|価格改定|改定|値上げ|値下げ|新料金|表示料金|料金変更|クリスマス|特定日|特別日|料金が異な|料金は異な|異なる料金';
+const PERIOD_WORDS = new RegExp(PERIOD_SOURCE);
+const SEASONS = /年末年始|年末|年始|正月|大晦日|元日|元旦|三が日|お盆|夏季|冬季|夏期|冬期|春休み|夏休み|冬休み|GW|ゴールデンウィーク|シルバーウィーク|連休|繁忙期|クリスマス/g;
+const SENTENCE_END = /[。！!？?※＜＞<>\n]/;
+const TAX_EXCLUDED = /税別|税抜|外税|\+税/;
+const PRICE_WORD = /料金|価格|金額|値段|値上|値下|\d円/;
+const CHANGE_WORD = /変更|改定|変わ|異な|導入|実施|変動|適用|値上|値下/;
+const HOURS_WORD = /営業時間|オープン時間|開店時間|閉店時間|OPEN|開店|閉店|休業|臨時休/;
+const HEDGE = /場合がござい|場合があり|ことがあり|可能性|ご了承/;
+const POINTER = /こちら|詳細|詳しくは/;
+const REASON_ORDER = ['tax_excluded', 'period_undatable', 'period_no_table', 'notice_unclear'];
+
+const isMoneySentence = (s) => PERIOD_WORDS.test(s) || (PRICE_WORD.test(s) && CHANGE_WORD.test(s));
+const isHoursSentence = (s) => HOURS_WORD.test(s) && /変更|なります|変わ|短縮|延長|休業|のみ|いたします|します|です/.test(s);
+
+// 告知の文章（複数）を読んで、期間・営業時間の変更・注記・店を unknown にする理由に分ける。
+// blocks: 文章の配列（1 つに複数の文があってよい）。today: 'YYYY-MM-DD'（変換する日、日本時間）。
+// captured: 表を取った日（日本時間の 'YYYY-MM-DD'）。null なら分からないので、期間があれば期間の中で取ったとみなす。
+// 戻り値: {
+//   periods: [{from, to, label}]   料金が変わる期間（表は "?"）。to が null は終わりなし。重なりは 1 つにまとめる
+//   hours: [{from, to, text}]      営業時間の変更の告知（to が null は終わりなし）
+//   notices: [{text, from, to}]    読めた告知の原文と期間（表示用）
+//   notes: [文]                    日付のない注意書き（注記）
+//   reason, detail                 店を unknown にする理由（無ければ null）。優先: tax_excluded > period_undatable > period_no_table > notice_unclear
+//   covered: Set<文>               期間・営業時間の変更として読み取った文（v2 の変換に渡す前に取り除く用）
+// }
+export function analyzeNotices(blocks, { today, captured = null } = {}) {
+  const todayNum = dayNumber(today);
+  const capNum = captured ? dayNumber(captured) : null;
+  const result = { periods: [], hours: [], notices: [], notes: [], reason: null, detail: null, covered: new Set() };
+  const fails = [];
+  const fail = (reason, detail) => fails.push({ reason, detail: cut(soft(detail), 120) });
+  const seen = new Set();
+  const dateOf = (n) => (Number.isFinite(n) ? fromDayNumber(n) : null);
+  const periods = [];
+
+  for (const raw of blocks) {
+    const text = soft(raw);
+    if (!text) continue;
+    if (TAX_EXCLUDED.test(text)) fail('tax_excluded', text);
+    const datedMoney = [];
+    const pointers = [];
+    for (const piece of text.split(SENTENCE_END)) {
+      const sentence = piece.trim().replace(/^[・･•●\s]+/, '');
+      if (!sentence || seen.has(sentence)) continue;
+      const hours = isHoursSentence(sentence);
+      // 営業時間の変更の文の「期間中」は料金の語ではない。料金・価格・金額の語があるときだけ料金の告知としても読む
+      const money = hours ? /料金|価格|金額/.test(sentence) && isMoneySentence(sentence) : isMoneySentence(sentence);
+      if (!money && !hours) {
+        // 料金や営業時間そのものではないが、プランの有無に関わる日付のない注意書き（「混雑時、フリータイムは制限される場合がございます」）は注記
+        if (HEDGE.test(sentence) && /フリータイム|パック|プラン|料金|営業/.test(sentence) && !seen.has(sentence)) {
+          seen.add(sentence);
+          result.notes.push(cut(sentence, 500));
+        }
+        continue;
+      }
+      seen.add(sentence);
+      const windows = noticeWindows(sentence, todayNum);
+      if (!windows.length) {
+        if (money && POINTER.test(sentence)) pointers.push(sentence);
+        else if (money && PRICE_WORD.test(sentence)) fail('notice_unclear', sentence);
+        else if (HEDGE.test(sentence)) result.notes.push(cut(sentence, 500));
+        continue;
+      }
+      result.covered.add(sentence);
+      if (money) datedMoney.push(sentence);
+      for (const window of windows) {
+        if (!Array.isArray(window) || window[0] === -Infinity) {
+          // 日付が読めない、または「X まで」だけ（表示中の料金の期限か期間料金の終わりか分からない）
+          if (money) fail('period_undatable', sentence);
+          else result.notes.push(cut(sentence, 500));
+          continue;
+        }
+        const [from, to] = window;
+        const past = to !== Infinity && to < todayNum;
+        if (money) {
+          const inside = capNum === null || (capNum >= from && capNum <= to);
+          if (inside) fail('period_no_table', sentence);
+          else if (capNum > to) continue; // 期間が終わった後に取った表。告知は古い文章
+          else if (!past) {
+            periods.push({ from, to, label: cut(sentence, 80) });
+            result.notices.push({ text: cut(sentence, 500), from: dateOf(from), to: dateOf(to) });
+          }
+        }
+        if (hours && !past) {
+          result.hours.push({ from, to, text: cut(sentence, 500) });
+          if (!money) result.notices.push({ text: cut(sentence, 500), from: dateOf(from), to: dateOf(to) });
+        }
+      }
+    }
+    // 「＜年末年始特別料金はこちら＞」のようなリンクの文は、同じ文章に日付つきの同じ時期の告知があれば、その告知が表す。
+    const covered = new Set(datedMoney.flatMap((sentence) => sentence.match(SEASONS) ?? []));
+    for (const pointer of pointers) {
+      const words = pointer.match(SEASONS) ?? [];
+      if (datedMoney.length && words.every((word) => covered.has(word))) result.covered.add(pointer);
+      else fail('notice_unclear', pointer);
+    }
+  }
+
+  periods.sort((a, b) => a.from - b.from || a.to - b.to);
+  const merged = [];
+  for (const period of periods) {
+    const last = merged.at(-1);
+    if (last && period.from <= last.to + 1) last.to = Math.max(last.to, period.to);
+    else merged.push({ ...period });
+  }
+  result.periods = merged.map((p) => ({ from: dateOf(p.from), to: dateOf(p.to), label: p.label }));
+  result.hours = result.hours.map((h) => ({ from: dateOf(h.from), to: dateOf(h.to), text: h.text }));
+  const first = REASON_ORDER.map((reason) => fails.find((f) => f.reason === reason)).find(Boolean);
+  if (first) {
+    result.reason = first.reason;
+    result.detail = first.detail;
+  }
+  return result;
+}
+
+// 期間 [{from, to, label}] → schedule の periods（table は "?"）
+export function periodsToSchedule(periods, tableOf = '?') {
+  return periods.map((p) => ({
+    from: p.from, to: p.to, table: tableOf, label: p.label, ...(tableOf === '?' ? { reason: 'period_unknown' } : {}),
+  }));
+}
+
+// 文から、告知として読み取った部分だけを取り除く（v2 の変換に、v3 が別に扱う告知を見せないため）
+export function stripSentences(text, covered) {
+  let out = soft(text);
+  for (const sentence of covered) {
+    const key = sentence.trim();
+    if (!key) continue;
+    out = out.split(key).join('');
+  }
+  return out;
+}
+
+// 営業時間の変更の告知 → hours.overrides（to が null のものは、エンジンの先読み（60 日）より長い 400 日にする）
+export function overridesFromEvents(events, hoursOf) {
+  const items = events.map((event) => ({
+    from: event.from,
+    to: event.to ?? addDays(event.from, 400),
+    hours: hoursOf(event),
+    label: cut(event.text, 80),
+  }));
+  items.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const out = [];
+  for (const item of items) {
+    const last = out.at(-1);
+    if (last && last.to >= item.from) {
+      // 重なる告知は、どの時間か決められない
+      last.to = item.to > last.to ? item.to : last.to;
+      last.hours = '?';
+      last.label = cut(`${last.label} / ${item.label}`, 200);
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+// ---- v2 の表 → v3 の表 ----
+
+const pair = (open, close) => {
+  if (!Number.isInteger(open) || !Number.isInteger(close) || close <= open || close - open > 1440 || close > 2880) return '?';
+  return [minutesToClock(open), minutesToClock(close)];
+};
+
+// v2 の week（{月:[開,閉],…,日祝,祝前}、分）→ v3 の hours.week。祝日・祝前日は、公式の文に書いてあるときだけ書く
+export function weekFromV2(week, text) {
+  const t = norm(text);
+  const hasHol = /祝(?!前)/.test(t.replace(/祝前日?/g, '前'));
+  const hasPre = /祝前/.test(t);
+  const keys = { 月: 'mon', 火: 'tue', 水: 'wed', 木: 'thu', 金: 'fri', 土: 'sat', 日: 'sun' };
+  const out = {};
+  for (const [kanji, key] of Object.entries(keys)) out[key] = week?.[kanji] ? pair(...week[kanji]) : '?';
+  if (hasHol && week?.日祝) out.hol = pair(...week.日祝);
+  if (hasPre && week?.祝前) out.pre_hol = pair(...week.祝前);
+  return out;
+}
+
+const drinkFields = (plan, customers) => {
+  const out = {};
+  const base = plan.drink ?? '';
+  const forMap = {};
+  for (const customer of ['学生会員', '学生']) if (plan.student_drink && customers.includes(customer)) forMap[customer] = plan.student_drink;
+  if (plan.senior_drink && customers.includes('シニア')) forMap['シニア'] = plan.senior_drink;
+  if (base) out.drink = base;
+  if (Object.keys(forMap).length) out.drink_for = forMap;
+  const needs = customers.filter((customer) => (forMap[customer] ?? base) === '1ドリンク別');
+  if (needs.length) {
+    const text = needs.length === customers.length
+      ? '1ドリンク別（ワンドリンクの注文が必要）'
+      : `${needs.join('・')}は1ドリンク別（ワンドリンクの注文が必要）`;
+    out.order_requirements = [{ code: 'one_drink', text }];
+  }
+  return out;
+};
+
+// 金額のセルがすべて "?" で、窓だけ分かるプラン。読めずに外したプランが、ほかのプランを「最安」にしないための印
+export function placeholderPlan(name, window, customers) {
+  return {
+    kind: 'free', name: cut(name, 200), category: categoryOf(name, 'free'), window,
+    rows: [{ label: '全日', days: [...WEEK], prices: customers.map(() => '?') }],
+  };
+}
+
+// 時間帯の端の位置（OPEN は最初、CLOSE は最後）
+const edgePos = (edge) => (edge === 'OPEN' ? -1 : edge === 'CLOSE' ? 1e6 : clockToMinutes(edge));
+const sameWindow = (a, b) => a.from === b.from && a.to === b.to;
+const rowKey = (row) => row.days.join('+');
+const isEmptyRow = (row) => row.__empty === true;
+const stripRow = ({ __empty, ...row }) => row;
+
+// 単位料金のプラン（窓が違ってよい）を、重ならない時間帯 bands と、時間帯ごとの単位料金のプランにする。
+// 窓が重ならなければそのまま。重なるとき（平日は 11:00～18:00、土日祝は 10:00～18:00 など）は、窓の端で時間帯を区切り、
+// 時間帯ごとに、その時間帯を含む窓の行（曜日区分の行）を合わせる。行の区分けが違う、同じ区分に別の金額がある、は error
+function slotBands(slots) {
+  const windows = [];
+  for (const slot of slots) if (!windows.some((w) => sameWindow(w, slot.window))) windows.push(slot.window);
+  windows.sort((a, b) => edgePos(a.from) - edgePos(b.from));
+  const overlapping = windows.some((w, i) => i > 0 && edgePos(windows[i - 1].to) > edgePos(w.from));
+  if (!overlapping) {
+    return {
+      bands: windows,
+      plans: slots.map((slot) => ({ ...slot.plan, band: windows.findIndex((w) => sameWindow(w, slot.window)), rows: slot.rows.map(stripRow) })),
+    };
+  }
+  const points = [...new Set(windows.flatMap((w) => [w.from, w.to]))].sort((a, b) => edgePos(a) - edgePos(b));
+  const bands = [];
+  const plans = [];
+  for (let i = 0; i + 1 < points.length; i += 1) {
+    const [from, to] = [points[i], points[i + 1]];
+    const covering = slots.filter((slot) => edgePos(slot.window.from) <= edgePos(from) && edgePos(to) <= edgePos(slot.window.to));
+    if (!covering.length) continue;
+    const keys = new Set(covering.map((slot) => slot.rows.map(rowKey).sort().join('|')));
+    if (keys.size !== 1) return { error: 'band-rows' };
+    const merged = [];
+    for (const row of covering[0].rows) {
+      const candidates = covering.map((slot) => slot.rows.find((r) => rowKey(r) === rowKey(row)));
+      const real = candidates.filter((r) => !isEmptyRow(r));
+      const values = new Set(real.map((r) => JSON.stringify(r.prices)));
+      if (values.size > 1) return { error: 'band-conflict' };
+      merged.push(stripRow(real[0] ?? candidates[0]));
+    }
+    const drinks = new Set(covering.map((slot) => JSON.stringify(slot.plan)));
+    if (drinks.size > 1) return { error: 'band-drink' };
+    bands.push({ from, to });
+    plans.push({ ...covering[0].plan, band: bands.length - 1, rows: merged });
+  }
+  return { bands, plans };
+}
+
+// v2 の regular（[{band: '30分'|'フリータイム', plans:[{name, hours, last_entry, drink, days:[{day, prices}]}]}]）から v3 の表を 1 つ作る。
+// emptyAs(plan, row): 金額のない日（v2 の空の行）を null（公式に提供なし）にするか "?" にするか。既定は "?"。
+// extraPlans: 先に作った別のプラン（placeholderPlan）。戻り値 { table } か { error }
+export function tableFromV2(groups, { emptyAs = () => '?', extraPlans = [] } = {}) {
+  const v2plans = groups.flatMap((group) => group.plans.map((plan) => ({ plan, slot: group.band === '30分' })));
+  const customers = presentCustomers(v2plans.flatMap(({ plan }) => plan.days));
+  if (!customers.length) return { error: 'no-customers' };
+  const slots = [];
+  const fixed = [];
+  for (const { plan, slot } of v2plans) {
+    const window = parseWindow(plan.hours);
+    if (!window) return { error: `window: ${plan.hours}` };
+    const base = rowsFromV2(plan.days, customers);
+    if (!base) return { error: `days: ${plan.days.map((row) => row.day).join('/')}` };
+    base.forEach((row, i) => {
+      if (!Object.keys(plan.days[i].prices ?? {}).length) {
+        row.prices = customers.map(() => emptyAs(plan, plan.days[i]));
+        row.__empty = true;
+      }
+    });
+    const rows = completeRows(base, '?').map((row) => (row.__empty === undefined && row.label === '（表に記載なし）' ? { ...row, __empty: true } : row));
+    const common = { name: cut(plan.name, 200), ...drinkFields(plan, customers) };
+    if (slot) {
+      slots.push({ window, rows, plan: { kind: 'unit', ...common, category: 'slot', unit: 30 } });
+      continue;
+    }
+    const lastEntry = parseLastEntry(plan.last_entry ?? '', window);
+    const entry = lastEntry === undefined ? { last_entry: '?' } : lastEntry === null ? {} : { last_entry: lastEntry };
+    const pack = /(\d+)時間パック/.exec(norm(plan.name));
+    fixed.push(pack
+      ? { kind: 'pack', ...common, category: categoryOf(plan.name, 'free'), window, minutes: Number(pack[1]) * 60, rows: rows.map(stripRow), ...entry }
+      : { kind: 'free', ...common, category: categoryOf(plan.name, 'free'), window, rows: rows.map(stripRow), ...entry });
+  }
+  const unit = slotBands(slots);
+  if (unit.error) return { error: unit.error };
+  return {
+    table: { customers, bands: unit.bands, plans: [...unit.plans, ...fixed, ...extraPlans.map((make) => make(customers))] },
+  };
+}
+
+// ---- メガビッグ ----
+
+const LAST_ENTRY = /最終受付(?:時間)?(?:は)?:?\(?(\d{1,2})(?::(\d{2})|時(?:(\d{1,2})分)?)\)?(?:まで)?/g;
+const RECEPTION = /受付時間:?\(?(OPEN|\d{1,2}:\d{2})[-~〜～](CLOSE|\d{1,2}:\d{2})\)?/gi;
+const PRICE_FILE = /\.(?:pdf|png|jpe?g|gif|webp|svg)(?:[?#].*)?$/i;
+
+// 時間帯の欄から、プラン名と窓を読む（v2 の splitTime と同じ分け方）
+function timeInfo(time, title = '') {
+  const text = norm(time);
+  const withoutEntry = text.replace(LAST_ENTRY, '').replace(RECEPTION, '').replace(/\(\)/g, '');
+  const lead = /^(.*?)(?=OPEN|\d{1,2}:\d{2}|\d{1,2}時(?!間)|$)/i.exec(withoutEntry)[1];
+  const name = lead.replace(/[(【[]+$/, '');
+  const range = parseTimeRange(withoutEntry.slice(lead.length));
+  const window = range ? parseWindow(`${range.start}~${range.end}`) : null;
+  return { label: name || norm(title) || text, name: name || norm(title) || text, window };
+}
+
+// 列がすべて「-」の曜日の表記（公式に提供なし）。表の列から読む
+function dashDays(section, dayLabelsOf) {
+  const out = new Set();
+  const rows = (section.rows ?? []).map((row) => row.slice(1).map((cell) => norm(cell)));
+  const labels = dayLabelsOf(section);
+  if (!labels) return out;
+  labels.forEach((label, index) => {
+    if (rows.length && rows.every((row) => /^[-‐‑‒–—―−ー]$/.test(row[index] ?? ''))) out.add(label);
+  });
+  return out;
+}
+
+const MB_DEFAULT_PRECEDENCE = undefined; // 優先はチェーンの規則（D2）で決まる。ここでは既定（祝日 > 曜日）のまま検査する
+
+// 1 店の行を作る。shop は source/megabig_prices.json の 1 店、today は 'YYYY-MM-DD'
+export function megabigRow(id, shop, { today }) {
+  const bad = (reason, detail, extra) => unknownRow(id, reason, { detail, ...extra });
+  if (!shop || typeof shop !== 'object') return bad('not_collected', 'record');
+  if (shop.missing) return bad('unreadable', `missing: ${shop.missing}`);
+  if (shop.unread_tables) return bad('unreadable', 'unread-table');
+  const skipped = shop.skipped ?? [];
+  if (skipped.some((item) => item.reason === 'price-cell' || item.reason === 'shape')) return bad('unreadable', 'unread-table');
+  if ((shop.links ?? []).some((href) => PRICE_FILE.test(String(href)))) return bad('notice_unclear', 'price-link');
+  const sections = shop.sections ?? [];
+  const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
+
+  // 告知を読む。v2 と同じ場所（表の外の文・捨てた表・時間帯の欄・備考・見出し・表の見出しと行の名前）と、営業時間の文
+  const blocks = [
+    ...(shop.notices ?? []), ...sections.map((s) => s.heading ?? ''),
+    ...skipped.flatMap((item) => [item.time, item.title, item.note]),
+    ...sections.flatMap((s) => [s.time, s.note, ...(s.header ?? []), ...(s.rows ?? []).map((row) => row?.[0])]),
+  ];
+  const analysis = analyzeNotices([...blocks, shop.hours ?? ''], { today, captured });
+  if (analysis.reason) return bad(analysis.reason, analysis.detail, { notices: analysis.notices, notes: analysis.notes });
+
+  // v2 の変換に渡す。v3 が期間として扱った文は取り除く（v2 は期間の告知があると店ごと外すため）
+  const clean = (text) => stripSentences(text, analysis.covered);
+  const options = {
+    today,
+    notices: (shop.notices ?? []).map(clean),
+    links: shop.links ?? [],
+    skipped: skipped.map((item) => ({ ...item, time: clean(item.time), title: clean(item.title), note: clean(item.note) })),
+    missing: shop.missing,
+    unread_tables: shop.unread_tables,
+  };
+  const cleanSections = sections.map((s) => ({ ...s, heading: clean(s.heading), time: clean(s.time), note: clean(s.note) }));
+  const hoursText = clean(shop.hours ?? '');
+  const result = convertMegabig(cleanSections, hoursText, options);
+  if (result.reason) {
+    const reason = /^period-notice$/.test(result.reason) ? 'notice_unclear' : 'unreadable';
+    return bad(reason, `v2: ${result.reason}`, { notices: analysis.notices, notes: analysis.notes });
+  }
+
+  // 読めずに外したプランを、金額が "?" のプランとして残す。窓が読めないものは注記にする
+  const infos = [
+    ...sections.map((s) => ({ ...timeInfo(s.time, s.header?.[0]), section: s })),
+    ...skipped.map((item) => ({ ...timeInfo(item.time, item.title), section: null })),
+  ];
+  const extraPlans = [];
+  const notes = [...analysis.notes];
+  for (const item of result.dropped ?? []) {
+    if (item.partial) continue;
+    const info = infos.find((candidate) => candidate.label === item.plan);
+    if (info?.window) {
+      extraPlans.push((customers) => placeholderPlan(info.name, info.window, customers));
+      notes.push(`「${cut(info.name, 40)}」は公式の表を読み取れないため、金額を表示していません`);
+    } else {
+      notes.push(`「${cut(item.plan, 40)}」は公式の表を読み取れないため、金額を表示していません`);
+    }
+  }
+
+  // 公式に「-」の列は提供なし（null）。それ以外の空の行（1 人の料金が決まらない日、表に載っていない曜日）は "?"
+  const dashes = new Map();
+  for (const info of infos) {
+    if (!info.section) continue;
+    const slot = /30分/.test(norm(info.section.header?.[0]));
+    const key = `${slot ? '30分' : info.name}|${info.window?.from}|${info.window?.to}`;
+    const set = dashDays(info.section, dayLabelsOfSection);
+    if (set.size) dashes.set(key, set);
+  }
+  const emptyAs = (plan, row) => {
+    const window = parseWindow(plan.hours);
+    const labels = dashes.get(`${plan.name}|${window?.from}|${window?.to}`);
+    return labels?.has(row.day) ? null : '?';
+  };
+
+  const regular = tableFromV2(result.regular, { emptyAs, extraPlans });
+  if (regular.error) return bad('conversion_error', regular.error, { notices: analysis.notices, notes });
+  const tables = [regular.table];
+  let soloIndex = null;
+  if (result.solo?.length) {
+    const soloPlans = new Map(result.solo.flatMap((group) => group.plans.map((p) => [`${group.band}|${p.name}|${p.hours}`, p])));
+    const merged = result.regular.map((group) => ({
+      ...group, plans: group.plans.map((p) => soloPlans.get(`${group.band}|${p.name}|${p.hours}`) ?? p),
+    }));
+    const solo = tableFromV2(merged, { emptyAs: () => '?', extraPlans });
+    if (solo.error) return bad('conversion_error', `solo: ${solo.error}`, { notices: analysis.notices, notes });
+    tables.push(solo.table);
+  }
+  const { tables: unique, index } = dedupeTables(tables);
+  const periods = periodsToSchedule(analysis.periods);
+  const schedule = { regular: { base: index[0], periods } };
+  if (index.length > 1 && index[1] !== index[0]) {
+    soloIndex = index[1];
+    schedule.solo = { base: soloIndex, periods: periodsToSchedule(analysis.periods) };
+  }
+
+  const row = { id, status: 'priced', tables: unique, schedule };
+  const week = weekFromV2(result.week, shop.hours);
+  const hours = { text: cut(soft(shop.hours ?? ''), 2000), week };
+  if (analysis.hours.length) {
+    hours.overrides = overridesFromEvents(analysis.hours, () => '?');
+  }
+  if (soft(shop.hours ?? '')) row.hours = hours;
+  if (analysis.notices.length) row.notices = analysis.notices;
+  if (notes.length) row.notes = [...new Set(notes)].slice(0, 32);
+  return finalizeRow(row, { name: NAME, precedence: MB_DEFAULT_PRECEDENCE });
+}
+
+// v2 の dayLabels と同じ列の読み方（scripts/web/bigecho.js の parseDays・dayLabels）
+function dayLabelsOfSection(section) {
+  const columns = (section.header ?? []).slice(1).map((label) => parseDays(label));
+  if (!columns.length || columns.some((days) => !days)) return null;
+  const mapped = dayLabels(columns);
+  return mapped ? mapped.labels : null;
+}
+
+// ---- 全店 ----
+
+// records: source/megabig_prices.json の shops。ids: chains.json のメガビッグの店の id（元データに無い店は not_collected）
+export function megabigRows(records, { today, ids = [] } = {}) {
+  const rows = [];
+  const all = new Set([...Object.keys(records ?? {}), ...ids]);
+  for (const id of all) {
+    let row;
+    try {
+      row = records?.[id] ? megabigRow(id, records[id], { today }) : unknownRow(id, 'not_collected', { detail: 'source にありません' });
+    } catch (error) {
+      row = unknownRow(id, 'conversion_error', { detail: `例外: ${error?.message ?? error}` });
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+export function registryIds(chain, root = ROOT) {
+  const registry = JSON.parse(readFileSync(join(root, 'chains.json'), 'utf8'));
+  const shops = Array.isArray(registry.shops) ? registry.shops : Object.values(registry.shops);
+  return shops.filter((shop) => shop.chain === chain).map((shop) => shop.id);
+}
+
+export function todayJst(env = process.env, now = Date.now()) {
+  const given = env.CONVERT_TODAY;
+  if (given && /^\d{4}-\d{2}-\d{2}$/.test(given)) return given;
+  return jstDate(Math.floor(now / 1000));
+}
+
+// build/v3/megabig.jsonl を書く
+export function run({ root = ROOT, today = todayJst(), out = join(root, 'build', 'v3', `${NAME}.jsonl`) } = {}) {
+  const source = JSON.parse(readFileSync(join(root, 'source', 'megabig_prices.json'), 'utf8'));
+  const ids = existsSync(join(root, 'chains.json')) ? registryIds('メガビッグ', root) : [];
+  const rows = megabigRows(source.shops, { today, ids });
+  const written = writeLines(out, NAME, rows);
+  return { rows, today, ...written };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const arg = process.argv.indexOf('--today');
+  const today = arg > 0 ? process.argv[arg + 1] : todayJst();
+  const { rows, count } = run({ today });
+  const by = {};
+  for (const row of rows) by[row.status === 'priced' ? 'priced' : `unknown:${row.reason}`] = (by[row.status === 'priced' ? 'priced' : `unknown:${row.reason}`] ?? 0) + 1;
+  console.log(`megabig v3: ${count} 店 (${today})`, JSON.stringify(by));
+}

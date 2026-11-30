@@ -1,0 +1,220 @@
+{
+  "$comment": "v3 の common の元データ。scripts/v3/common.mjs が build/v3/common.jsonl にする。根拠の読み方と「公式で確かめること」は scripts/v3/POLICIES.md。規則は根拠つきの値か \"unknown\"。根拠が無い・推測のものは \"unknown\" のままにする（06 §2）。expires は根拠の期限で、過ぎると unknown として出る。",
+  "settings": { "horizon_days": 60, "stale_days": 14 },
+  "seasons": [
+    { "id": "nenmatsu", "label": "年末年始", "from": "12-29", "to": "01-03" }
+  ],
+  "holidays": {
+    "years": [2026, 2027, 2028],
+    "source": "内閣府「国民の祝日」の規則から計算（春分・秋分は国立天文台の式。振替休日・国民の休日を含む）。内閣府の一覧との照合は未了",
+    "computed_on": "2026-11-30",
+    "expires": "2027-06-30"
+  },
+  "chains": {
+    "jankara": {
+      "label": "ジャンカラ",
+      "rules": {
+        "customers": {
+          "v": { "classes": ["学生会員", "学生", "会員", "シニア", "一般"], "map": {} },
+          "basis": "dist/jankara.json.xz の 213 店の料金表を数えた（2026-11-30）。5 区分の列がそろう店 211、会員と一般だけの店 2。区分は店の表にある列だけを使い、置き換えない（列が無い区分は class_missing）。",
+          "src": "jankara-data dist/jankara.json.xz（90bbf91 時点）",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "solo": {
+          "v": "overlay",
+          "basis": "1 名様の欄に載る時間帯はその金額、載らない時間帯は通常の表の金額。実データの確認（jankara docs/SPEC.md 2 章）: 1 名様の金額は全セルが通常の表以上で矛盾が無く、表に無い時間帯は通常の表を使う。1 名様の欄が昼の帯だけの店（4 番など）がある。ジャンカラの料金計算は実機で確認済み（HANDOFF の進捗表）。公式の文言での確認は未了。",
+          "src": "jankara/docs/SPEC.md 2 章、jankara/docs/HANDOFF.md（進捗の表）、dist/jankara.json.xz",
+          "checked": "2026-11-03",
+          "expires": "2027-05-31"
+        },
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": {
+          "v": [["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
+          "basis": "213 店の全 5,881 プラン（通常 4,668・1 名様 1,213）の曜日の行は、『平日』と 1 つの明記行（土日祝・金土祝前・金土日祝祝前・日祝）の 2 行だけで、2 つの明記行が同じ日に当たることが無い。祝日・祝前日・曜日のどの優先でも選ぶ行は同じ（lib の pickRows で 56 通りの日の属性を全部試した）。表の形が増えたら成り立たないので再確認する。",
+          "src": "dist/jankara.json.xz を scripts/v3/lib.mjs の labelToDays と pickRows で数えた",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "after_plan": "unknown"
+      }
+    },
+    "bigecho": {
+      "label": "ビッグエコー",
+      "rules": {
+        "customers": {
+          "v": { "classes": ["学生会員", "学生", "会員", "シニア", "一般"], "map": {} },
+          "basis": "dist/bigecho.json.xz の 126 店を数えた（2026-11-30）。会員 126・学生会員 124・一般 104・学生 100・シニア 90 の店が持つ。5 区分がそろう店は 53 店だけで、店によって列が違うので置き換えない（列が無い区分は class_missing）。",
+          "src": "jankara-data build/bigecho.json（dist の bigecho と同じ 126 店）",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": {
+          "v": [["pre_hol"], ["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
+          "basis": "祝前日を明記した行、祝日を明記した行、曜日の行の順に選ぶ。変換（scripts/web/bigecho.js）が行を祝前→祝→曜日の順に並べ、アプリは最初に当たった行を使う。無作為 20 店×11 条件（曜日と時間帯）を公式の表と手で照合して誤り 0 件（2026-11-02）。それ以前の 2 回の照合で見つかった祝前日・祝日の読み違いは修正して回帰テストを入れた。公式に『祝前日が先』と書いた文言は見ていない。『祝』の行と、祝前の語を含む曜日の行が同じ日に当たる 6 種の表（11 プラン）は旧エンジンと段の優先で選ぶ行が違うため、この照合の対象に入っていない（POLICIES.md）。",
+          "src": "jankara/docs/HANDOFF.md 2.5、jankara/docs/SPEC.md「ビッグエコーの料金」、scripts/web/bigecho.js",
+          "checked": "2026-11-02",
+          "expires": "2027-05-31"
+        },
+        "after_plan": "unknown"
+      }
+    },
+    "megabig": {
+      "label": "メガビッグ",
+      "rules": {
+        "customers": {
+          "v": { "classes": ["学生会員", "学生", "会員", "シニア", "一般"], "map": {} },
+          "basis": "dist/megabig.json.xz の 5 店すべてが 5 区分の列を持つ（2026-11-30）。置き換えは無い。",
+          "src": "jankara-data build/megabig.json",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": {
+          "v": [["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
+          "basis": "5 店の全 35 プランの曜日の行は『平日』と 1 つの明記行（土日祝・金土日祝祝前・金土祝前）の 2 行だけで、どの優先でも選ぶ行は同じ（lib の pickRows で 56 通りを試した）。表の形が増えたら成り立たないので再確認する。メガビッグは公式の表との照合記録が無いので、この規則は表の形だけを根拠にする。",
+          "src": "build/megabig.json を scripts/v3/lib.mjs の labelToDays と pickRows で数えた",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "after_plan": "unknown"
+      }
+    },
+    "maneki": {
+      "label": "まねきねこ",
+      "rules": {
+        "customers": "unknown",
+        "solo": {
+          "v": "same",
+          "basis": "1 名様の表（13 店）も一律価格（10 店）も無い店では、1 名様も通常の表の金額。変換（scripts/web/maneki.js）は、1 人だけ料金が違うと読める文（『料金が異なる』『名様以上』『土日祝のお1人』）がある店を、1 名様の別表が無ければ店ごと読まない・soloDiffers とする。全店の金額を OCR と突き合わせ、合わなかった分を目視で照合して誤り 0 件（2026-11-03）。ただし 1 人の料金だけを公式と照合した記録は無い。D3 は soloDiffers の店と一律価格の店を solo の無い店として出さない（POLICIES.md）。",
+          "src": "jankara/docs/HANDOFF.md 2.5、jankara/docs/SPEC.md「まねきねこの料金」、scripts/web/maneki.js、build/maneki.json（148 店は 1 名様の表も一律価格も無い）",
+          "checked": "2026-11-03",
+          "expires": "2027-05-31"
+        },
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": {
+          "v": [["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
+          "basis": "171 店の全 368 プラン（通常 342・1 名様 26）の曜日の行は『平日』と 1 つの明記行（土日祝・金土日祝祝前・金土祝前）の 2 行だけで、どの優先でも選ぶ行は同じ（lib の pickRows で 56 通りを試した）。変換は祝前→祝→曜日の順に行を並べる（scripts/web/maneki.js）。表の形が増えたら成り立たないので再確認する。",
+          "src": "build/maneki.json を scripts/v3/lib.mjs の labelToDays と pickRows で数えた",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "after_plan": "unknown"
+      }
+    },
+    "kan": {
+      "label": "カラオケ館",
+      "rules": {
+        "customers": {
+          "v": { "classes": ["学生会員", "学生", "会員", "シニア", "一般"], "map": {} },
+          "basis": "dist/kan.json.xz の 124 店を数えた（2026-11-30）。会員 124・一般 124・学生会員 115・学生 115・シニア 17 の店が持つ。店によって列が違うので置き換えない（列が無い区分は class_missing）。",
+          "src": "jankara-data build/kan.json",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "solo": {
+          "v": "same",
+          "basis": "1 名様の表（37 店）が無い店では、1 名様も通常の表の金額。変換（scripts/web/ocr.js）は『お一人様でのご利用は上記金額+¥50』を、曜日と時間帯が表の区切りと合うときだけ 1 名様の表にし、合わなければ店ごと読まない。公式の画像と目視で照合した 14 店のうち、1 名様の表が無い 3 店（戸塚上矢部・市原・新宿靖国通り）を含め、1 人のときの増額も含めて誤り 0 件（2026-11-03）。3 店だけの照合なので、公式の文言での確認が要る。",
+          "src": "jankara/docs/HANDOFF.md 2.5 とカラオケ館の変換の決まり、scripts/web/ocr.js、build/kan.json（87 店は 1 名様の表が無い）",
+          "checked": "2026-11-03",
+          "expires": "2027-05-31"
+        },
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": {
+          "v": [["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
+          "basis": "124 店の全 320 プラン（通常 247・1 名様 73）の曜日の行は『平日』と 1 つの明記行（土日祝・金土日祝祝前・金土祝前・金祝前）の 2 行だけで、どの優先でも選ぶ行は同じ（lib の pickRows で 56 通りを試した）。表の形が増えたら成り立たないので再確認する。",
+          "src": "build/kan.json を scripts/v3/lib.mjs の labelToDays と pickRows で数えた",
+          "checked": "2026-11-30",
+          "expires": "2027-05-31"
+        },
+        "after_plan": "unknown"
+      }
+    },
+    "cotedazur": {
+      "label": "コート・ダジュール",
+      "labels": { "normal_30": "会員", "ordinary_30": "一般", "student_30": "学生会員" },
+      "rules": {
+        "customers": "unknown",
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": "unknown",
+        "after_plan": "unknown"
+      }
+    },
+    "joyjoy": {
+      "label": "JOYJOY",
+      "rules": {
+        "customers": "unknown",
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": "unknown",
+        "after_plan": "unknown"
+      }
+    },
+    "joysound": {
+      "label": "JOYSOUND",
+      "rules": {
+        "customers": "unknown",
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": "unknown",
+        "after_plan": "unknown"
+      }
+    },
+    "utahiro": {
+      "label": "歌広場",
+      "rules": {
+        "customers": "unknown",
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": "unknown",
+        "after_plan": "unknown"
+      }
+    },
+    "round1": {
+      "label": "ROUND1",
+      "rules": {
+        "customers": "unknown",
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": "unknown",
+        "after_plan": "unknown"
+      }
+    },
+    "banban": {
+      "label": "BanBan",
+      "rules": {
+        "customers": "unknown",
+        "solo": "unknown",
+        "unit_boundary": "unknown",
+        "overnight_day": "unknown",
+        "period_day": "unknown",
+        "day_precedence": "unknown",
+        "after_plan": "unknown"
+      }
+    }
+  }
+}

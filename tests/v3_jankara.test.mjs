@@ -1,0 +1,520 @@
+// scripts/v3/jankara.mjs（ジャンカラの v3 変換）の試験。通信しない。今日の日付は引数で渡す。
+// 入力: tests/fixtures/v3/jankara/period_tabs_shops.json（公式ページの 4 番・226 番の HTML を update_prices.parse_shop で読んだもの）、
+//       source_shops.json（source/prices.json から抜き出した 16 店）
+// 実行: node --test tests/v3_jankara.test.mjs
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import * as L from '../scripts/v3/lib.mjs';
+import * as J from '../scripts/v3/jankara.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const FIXTURES = join(ROOT, 'tests', 'fixtures', 'v3', 'jankara');
+const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
+const tabbed = readJson(join(FIXTURES, 'period_tabs_shops.json'));
+const sourceShops = new Map(readJson(join(FIXTURES, 'source_shops.json')).shops.map((shop) => [shop.id, shop]));
+const TODAY = '2026-11-30';
+const NOTICE = '12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。';
+const RESUME = '※1月4日以降は通常料金です。';
+
+const clone = (value) => structuredClone(value);
+const convert = (shop, today = TODAY) => J.convertShop(shop, { today });
+const priced = (shop, today) => {
+  const row = convert(shop, today);
+  assert.equal(row.status, 'priced', `${shop.id}: ${row.reason} ${row.detail ?? ''}`);
+  return row;
+};
+
+// エンジンの表の選び方（SPEC 9.4 の期間の部分）の試験用の写し。期間 → base の順。期間の理由は返さない
+function tableFor(part, date) {
+  const period = part.periods.find((p) => (p.from === null || p.from <= date) && (p.to === null || date <= p.to));
+  return period ? period.table : part.base;
+}
+
+// 合成した v2 の表（update_prices.parse_table の形）
+function v2Table(band, plans, extra = {}) {
+  return {
+    band,
+    customers: ['学生会員', '学生', '会員', 'シニア', '一般'],
+    note: '',
+    plans: plans.map(([name, hours, lastEntry, weekday, weekend, weekendLabel = '土日祝']) => ({
+      name,
+      hours,
+      last_entry: lastEntry,
+      days: [
+        { day: '平日', prices: price(weekday) },
+        { day: weekendLabel, prices: price(weekend) },
+      ],
+    })),
+    ...extra,
+  };
+}
+const price = (n) => Object.fromEntries(['学生会員', '学生', '会員', 'シニア', '一般'].map((c, i) => [c, n === null ? null : n + i * 10]));
+
+function baseShop(overrides = {}) {
+  const day = v2Table('昼', [['30分', '開店～19時', '', 280, 310], ['昼フリータイム', '11時～19時', '16:30', 1210, 1500]]);
+  const night = v2Table('夜', [['30分', '19時～閉店', '', 420, 620, '金土日祝祝前'], ['夜フリータイム', '18時～5時', '22:45', 1850, 2720, '金土祝前']]);
+  return {
+    id: 7001, name: '試験店', url: 'https://jankara.ne.jp/shop/7001/', prefecture: '大阪府', address: '大阪府大阪市1-1',
+    access: '', hours: '11:00〜5:00', lat: 34.7, lng: 135.5, alerts: [], alert_texts: [],
+    regular: [day, night], solo: [], period_tables: null, unperiod_tables: null,
+    checked_at: 1795912347, changed_at: 0, missing_strike: 0, closed: false,
+    ...overrides,
+  };
+}
+
+// ---- 告知の文 ----
+
+test('告知の文「12月の金土日、12月21日～1月3日は年末年始料金を適用」を日付の集合として読む', () => {
+  const parsed = J.parseNoticeSentence(NOTICE);
+  assert.equal(parsed.name, '年末年始料金');
+  assert.equal(parsed.items.length, 2);
+  const season = J.resolveNotice(parsed, TODAY);
+  assert.equal(season.from, '2026-12-04');
+  assert.equal(season.to, '2027-01-03');
+  // 12 月の金土日 12 日 + 12/21〜1/3 の 14 日 − 重なる 12/25〜27 の 3 日
+  assert.equal(season.dates.length, 23);
+  for (const date of ['2026-12-04', '2026-12-06', '2026-12-21', '2026-12-31', '2027-01-03']) assert.ok(season.dates.includes(date), date);
+  for (const date of ['2026-12-07', '2026-12-10', '2026-12-17', '2027-01-04']) assert.ok(!season.dates.includes(date), date);
+});
+
+test('告知の年は今日以降に終わる最初の季節。年をまたぐ間も同じ季節を読む', () => {
+  const parsed = J.parseNoticeSentence(NOTICE);
+  assert.equal(J.resolveNotice(parsed, '2027-01-02').from, '2026-12-04');
+  assert.equal(J.resolveNotice(parsed, '2027-01-02').to, '2027-01-03');
+  assert.equal(J.resolveNotice(parsed, '2027-01-03').to, '2027-01-03');
+  // 終わった後は次の年末年始（今日 2027-01-04 は 2027-12 の金土日が最初）
+  const next = J.resolveNotice(parsed, '2027-01-04');
+  assert.equal(next.from, '2027-12-03');
+  assert.equal(next.to, '2028-01-03');
+});
+
+test('そのほかの型（単独の日付・半角のダッシュ・先頭の※）と、読めない文', () => {
+  assert.deepEqual(J.resolveNotice(J.parseNoticeSentence('※12月31日、1月1日は特別料金を適用いたします。'), TODAY).dates, ['2026-12-31', '2027-01-01']);
+  const dash = J.resolveNotice(J.parseNoticeSentence('12月28日-1月3日は年末年始料金を適用します'), TODAY);
+  assert.equal(dash.from, '2026-12-28');
+  assert.equal(dash.to, '2027-01-03');
+  const weekdays = J.resolveNotice(J.parseNoticeSentence('12月の金・土は年末年始料金を適用いたします。'), TODAY);
+  assert.deepEqual(weekdays.dates.slice(0, 3), ['2026-12-04', '2026-12-05', '2026-12-11']);
+  for (const text of [
+    '年末年始は特別料金となる場合があります。',
+    '12月21日～は年末年始料金を適用いたします。',
+    '12月の金土日、年末年始は年末年始料金を適用いたします。',
+    '12月21日～1月3日は年末年始料金を適用いたします（一部店舗を除く）。',
+    '',
+  ]) assert.equal(J.parseNoticeSentence(text), null, text);
+  // 存在しない日付は読まない
+  assert.equal(J.resolveNotice(J.parseNoticeSentence('2月30日は特別料金を適用します'), TODAY), null);
+});
+
+test('告知の語があるのに文が無い・読めない店は period_undatable。告知が無ければ期間なし', () => {
+  const noText = baseShop({ alerts: ['年末年始'], alert_texts: undefined });
+  const row = convert(noText);
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'period_undatable');
+  assert.match(row.detail, /告知の文が残っていない/);
+  const unreadable = convert(baseShop({ alerts: ['年末年始'], alert_texts: ['年末年始は特別料金です。'] }));
+  assert.equal(unreadable.reason, 'period_undatable');
+  assert.match(unreadable.detail, /告知の日付を読めない/);
+  // 語の文が別にある（1 つの語は読めたが、もう 1 つの語の文が無い）
+  const missing = convert(baseShop({ alerts: ['年末年始', 'お盆'], alert_texts: [NOTICE] }));
+  assert.equal(missing.reason, 'period_undatable');
+  // 告知が無い店は、期間なし・告知なしの priced
+  const plain = priced(baseShop());
+  assert.deepEqual(plain.schedule.regular.periods, []);
+  assert.equal(plain.notices, undefined);
+});
+
+// ---- 公式ページの 4 番（期間タブ 3 つ・1 名様は 1 つ目だけ）----
+
+test('4 番: schema/v3/examples/jankara.jsonl の 4 番と同じ行になる（実データから作った例）', () => {
+  const row = priced(tabbed['4']);
+  const example = JSON.parse(readFileSync(join(ROOT, 'schema', 'v3', 'examples', 'jankara.jsonl'), 'utf8').split('\n')[1]);
+  const { changed_at: changedAt, ...rest } = row;
+  delete example.access;
+  assert.equal(changedAt, 1795745624);
+  assert.equal(L.canonicalJson(rest), L.canonicalJson(example));
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+});
+
+test('4 番: 日ごとの表。注記の日は不明、そうでない日は期間の表、1/4 以降は不明', () => {
+  const { schedule } = priced(tabbed['4']);
+  const regular = (date) => tableFor(schedule.regular, date);
+  assert.equal(regular('2026-12-03'), 0);
+  assert.equal(regular('2026-12-04'), '?'); // 金
+  assert.equal(regular('2026-12-07'), 0); // 月
+  assert.equal(regular('2026-12-10'), 0); // 木
+  assert.equal(regular('2026-12-11'), '?'); // 金
+  assert.equal(regular('2026-12-17'), 0); // 木。タブの最後の日で、注記の日ではない
+  assert.equal(regular('2026-12-18'), '?'); // 12/18〜20 は金土日、12/21〜は年末年始
+  assert.equal(regular('2026-12-31'), '?');
+  assert.equal(regular('2027-01-03'), '?');
+  assert.equal(regular('2027-01-04'), '?'); // どのタブにも無い（base "?"）
+  const solo = (date) => tableFor(schedule.solo, date);
+  assert.equal(solo('2026-12-03'), 1);
+  assert.equal(solo('2026-12-07'), '?'); // 1 名様の欄が無いタブ（未掲載か通常と同じか公式から決まらない）
+  assert.equal(solo('2026-12-24'), '?');
+  for (const period of [...schedule.regular.periods, ...schedule.solo.periods]) {
+    assert.equal(period.reason, period.table === '?' ? 'period_unknown' : undefined);
+  }
+});
+
+test('4 番: 1 名様の表は、1 名様の欄の時間帯（昼）だけ差し替えた完全な表', () => {
+  const { tables } = priced(tabbed['4']);
+  assert.equal(tables.length, 2);
+  const [regular, solo] = tables;
+  assert.equal(regular.plans.length, 5);
+  assert.equal(solo.plans.length, 5);
+  const byGroup = (table, group) => table.plans.filter((plan) => plan.group === group);
+  for (const group of ['夜', '深夜']) assert.deepEqual(byGroup(solo, group), byGroup(regular, group));
+  const weekend = (plan) => plan.rows.find((row) => row.days.includes('sun')).prices;
+  assert.deepEqual(weekend(byGroup(regular, '昼')[0]), [310, 340, 320, 320, 370]);
+  assert.deepEqual(weekend(byGroup(solo, '昼')[0]), [440, 470, 450, 450, 500]);
+  assert.deepEqual(weekend(byGroup(solo, '昼')[1]), [2020, 2160, 2060, 2060, 2290]);
+});
+
+test('4 番: プランの窓・最終受付・営業時間・告知の原文', () => {
+  const row = priced(tabbed['4']);
+  const table = row.tables[0];
+  assert.deepEqual(table.bands, [{ from: 'OPEN', to: '19:00' }, { from: '19:00', to: 'CLOSE' }]);
+  const plan = (name) => table.plans.find((p) => p.name === name);
+  assert.deepEqual(plan('夜フリータイム').window, { from: '18:00', to: '29:00' });
+  assert.equal(plan('夜フリータイム').last_entry, '22:45');
+  assert.deepEqual(plan('深夜フリータイム').window, { from: '23:00', to: '29:00' });
+  assert.deepEqual(plan('深夜フリータイム').last_entry, [{ days: ['rest'], at: '27:00' }, { days: ['fri', 'sat', 'pre_hol'], at: '26:30' }]);
+  assert.deepEqual(row.hours.week.mon, ['11:00', '29:00']);
+  assert.deepEqual(row.notices, [{ from: '2026-12-04', text: '12月の金土日、12月21日～1月3日は年末年始料金を適用', to: '2027-01-03' }]);
+  assert.equal(row.lat, 35.0439);
+  assert.equal(row.lng, 135.77402);
+  assert.equal(row.url, 'https://jankara.ne.jp/shop/4/');
+});
+
+test('226 番（構造化データが 2 つある店）: 期間タブの表を読める。表の注記（夕方フリータイムは 21 時終了）は金・土・祝前日を不明にする', () => {
+  const row = priced(tabbed['226']);
+  assert.equal(row.prefecture, '福岡県');
+  assert.ok(row.address.startsWith('福岡県福岡市中央区西中洲11-5'));
+  const plan = row.tables[0].plans.find((p) => p.name === '夕方フリータイム');
+  assert.deepEqual(plan.window, { from: '15:00', to: '22:00' });
+  assert.deepEqual(plan.rows.map((r) => r.days), [['rest'], ['sun'], ['fri', 'sat', 'hol', 'pre_hol']]);
+  assert.deepEqual(plan.rows[2].prices, ['?', '?', '?', '?', '?']);
+  assert.ok(row.tables[0].notes.includes('※金・土・祝前日の夕方フリータイムは21時終了となります。'));
+});
+
+// ---- 期間の分け方（注記の日と期間タブの表）----
+
+const tab = (from, to, label) => ({ from, to, label });
+const runs = (...items) => items.map(([from, to]) => ({ from, to, name: '年末年始料金' }));
+
+test('注記の日: 注記の無い期間の表と同じなら不明、違う表ならその表（06 §2）', () => {
+  const tabs = [tab(null, '2026-12-03', 'A'), tab('2026-12-04', '2026-12-17', 'B'), tab('2026-12-18', '2027-01-03', 'C')];
+  const season = runs(['2026-12-04', '2026-12-06'], ['2026-12-18', '2027-01-03']);
+  // B が A と同じ表（0）: 12/4〜6 は不明。C が別の表（1）: 注記の日も 1 を使う
+  assert.deepEqual(J.splitTabs(tabs, [0, 0, 1], season).map((p) => [p.from, p.to, p.table]), [
+    [null, '2026-12-03', 0], ['2026-12-04', '2026-12-06', '?'], ['2026-12-07', '2026-12-17', 0], ['2026-12-18', '2027-01-03', 1],
+  ]);
+  // 注記の無い期間（A）が無い（どのタブにも注記の日がある）→ 基準が無いので不明
+  const noRef = [tab('2026-12-04', '2026-12-17', 'B'), tab('2026-12-18', '2027-01-03', 'C')];
+  assert.deepEqual(J.splitTabs(noRef, [0, 1], season).map((p) => [p.from, p.to, p.table]), [
+    ['2026-12-04', '2026-12-06', '?'], ['2026-12-07', '2026-12-17', 0], ['2026-12-18', '2027-01-03', '?'],
+  ]);
+  // 表の無い期間は不明のまま（reason 付き）
+  const empty = J.splitTabs(tabs, [0, '?', 0], season);
+  assert.equal(empty[1].table, '?');
+  assert.equal(empty[1].reason, 'period_unknown');
+  assert.equal(empty[1].label, 'B');
+});
+
+test('期間タブの境と注記の日が重なる・始まりも終わりも無いタブ', () => {
+  const tabs = [tab(null, '2026-12-05', 'A'), tab('2026-12-06', null, 'B')];
+  const pieces = J.splitTabs(tabs, [0, 0], runs(['2026-12-03', '2026-12-08']));
+  assert.deepEqual(pieces.map((p) => [p.from, p.to, p.table]), [
+    [null, '2026-12-02', 0], ['2026-12-03', '2026-12-08', '?'], ['2026-12-09', null, 0],
+  ]);
+  // 注記が無ければ期間は、タブのとおり
+  assert.deepEqual(J.splitTabs(tabs, [0, 1], []).map((p) => [p.from, p.to, p.table]), [[null, '2026-12-05', 0], ['2026-12-06', null, 1]]);
+});
+
+test('期間タブの表が内容違いなら別の表の番号になり、同じなら 1 つにまとまる', () => {
+  const shop = clone(tabbed['4']);
+  const lowered = clone(shop.period_tables[1].regular);
+  lowered[0].plans[0].days[0].prices['一般'] = 300;
+  shop.period_tables[1].regular = lowered;
+  const row = priced(shop);
+  assert.equal(row.tables.length, 3); // 0: 通常（12/3 まで・12/18〜）、1: 12/4〜12/17、2: 1 名様
+  // 12/4〜12/17 の表（1）は注記の無い期間（12/3 まで = 0）と違うので、注記の日にも使う。12/18〜1/3 は 0 と同じなので不明
+  assert.equal(tableFor(row.schedule.regular, '2026-12-04'), 1);
+  assert.equal(tableFor(row.schedule.regular, '2026-12-08'), 1);
+  assert.equal(tableFor(row.schedule.regular, '2026-12-18'), '?');
+  assert.equal(tableFor(row.schedule.regular, '2026-12-03'), 0);
+});
+
+test('告知が無い店の期間タブ: 注記の日を作らず、タブどおり。空のタブは不明', () => {
+  const shop = clone(tabbed['4']);
+  shop.alerts = [];
+  shop.alert_texts = [];
+  shop.period_tables[1].regular = [];
+  const row = priced(shop);
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [
+    [null, '2026-12-03', 0], ['2026-12-04', '2026-12-17', '?'], ['2026-12-18', '2027-01-03', 0],
+  ]);
+  assert.equal(row.schedule.regular.periods[1].reason, 'period_unknown');
+  assert.equal(row.schedule.regular.base, '?');
+  assert.equal(row.notices, undefined);
+});
+
+test('1 名様の欄がどのタブにも無く、タブの外に 1 名様の表があれば全期間で使う。どちらも無ければ solo の予定を作らない', () => {
+  const shop = clone(tabbed['4']);
+  const soloTable = clone(shop.period_tables[0].solo);
+  shop.period_tables.forEach((p) => { p.solo = []; });
+  assert.equal(priced(shop).schedule.solo, undefined);
+  shop.unperiod_tables = { regular: [], solo: soloTable };
+  const row = priced(shop);
+  assert.deepEqual(row.schedule.solo.periods.map((p) => p.table).filter((t) => t !== '?'), [1, 1, 1].slice(0, row.schedule.solo.periods.filter((p) => p.table !== '?').length));
+  assert.equal(tableFor(row.schedule.solo, '2026-12-08'), 1);
+  assert.equal(tableFor(row.schedule.solo, '2026-12-05'), '?'); // 注記の日。注記の無い期間の表と同じ
+});
+
+// ---- 期間タブの無い店（今の元データ）----
+
+test('3 重に並んだ同じ表は 1 つにまとめる。告知が無い店は base だけ', () => {
+  const shop = sourceShops.get(262); // 期間タブの表が 3 重のままの店。1 名様の欄が無い
+  const once = shop.regular.length / 3;
+  assert.ok(Number.isInteger(once) && once >= 1);
+  const row = priced({ ...clone(shop), alerts: [], alert_texts: [] });
+  assert.equal(row.tables.length, 1);
+  assert.deepEqual(row.schedule, { regular: { base: 0, periods: [] } });
+  assert.equal(row.tables[0].plans.length, shop.regular.slice(0, once).flatMap((t) => t.plans).length);
+});
+
+test('期間タブの無い店の年末年始: 注記の日だけを不明の期間にし、ほかの日は base の表', () => {
+  const row = priced(clone(sourceShops.get(262)));
+  assert.equal(row.schedule.regular.base, 0);
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]), [
+    ['2026-12-04', '2026-12-06', '?', 'period_unknown'],
+    ['2026-12-11', '2026-12-13', '?', 'period_unknown'],
+    ['2026-12-18', '2027-01-03', '?', 'period_unknown'],
+  ]);
+  assert.equal(tableFor(row.schedule.regular, '2026-12-08'), 0);
+  assert.equal(tableFor(row.schedule.regular, '2026-12-24'), '?');
+  assert.equal(row.schedule.solo, undefined);
+  const withSolo = priced(clone(sourceShops.get(25)));
+  assert.equal(tableFor(withSolo.schedule.solo, '2026-12-08'), 1);
+  assert.equal(tableFor(withSolo.schedule.solo, '2026-12-11'), '?');
+});
+
+test('同じ欄の表が内容違いで並ぶ店（タブごとに違う表が混ざった古い記録）は period_undatable', () => {
+  const shop = baseShop();
+  const other = clone(shop.regular[0]);
+  other.plans[0].days[0].prices['一般'] = 999;
+  shop.regular = [...shop.regular, other];
+  const row = convert(shop);
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'period_undatable');
+  assert.match(row.detail, /内容違い/);
+});
+
+test('閉店した店は unknown（closed）。店の情報は残る', () => {
+  const row = convert({ ...baseShop(), closed: true });
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'closed');
+  assert.equal(row.closed, true);
+  assert.equal(row.name, '試験店');
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+});
+
+// ---- 元データの癖 ----
+
+test('パック・エンドレス・ナイトパック: 欄にプラン名、プラン名に窓の表記が入った型を読む', () => {
+  const pack = priced(clone(sourceShops.get(56)));
+  const plan = pack.tables[0].plans.find((p) => p.kind === 'pack');
+  assert.equal(plan.name, '昼3時間パック');
+  assert.equal(plan.category, 'pack');
+  assert.equal(plan.minutes, 180);
+  assert.deepEqual(plan.window, { from: '10:00', to: '21:00' });
+  const two = priced(clone(sourceShops.get(68)));
+  assert.deepEqual(two.tables[0].plans.filter((p) => p.kind === 'pack').map((p) => p.minutes), [180, 300]);
+  const night = priced(clone(sourceShops.get(8)));
+  const nightPack = night.tables[0].plans.find((p) => p.name === 'ナイトパック');
+  assert.equal(nightPack.kind, 'free');
+  assert.equal(nightPack.category, 'night');
+  assert.deepEqual(nightPack.window, { from: '22:00', to: '34:00' });
+  const endless = priced(clone(sourceShops.get(174))).tables[0].plans.find((p) => p.category === 'endless');
+  assert.equal(endless.name, 'エンドレスフリータイム');
+  assert.deepEqual(endless.window, { from: '10:00', to: '29:00' });
+  const morning = night.tables[0].plans.find((p) => p.group === '朝');
+  assert.deepEqual([morning.name, morning.kind, morning.window], ['朝フリータイム', 'free', { from: '05:00', to: '10:00' }]);
+});
+
+test('窓の読めないプラン（※土日祝は10時～22時）は黙って落とさず、店を unknown にする', () => {
+  const row = convert(clone(sourceShops.get(160)));
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'unreadable');
+  assert.match(row.detail, /土日祝は10時～22時/);
+  // 1 名様の欄と通常の欄で、同じプランが重なる店（朝フリータイムの欄が通常にだけ、1 名様は朝の欄の中にある）も不明
+  const overlap = convert(clone(sourceShops.get(253)));
+  assert.equal(overlap.reason, 'unreadable');
+  assert.match(overlap.detail, /同じプランが重なっている/);
+});
+
+test('v2 の null: 全区分が null の行は提供なし、一部だけ null の行は読めないセル "?"', () => {
+  const short = priced(clone(sourceShops.get(106))).tables[0].plans.find((p) => p.name === 'ショートフリータイム');
+  const rest = short.rows.find((row) => row.days.includes('rest'));
+  assert.deepEqual(rest.prices, [null, null]);
+  const partial = priced(clone(sourceShops.get(105)));
+  const cells = partial.tables.flatMap((t) => t.plans).flatMap((p) => p.rows).filter((r) => r.prices.includes('?') && r.prices.some((c) => typeof c === 'number'));
+  assert.ok(cells.length > 0, '一部だけ null の行が "?" になっていない');
+  assert.ok(cells.every((r) => r.prices.every((c) => c === '?' || typeof c === 'number')));
+});
+
+test('区分が会員・一般だけの店は、表の区分もその 2 つ', () => {
+  const row = priced(clone(sourceShops.get(106)));
+  assert.deepEqual(row.tables[0].customers, ['会員', '一般']);
+  assert.ok(row.tables[0].plans.every((p) => p.customers === undefined && p.rows.every((r) => r.prices.length === 2)));
+});
+
+test('営業時間: 1 つの範囲は全曜日。24 時間営業・曜日ごとの表記は文だけ（開店・閉店は分からない扱い）', () => {
+  assert.deepEqual(J.parseHours('10:00〜24:00').week.sun, ['10:00', '24:00']);
+  assert.deepEqual(J.parseHours('8:00〜5:00').week.fri, ['08:00', '29:00']);
+  assert.deepEqual(J.parseHours('24時間営業'), { text: '24時間営業' });
+  assert.deepEqual(J.parseHours('11:00〜5:00（土日祝10:00〜）'), { text: '11:00〜5:00（土日祝10:00〜）' });
+  assert.equal(J.parseHours(''), null);
+  assert.equal(priced(clone(sourceShops.get(115))).hours.week, undefined);
+});
+
+// ---- 表の注記 ----
+
+const noteTable = (note, plans = [['夕方フリータイム', '15時～22時', '19時', 1000, 1300, '土日祝']]) => v2Table('昼', plans, { note });
+const planOf = (table) => table.plans.find((p) => p.name === '夕方フリータイム');
+
+test('注記「金・土・祝前日の…は 21 時終了」: その日の行を "?" にし、祝日の行も "?" にする（祝日の金曜などと重ならないように）', () => {
+  const table = J.buildTable([noteTable('※金・土・祝前日の夕方フリータイムは21時終了となります。')]);
+  const rows = planOf(table).rows;
+  assert.deepEqual(rows.map((r) => r.days), [['rest'], ['sun'], ['fri', 'sat', 'hol', 'pre_hol']]);
+  assert.deepEqual(rows[1].prices, [1300, 1310, 1320, 1330, 1340]);
+  assert.deepEqual(rows[2].prices, ['?', '?', '?', '?', '?']);
+  assert.match(rows[1].label, /注記の日を除く/);
+});
+
+test('注記の終わりが窓の終わりと同じなら何も変えない。窓の終わりが違う方向（延長）も、その日は不明', () => {
+  const same = J.buildTable([noteTable('※金・土・祝前日の夕方フリータイムは22時終了となります。')]);
+  assert.deepEqual(planOf(same).rows.map((r) => r.days), [['rest'], ['sat', 'sun', 'hol']]);
+  const longer = J.buildTable([noteTable('※金・土・祝前日の夕方フリータイムは23時終了となります。')]);
+  assert.deepEqual(planOf(longer).rows.at(-1).prices, ['?', '?', '?', '?', '?']);
+});
+
+test('注記「土曜日の…は実施しておりません」: その日は提供なし（null）、祝日は不明', () => {
+  const table = J.buildTable([noteTable('※土曜日の夕方フリータイムは実施しておりません。')]);
+  const rows = planOf(table).rows;
+  assert.deepEqual(rows.map((r) => r.days), [['rest'], ['sun', 'hol'].filter((d) => d !== 'hol'), ['sat'], ['hol']]);
+  assert.deepEqual(rows[2].prices, [null, null, null, null, null]);
+  assert.deepEqual(rows[3].prices, ['?', '?', '?', '?', '?']);
+  // 検査（同じ優先の段で値の違う行が重ならない）
+  const row = { id: 1, status: 'priced', tables: [table], schedule: { regular: { base: 0, periods: [] } },
+    name: 'x', url: 'https://x.test/', prefecture: '', address: '', lat: 1, lng: 1 };
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+});
+
+test('読めない表の注記・表に無いプランへの注記は店を notice_unclear にする。金額に関わらない注記は読めないので同じ', () => {
+  for (const note of ['※クーポン利用で割引があります。', '※金・土・祝前日のエンドレスフリータイムは実施しておりません。', '※毎週月曜の夕方フリータイムは実施しておりません。']) {
+    const row = convert(baseShop({ regular: [noteTable(note)] }));
+    assert.equal(row.reason, 'notice_unclear', note);
+  }
+});
+
+test('単位料金・窓の読めないプラン・知らない区分は unreadable', () => {
+  const cases = [
+    v2Table('昼', [['30分', '', '', 280, 310]]),
+    v2Table('昼', [['45分', '開店～19時', '', 280, 310]]),
+    v2Table('昼', [['昼フリータイム', 'いつでも', '', 1200, 1500]]),
+    v2Table('昼', [['昼フリータイム', '11時～19時', '', 1200, 1500, 'いつでも']]),
+    { ...v2Table('昼', [['昼フリータイム', '11時～19時', '', 1200, 1500]]), customers: ['小学生'] },
+  ];
+  for (const table of cases) {
+    const row = convert(baseShop({ regular: [table] }));
+    assert.equal(row.status, 'unknown');
+    assert.equal(row.reason, 'unreadable');
+  }
+});
+
+test('最終受付が読めないプランは "?"（そのプランはどの入店時刻でも不明）。読めれば曜日ごとの配列', () => {
+  const table = J.buildTable([v2Table('夜', [['夜フリータイム', '18時～5時', 'いつか', 1850, 2720], ['深夜フリータイム', '23時～5時', '3時※金土祝前 2:30', 1350, 2500, '金土祝前']])]);
+  assert.equal(table.plans[0].last_entry, '?');
+  assert.deepEqual(table.plans[1].last_entry, [{ days: ['rest'], at: '27:00' }, { days: ['fri', 'sat', 'pre_hol'], at: '26:30' }]);
+});
+
+// ---- 全体 ----
+
+test('16 店を変換して書き出す: 検査に通り、同じ入力は同じバイト列になる', () => {
+  const source = readJson(join(FIXTURES, 'source_shops.json'));
+  const result = J.convertJankara(source, { today: TODAY });
+  assert.equal(result.rows.length, 16);
+  assert.deepEqual(result.skipped, []);
+  assert.deepEqual(result.counts, { priced: 14, 'unknown:unreadable': 2 });
+  const dir = mkdtempSync(join(tmpdir(), 'v3-jankara-'));
+  try {
+    const first = join(dir, 'a', 'jankara.jsonl');
+    const second = join(dir, 'b', 'jankara.jsonl');
+    L.writeLines(first, 'jankara', result.rows);
+    L.writeLines(second, 'jankara', J.convertJankara(clone(source), { today: TODAY }).rows.reverse());
+    assert.equal(readFileSync(first, 'utf8'), readFileSync(second, 'utf8'));
+    const { errors, rows, header } = L.checkLines(readFileSync(first, 'utf8'), { name: 'jankara' });
+    assert.deepEqual(errors, []);
+    assert.equal(header.id_type, 'int');
+    assert.deepEqual(rows.map((r) => r.id), [...sourceShops.keys()].sort((a, b) => a - b));
+    for (const row of rows) assert.ok(typeof row.id === 'number' && row.name && row.url);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('位置情報の無い店は行にせず skipped に数える。変換は元データを書き換えない', () => {
+  const source = { shops: [clone(sourceShops.get(262)), { ...clone(sourceShops.get(25)), lat: null }] };
+  const before = JSON.stringify(source);
+  const result = J.convertJankara(source, { today: TODAY });
+  assert.deepEqual(result.skipped, [25]);
+  assert.equal(result.rows.length, 1);
+  assert.equal(JSON.stringify(source), before);
+  assert.throws(() => J.convertShop(sourceShops.get(262), { today: '2026-13-01' }), RangeError);
+});
+
+test('コマンド: --source --out --today で書き、lib の検査に通る（dist には書かない）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'v3-jankara-cli-'));
+  try {
+    const out = join(dir, 'build', 'v3', 'jankara.jsonl');
+    const run = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'jankara.mjs'), '--source', join(FIXTURES, 'source_shops.json'), '--out', out, '--today', TODAY], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /"priced":14/);
+    const check = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'lib.mjs'), 'check', out], { encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+    const bad = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'jankara.mjs'), '--bogus', 'x'], { encoding: 'utf8' });
+    assert.equal(bad.status, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('today が違えば告知の年が変わる（年末年始の後は次の年末年始）', () => {
+  const row = priced(clone(tabbed['4']), '2027-01-02');
+  assert.equal(row.notices[0].to, '2027-01-03');
+  // 期間タブの日付は取得した日の年で読まれている（update_prices）。告知は今日基準の季節だけが期間に効く
+  assert.equal(tableFor(row.schedule.regular, '2026-12-04'), '?');
+  const later = priced(clone(sourceShops.get(262)), '2027-01-10');
+  assert.equal(later.notices[0].from, '2027-12-03');
+  assert.equal(later.schedule.regular.periods[0].from, '2027-12-03');
+});
+
+test('出力は元データの店の情報（名前・住所・位置）を丸めて持つ。lat・lng は 5 桁、changed_at は 0 なら書かない', () => {
+  const row = convert({ ...baseShop(), lat: 35.04390165, lng: 135.7740151 });
+  assert.equal(row.lat, 35.0439);
+  assert.equal(row.lng, 135.77402);
+  assert.equal(row.changed_at, undefined);
+  assert.equal(writeCheck(row), true);
+});
+
+function writeCheck(row) {
+  return L.validateRow(row, { name: 'jankara', idType: 'int' }).length === 0;
+}

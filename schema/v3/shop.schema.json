@@ -1,0 +1,437 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "shop.schema.json",
+  "title": "料金の行（kind が prices の本体の 2 行目から。SPEC.md 5 章）",
+  "description": "形だけを決める。期間の重なり・日付の実在・行の覆い方・番号の範囲などは scripts/v3/lib.mjs の validateRow が確かめる",
+  "oneOf": [{ "$ref": "#/$defs/priced" }, { "$ref": "#/$defs/unknown" }],
+  "$defs": {
+    "id": {
+      "anyOf": [{ "$ref": "defs.schema.json#/$defs/int_id" }, { "$ref": "defs.schema.json#/$defs/str_id" }]
+    },
+    "priced": {
+      "type": "object",
+      "required": ["id", "status", "tables", "schedule"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "status": { "const": "priced" },
+        "tables": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/table" }
+        },
+        "schedule": { "$ref": "#/$defs/schedule" },
+        "fees": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "$ref": "#/$defs/fee" } },
+        "fee_overlap": {
+          "description": "当てはまる fees が 2 つ以上のとき。sum は全部足す。\"?\" は分からない（不明）。書かなければ \"?\"",
+          "enum": ["sum", "?"]
+        },
+        "order_requirements": { "$ref": "#/$defs/requirements" },
+        "hours": { "$ref": "#/$defs/hours" },
+        "min_stay": { "type": "integer", "minimum": 1, "maximum": 720 },
+        "last_entry": { "$ref": "#/$defs/shop_last_entry" },
+        "notes": { "$ref": "#/$defs/notes" },
+        "notices": { "$ref": "#/$defs/notices" },
+        "changed_at": { "$ref": "defs.schema.json#/$defs/seconds" },
+        "name": { "$ref": "#/$defs/info_name" },
+        "url": { "$ref": "#/$defs/info_url" },
+        "prefecture": { "$ref": "#/$defs/info_string" },
+        "address": { "$ref": "#/$defs/info_string" },
+        "access": { "$ref": "#/$defs/info_string" },
+        "lat": { "$ref": "#/$defs/lat" },
+        "lng": { "$ref": "#/$defs/lng" },
+        "closed": { "type": "boolean" }
+      }
+    },
+    "unknown": {
+      "type": "object",
+      "required": ["id", "status", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "status": { "const": "unknown" },
+        "reason": { "$ref": "defs.schema.json#/$defs/shop_reason" },
+        "detail": {
+          "description": "変換の内部の理由（v2 の reason など）。画面には出さない",
+          "$ref": "defs.schema.json#/$defs/short_text"
+        },
+        "price_hint": {
+          "description": "最低料金（「〜」付き）。見積りではない。価格順に使わない",
+          "type": "object",
+          "required": ["min", "text"],
+          "additionalProperties": false,
+          "properties": {
+            "min": { "type": "integer", "minimum": 0, "maximum": 100000 },
+            "text": { "$ref": "defs.schema.json#/$defs/short_text" }
+          }
+        },
+        "hours": { "$ref": "#/$defs/hours" },
+        "notes": { "$ref": "#/$defs/notes" },
+        "notices": { "$ref": "#/$defs/notices" },
+        "changed_at": { "$ref": "defs.schema.json#/$defs/seconds" },
+        "name": { "$ref": "#/$defs/info_name" },
+        "url": { "$ref": "#/$defs/info_url" },
+        "prefecture": { "$ref": "#/$defs/info_string" },
+        "address": { "$ref": "#/$defs/info_string" },
+        "access": { "$ref": "#/$defs/info_string" },
+        "lat": { "$ref": "#/$defs/lat" },
+        "lng": { "$ref": "#/$defs/lng" },
+        "closed": { "type": "boolean" }
+      }
+    },
+    "info_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "info_url": { "type": "string", "pattern": "^https://[^\\s]+$", "maxLength": 500 },
+    "info_string": { "type": "string", "maxLength": 500 },
+    "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+    "lng": { "type": "number", "minimum": -180, "maximum": 180 },
+    "table": {
+      "type": "object",
+      "required": ["customers", "bands", "plans"],
+      "additionalProperties": false,
+      "properties": {
+        "customers": { "$ref": "defs.schema.json#/$defs/customers" },
+        "bands": {
+          "description": "単位料金の時間帯。from の順に並べ、重ねない。unit のプランが band の番号で指す",
+          "type": "array",
+          "maxItems": 12,
+          "items": { "$ref": "defs.schema.json#/$defs/window" }
+        },
+        "plans": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": { "$ref": "#/$defs/plan" }
+        },
+        "notes": { "$ref": "#/$defs/notes" }
+      }
+    },
+    "plan": {
+      "oneOf": [{ "$ref": "#/$defs/unit_plan" }, { "$ref": "#/$defs/free_plan" }, { "$ref": "#/$defs/pack_plan" }]
+    },
+    "unit_plan": {
+      "type": "object",
+      "required": ["kind", "name", "category", "band", "unit", "rows"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "unit" },
+        "name": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "category": { "const": "slot" },
+        "band": { "type": "integer", "minimum": 0, "maximum": 11 },
+        "unit": { "enum": [10, 15, 30, 60] },
+        "first_minutes": {
+          "description": "「初回 30 分、以降 15 分」の初回の長さ。あれば各行に first を書く",
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 180,
+          "multipleOf": 5
+        },
+        "group": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "customers": { "$ref": "defs.schema.json#/$defs/customers" },
+        "course": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "rows": { "$ref": "#/$defs/rows" },
+        "last_entry": { "$ref": "#/$defs/plan_last_entry" },
+        "people_min": { "type": "integer", "minimum": 2, "maximum": 30 },
+        "conditions": { "$ref": "#/$defs/conditions" },
+        "drink": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "drink_for": { "$ref": "#/$defs/drink_for" },
+        "order_requirements": { "$ref": "#/$defs/requirements" }
+      }
+    },
+    "free_plan": {
+      "type": "object",
+      "required": ["kind", "name", "category", "window", "rows"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "free" },
+        "name": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "category": { "enum": ["free", "night", "endless", "pack"] },
+        "window": { "$ref": "defs.schema.json#/$defs/window" },
+        "group": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "customers": { "$ref": "defs.schema.json#/$defs/customers" },
+        "course": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "rows": { "$ref": "#/$defs/rows" },
+        "last_entry": { "$ref": "#/$defs/plan_last_entry" },
+        "people_min": { "type": "integer", "minimum": 2, "maximum": 30 },
+        "conditions": { "$ref": "#/$defs/conditions" },
+        "drink": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "drink_for": { "$ref": "#/$defs/drink_for" },
+        "order_requirements": { "$ref": "#/$defs/requirements" }
+      }
+    },
+    "pack_plan": {
+      "type": "object",
+      "required": ["kind", "name", "category", "window", "minutes", "rows"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "pack" },
+        "name": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "category": { "enum": ["free", "night", "endless", "pack"] },
+        "window": { "$ref": "defs.schema.json#/$defs/window" },
+        "minutes": { "type": "integer", "minimum": 30, "maximum": 720 },
+        "group": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "customers": { "$ref": "defs.schema.json#/$defs/customers" },
+        "course": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "rows": { "$ref": "#/$defs/rows" },
+        "last_entry": { "$ref": "#/$defs/plan_last_entry" },
+        "people_min": { "type": "integer", "minimum": 2, "maximum": 30 },
+        "conditions": { "$ref": "#/$defs/conditions" },
+        "drink": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "drink_for": { "$ref": "#/$defs/drink_for" },
+        "order_requirements": { "$ref": "#/$defs/requirements" }
+      }
+    },
+    "rows": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 12,
+      "items": { "$ref": "#/$defs/row" }
+    },
+    "row": {
+      "type": "object",
+      "required": ["label", "days", "prices"],
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "description": "公式の曜日の表記（表示用。エンジンは読まない）",
+          "$ref": "defs.schema.json#/$defs/short_text"
+        },
+        "days": { "$ref": "defs.schema.json#/$defs/days" },
+        "prices": {
+          "description": "customers の順。unit は 1 単位、free・pack は 1 回の 1 人あたり",
+          "$ref": "defs.schema.json#/$defs/cells"
+        },
+        "first": {
+          "description": "first_minutes のあるプランだけ。初回の金額（customers の順）",
+          "$ref": "defs.schema.json#/$defs/cells"
+        }
+      }
+    },
+    "le_value": {
+      "anyOf": [
+        { "$ref": "defs.schema.json#/$defs/clock" },
+        { "const": "?" },
+        {
+          "type": "object",
+          "required": ["before_close"],
+          "additionalProperties": false,
+          "properties": { "before_close": { "type": "integer", "minimum": 0, "maximum": 600 } }
+        }
+      ]
+    },
+    "plan_last_entry": {
+      "description": "null か書かない: プランの最終受付の記載なし。値: 全日同じ。配列: 曜日ごと（行と同じ選び方）",
+      "anyOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/le_value" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "required": ["days", "at"],
+            "additionalProperties": false,
+            "properties": {
+              "days": { "$ref": "defs.schema.json#/$defs/days" },
+              "at": { "$ref": "#/$defs/le_value" }
+            }
+          }
+        }
+      ]
+    },
+    "shop_last_entry": {
+      "description": "店全体の最終受付。\"?\" は記載はあるが読めない（注記だけ。確かさは変えない）",
+      "$ref": "#/$defs/le_value"
+    },
+    "schedule": {
+      "type": "object",
+      "required": ["regular"],
+      "additionalProperties": false,
+      "properties": {
+        "regular": { "$ref": "#/$defs/schedule_part" },
+        "solo": { "$ref": "#/$defs/schedule_part" }
+      }
+    },
+    "schedule_part": {
+      "type": "object",
+      "required": ["base", "periods"],
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "description": "期間の外の表（tables の番号）。\"?\" は期間の外も不明",
+          "anyOf": [{ "type": "integer", "minimum": 0, "maximum": 63 }, { "const": "?" }]
+        },
+        "periods": {
+          "type": "array",
+          "maxItems": 400,
+          "items": { "$ref": "#/$defs/period" }
+        },
+        "seasons": {
+          "description": "店のデータが通常どおりと明示している注意する時期の id",
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": { "$ref": "defs.schema.json#/$defs/code" }
+        }
+      }
+    },
+    "period": {
+      "type": "object",
+      "required": ["from", "to", "table", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "$ref": "defs.schema.json#/$defs/date_or_null" },
+        "to": { "$ref": "defs.schema.json#/$defs/date_or_null" },
+        "table": {
+          "description": "番号: その表。\"?\": 不明。番号の配列: どれかだが公式で決まらない（幅）",
+          "anyOf": [
+            { "type": "integer", "minimum": 0, "maximum": 63 },
+            { "const": "?" },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": { "type": "integer", "minimum": 0, "maximum": 63 }
+            }
+          ]
+        },
+        "label": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "reason": { "$ref": "defs.schema.json#/$defs/period_reason" }
+      }
+    },
+    "fee": {
+      "type": "object",
+      "required": ["code", "text", "per", "amount"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "enum": ["flat", "solo_extra", "room", "course", "other"] },
+        "text": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "per": { "enum": ["person_visit", "person_unit", "room_visit"] },
+        "amount": {
+          "anyOf": [{ "type": "integer", "minimum": 0, "maximum": 100000 }, { "const": "?" }]
+        },
+        "when": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "people": { "type": "integer", "minimum": 1, "maximum": 30 },
+            "people_min": { "type": "integer", "minimum": 2, "maximum": 30 },
+            "customers": { "$ref": "defs.schema.json#/$defs/customers" },
+            "course": { "$ref": "defs.schema.json#/$defs/short_text" }
+          }
+        },
+        "applies_to": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": { "enum": ["unit", "free", "pack"] }
+        }
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "required": ["code", "text"],
+        "additionalProperties": false,
+        "properties": {
+          "code": { "enum": ["one_drink", "one_order", "other"] },
+          "text": { "$ref": "defs.schema.json#/$defs/short_text" }
+        }
+      }
+    },
+    "conditions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "required": ["code", "text"],
+        "additionalProperties": false,
+        "properties": {
+          "code": { "enum": ["coupon", "app", "reservation", "campaign", "other"] },
+          "text": { "$ref": "defs.schema.json#/$defs/short_text" }
+        }
+      }
+    },
+    "drink_for": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "defs.schema.json#/$defs/customer" },
+      "additionalProperties": { "$ref": "defs.schema.json#/$defs/short_text" }
+    },
+    "hours": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "text": { "$ref": "defs.schema.json#/$defs/text" },
+        "week": {
+          "description": "曜日・祝日・祝前日ごとの [開店, 閉店]。null は休み、\"?\" は分からない。祝日 > 祝前日 > 曜日の順に引く",
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "mon": { "$ref": "#/$defs/day_hours" },
+            "tue": { "$ref": "#/$defs/day_hours" },
+            "wed": { "$ref": "#/$defs/day_hours" },
+            "thu": { "$ref": "#/$defs/day_hours" },
+            "fri": { "$ref": "#/$defs/day_hours" },
+            "sat": { "$ref": "#/$defs/day_hours" },
+            "sun": { "$ref": "#/$defs/day_hours" },
+            "hol": { "$ref": "#/$defs/day_hours" },
+            "pre_hol": { "$ref": "#/$defs/day_hours" }
+          }
+        },
+        "overrides": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["from", "to", "hours"],
+            "additionalProperties": false,
+            "properties": {
+              "from": { "$ref": "defs.schema.json#/$defs/date" },
+              "to": { "$ref": "defs.schema.json#/$defs/date" },
+              "hours": { "$ref": "#/$defs/day_hours" },
+              "label": { "$ref": "defs.schema.json#/$defs/short_text" }
+            }
+          }
+        }
+      }
+    },
+    "day_hours": {
+      "anyOf": [{ "$ref": "defs.schema.json#/$defs/open_close" }, { "type": "null" }, { "const": "?" }]
+    },
+    "notes": {
+      "description": "表示だけの注記。金額に関わる注記は、変換が \"?\"・期間・店の unknown に直してから入れる",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": { "$ref": "defs.schema.json#/$defs/text" }
+    },
+    "notices": {
+      "description": "期間の告知の原文と、読めた期間（表示用。効き方は schedule に書く）",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["text", "from", "to"],
+        "additionalProperties": false,
+        "properties": {
+          "text": { "$ref": "defs.schema.json#/$defs/text" },
+          "from": { "$ref": "defs.schema.json#/$defs/date_or_null" },
+          "to": { "$ref": "defs.schema.json#/$defs/date_or_null" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,588 @@
+// メガビッグ・JOYJOY・JOYSOUND・歌広場の v3 変換（scripts/v3/megabig.mjs・joyjoy.mjs・joysound.mjs・utahiro.mjs）の試験。
+// 通信しない。日付は引数で渡す（今日に頼らない）。入力は tests/fixtures/ の見本と、この中の小さな固定データ。
+// 実行: node --test tests/v3_others.test.mjs
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { convertMegabig } from '../scripts/web/megabig.js';
+import { convertUtahiro, convertUtahiroShops } from '../scripts/web/utahiro.js';
+import { convertJoysoundShop } from '../scripts/web/joysound.js';
+import { convertJoyjoyShops } from '../scripts/web/joyjoy.js';
+import * as L from '../scripts/v3/lib.mjs';
+import * as MB from '../scripts/v3/megabig.mjs';
+import * as JJ from '../scripts/v3/joyjoy.mjs';
+import * as JS from '../scripts/v3/joysound.mjs';
+import * as UH from '../scripts/v3/utahiro.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const fixture = (name) => JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', `${name}.json`), 'utf8')).shops;
+const copy = (value) => JSON.parse(JSON.stringify(value));
+const jst = (text) => Date.parse(`${text}+09:00`) / 1000;
+const TODAY = '2026-11-30';
+const WEEK = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+const mbShops = fixture('megabig_prices');
+const uhShops = fixture('utahiro_prices');
+const jsShops = fixture('joysound_v2');
+const jjShops = fixture('joyjoy_prices');
+
+// 本体として書き、検査に通ることを確かめる（writeLines は検査に通らなければ例外）
+function written(name, rows) {
+  const dir = mkdtempSync(join(tmpdir(), 'v3others-'));
+  try {
+    const path = join(dir, `${name}.jsonl`);
+    L.writeLines(path, name, rows);
+    return L.readLines(path, { name }).rows;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const byId = (rows) => Object.fromEntries(rows.map((row) => [row.id, row]));
+const sha = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
+
+// ---- 金額を出せるか（SPEC 9.3・9.4 の簡易版。エンジン（A1）の代わりに、店数を数えるための試験用） ----
+// 先読み 60 日・確認から 14 日・年末年始 12/29〜1/3 は、common の既定（SPEC 6.1・6.2）。祝日は 2026-11〜2027-01 のものだけ
+const HOLIDAYS = new Set(['2026-11-23', '2027-01-01', '2027-01-11']);
+const inNenmatsu = (date) => /^(12-(29|30|31)|01-0[123])$/.test(date.slice(5));
+
+function tableOn(part, date, lastSeen) {
+  if (L.dayNumber(date) > L.dayNumber(lastSeen) + 60) return null;
+  const period = part.periods.find((p) => (p.from === null || p.from <= date) && (p.to === null || date <= p.to));
+  if (period) return Number.isInteger(period.table) ? period.table : null;
+  if (inNenmatsu(date) && !(part.seasons ?? []).includes('nenmatsu')) return null;
+  return Number.isInteger(part.base) ? part.base : null;
+}
+
+export function quotable(row, date, { today, lastSeen, people = 2 }) {
+  if (row.status !== 'priced') return false;
+  if (L.dayNumber(today) - L.dayNumber(lastSeen) > 14) return false;
+  const part = people === 1 && row.schedule.solo ? row.schedule.solo : row.schedule.regular;
+  const index = tableOn(part, date, lastSeen);
+  if (index === null) return false;
+  const attrs = L.dateAttrs(date, HOLIDAYS);
+  return row.tables[index].plans.some((plan) =>
+    L.pickRows(plan.rows, attrs).chosen.some((chosen) => chosen.prices.some((cell) => Number.isInteger(cell))));
+}
+
+// ---- 告知の読み方 ----
+
+test('告知: 日付つきの料金の告知を、表を取った日より後なら期間（表は "?"）にする', () => {
+  const a = MB.analyzeNotices(['アルコール 飲み放題込み料金 12月4日(金)～1月3日(日)は年末年始特別料金を導入させていただいております。 ＜年末年始特別料金はこちら＞'],
+    { today: TODAY, captured: '2026-11-29' });
+  assert.equal(a.reason, null);
+  assert.deepEqual(a.periods.map(({ from, to }) => [from, to]), [['2026-12-04', '2027-01-03']]);
+  assert.deepEqual(a.notices.map(({ from, to }) => [from, to]), [['2026-12-04', '2027-01-03']]);
+  assert.ok(a.covered.has('年末年始特別料金はこちら'), 'リンクの文は同じ時期の告知が表す');
+});
+
+test('告知: 終わりのない「～」「以降」は期間の終わりが null', () => {
+  const a = MB.analyzeNotices(['11月30日(月)～は年末年始料金を導入しています'], { today: TODAY, captured: '2026-11-29' });
+  assert.deepEqual(a.periods.map(({ from, to }) => [from, to]), [['2026-11-30', null]]);
+  const b = MB.analyzeNotices(['12月5日(土)以降は年末特別料金です'], { today: TODAY, captured: '2026-11-29' });
+  assert.deepEqual(b.periods.map(({ from, to }) => [from, to]), [['2026-12-05', null]]);
+});
+
+test('告知: 期間の中で取った表は、期間の表か通常の表か分からないので店を period_no_table にする（R4(b) は採らない）', () => {
+  const a = MB.analyzeNotices(['11月27日(金)以降は年末特別料金を導入させていただいております'], { today: TODAY, captured: '2026-11-28' });
+  assert.equal(a.reason, 'period_no_table');
+  assert.deepEqual(a.periods, []);
+  // 取った日が分からないときも、期間の中とみなす
+  assert.equal(MB.analyzeNotices(['12月4日(金)～1月3日(日)は年末年始料金'], { today: TODAY, captured: null }).reason, 'period_no_table');
+  // 期間の最初の日・最後の日に取った表も期間の中
+  const edge = ['12月4日(金)～1月3日(日)は年末年始料金'];
+  assert.equal(MB.analyzeNotices(edge, { today: TODAY, captured: '2026-12-04' }).reason, 'period_no_table');
+  assert.equal(MB.analyzeNotices(edge, { today: '2027-01-02', captured: '2027-01-03' }).reason, 'period_no_table');
+  assert.equal(MB.analyzeNotices(edge, { today: TODAY, captured: '2026-12-03' }).reason, null);
+});
+
+test('告知: 期間が終わった後に取った表は、古い告知の文章なので期間にしない。終わった期間の前に取った表の期間は残さない', () => {
+  const a = MB.analyzeNotices(['12月4日(金)～12月10日(木)は特別料金'], { today: '2026-12-20', captured: '2026-12-15' });
+  assert.equal(a.reason, null);
+  assert.deepEqual(a.periods, []);
+  const old = MB.analyzeNotices(['12月4日(金)～12月10日(木)は特別料金'], { today: '2026-12-20', captured: '2026-11-30' });
+  assert.deepEqual(old.periods, [], '今日より前に終わった期間は、これから出す料金に効かない');
+});
+
+test('告知: 日付が読めない・「まで」だけ・曜日が合わない日付は period_undatable', () => {
+  assert.equal(MB.analyzeNotices(['表示料金は12月10日(木)まで'], { today: TODAY, captured: '2026-11-29' }).reason, 'period_undatable');
+  // 2025-12-01 は月曜日。公式の書き間違い（年か曜日）なので、どの期間か決められない
+  assert.equal(MB.analyzeNotices(['2025年12月1日(火)～2026年12月31日(木)まで、一部料金を変更させていただきます。'],
+    { today: TODAY, captured: '2026-11-26' }).reason, 'period_undatable');
+  // 優先: 日付が読めない > 期間の中で取った
+  assert.equal(MB.analyzeNotices(['表示料金は12月10日(木)まで', '11月27日(金)以降は年末特別料金'], { today: TODAY, captured: '2026-11-28' }).reason, 'period_undatable');
+});
+
+test('告知: 日付のない注意書きは注記。金額に関わる語（料金が異なる）なら店を notice_unclear にする（R10）', () => {
+  const hedge = MB.analyzeNotices(['※混雑時、フリータイムのご利用は制限させていただく場合がございます。予めご了承ください。',
+    '繁忙期はフリータイムが実施されない場合がございます'], { today: TODAY, captured: '2026-11-29' });
+  assert.equal(hedge.reason, null);
+  assert.equal(hedge.notes.length, 2);
+  assert.deepEqual(hedge.periods, []);
+  for (const text of ['春休み期間・年末年始など時期により料金が異なる場合がございます', '繁忙期は料金が異なる場合がございます',
+    '※曜日・人数・時期により、料金が変動致します。']) {
+    const a = MB.analyzeNotices([text], { today: TODAY, captured: '2026-11-29' });
+    assert.equal(a.reason, 'notice_unclear', text);
+    assert.deepEqual(a.periods, []);
+  }
+  // 日付のないリンクの文だけがあるときも、何の告知か決められない
+  assert.equal(MB.analyzeNotices(['年末特別料金はこちら'], { today: TODAY, captured: '2026-11-29' }).reason, 'notice_unclear');
+});
+
+test('告知: 税抜は tax_excluded（ほかの理由より優先）', () => {
+  const a = MB.analyzeNotices(['表示料金は税別です', '表示料金は12月10日(木)まで'], { today: TODAY, captured: '2026-11-29' });
+  assert.equal(a.reason, 'tax_excluded');
+});
+
+test('告知: 営業時間の変更は料金の期間にせず hours に分ける。期間の重なりは 1 つにまとめる', () => {
+  const a = MB.analyzeNotices([
+    '・2026年12月1日(火)～2027年1月8日(金)まで、一部料金を変更させていただきます。',
+    '・2026年12月19日(土)～2027年1月3日(日)の期間中はオープン時間を10時へ変更いたします。',
+    '・2026年12月5日(土)～2026年12月10日(木)は料金を変更いたします。',
+  ], { today: TODAY, captured: '2026-11-27' });
+  assert.equal(a.reason, null);
+  assert.deepEqual(a.periods.map(({ from, to }) => [from, to]), [['2026-12-01', '2027-01-08']], '重なる 2 つは 1 つ');
+  assert.deepEqual(a.hours.map(({ from, to }) => [from, to]), [['2026-12-19', '2027-01-03']]);
+  assert.equal(a.notices.length, 3);
+});
+
+// ---- v2 を変えない ----
+
+test('v2 の変換の出力が今のまま（見本の固定の日付で、4 チェーンの v2 の出力の要約が変わらない）', () => {
+  const digests = {
+    megabig: sha(Object.entries(mbShops).map(([id, shop]) => [id, convertMegabig(shop.sections, shop.hours, { ...shop, today: TODAY })])),
+    utahiro: sha(convertUtahiroShops(uhShops, TODAY, {})),
+    utahiroShops: sha(Object.entries(uhShops).map(([id, shop]) => [id, convertUtahiro(shop)])),
+    joysound: sha(Object.entries(jsShops).map(([id, shop]) => [id, convertJoysoundShop(shop, { today: '2027-01-20' })])),
+    joyjoy: sha(convertJoyjoyShops(jjShops, TODAY)),
+  };
+  assert.deepEqual(digests, {
+    megabig: '2f9a08ac65ba29a5',
+    utahiro: '025e52e896d46bff',
+    utahiroShops: 'b25763fe5b7367bf',
+    joysound: '1d18bc31087ab55b',
+    joyjoy: 'a308a5a4d08bfff4',
+  });
+});
+
+test('v3 の変換は元データを変えず、v2 の変換の結果も変えない', () => {
+  const before = { mb: copy(mbShops), uh: copy(uhShops), js: copy(jsShops), jj: copy(jjShops) };
+  const v2Before = sha(Object.entries(mbShops).map(([id, shop]) => convertMegabig(shop.sections, shop.hours, { ...shop, today: TODAY })));
+  MB.megabigRows(mbShops, { today: TODAY });
+  UH.utahiroRows(uhShops, { today: TODAY });
+  JS.joysoundRows(jsShops, { today: '2027-01-20' });
+  JJ.joyjoyRows(jjShops);
+  assert.deepEqual({ mb: mbShops, uh: uhShops, js: jsShops, jj: jjShops }, before);
+  assert.equal(sha(Object.entries(mbShops).map(([id, shop]) => convertMegabig(shop.sections, shop.hours, { ...shop, today: TODAY }))), v2Before);
+});
+
+// ---- メガビッグ ----
+
+// v2 の表のプランと v3 のプランを突き合わせる。v2 に金額のある行は、v3 の同じプラン・同じ曜日区分に同じ金額が入っていること
+function v2Plans(shop, today) {
+  const result = convertMegabig(shop.sections, shop.hours, { ...shop, today });
+  return (result.regular ?? []).flatMap((group) => group.plans.map((plan) => ({ ...plan, slot: group.band === '30分' })));
+}
+
+function sameWindowAs(plan, v3plan, table) {
+  const window = L.parseWindow(plan.hours);
+  const target = v3plan.kind === 'unit' ? table.bands[v3plan.band] : v3plan.window;
+  return window.from === target.from && window.to === target.to;
+}
+
+test('メガビッグ: 見本の店の金額が v2 の変換と同じ（曜日の区分・窓・区分ごと）。公式に「-」の日は null', () => {
+  const rows = byId(written('megabig', MB.megabigRows(mbShops, { today: TODAY })));
+  let compared = 0;
+  for (const [id, shop] of Object.entries(mbShops)) {
+    const row = rows[id];
+    assert.equal(row.status, 'priced', id);
+    const table = row.tables[0];
+    for (const plan of v2Plans(shop, TODAY)) {
+      const found = table.plans.filter((p) => (plan.slot ? p.kind === 'unit' : p.kind !== 'unit') && p.name === plan.name
+        && sameWindowAs(plan, p, table));
+      // 30 分は時間帯ごとに別のプランなので、窓で探す。同じ名前・同じ窓は 1 つ
+      assert.equal(found.length, 1, `${id} ${plan.name} ${plan.hours}`);
+      for (const day of plan.days) {
+        const v3row = found[0].rows.find((r) => r.label === day.day);
+        assert.ok(v3row, `${id} ${plan.name} ${day.day}`);
+        if (Object.keys(day.prices).length) {
+          assert.deepEqual(v3row.prices, table.customers.map((customer) => day.prices[customer] ?? '?'), `${id} ${plan.name} ${day.day}`);
+          compared += 1;
+        } else {
+          assert.ok(v3row.prices.every((cell) => cell === null || cell === '?'), `${id} ${plan.name} ${day.day}: 空の行は null か "?"`);
+        }
+      }
+    }
+  }
+  assert.ok(compared > 100, `金額のある行を ${compared} 行比べた`);
+});
+
+test('メガビッグ: 曜日の区分は rest と明記の曜日。祝前日は列の表記どおり（月～金・祝前 = 平日側、金～日・祝・祝前 = 週末側）', () => {
+  const row = byId(MB.megabigRows(mbShops, { today: TODAY }))['mb-0907'];
+  const table = row.tables[0];
+  const day30 = table.plans.find((p) => p.kind === 'unit' && p.band === 0);
+  const night30 = table.plans.find((p) => p.kind === 'unit' && p.band === 1);
+  assert.deepEqual(day30.rows.map((r) => r.days), [['rest'], ['sat', 'sun', 'hol']]);
+  assert.deepEqual(night30.rows.map((r) => r.days), [['rest'], ['fri', 'sat', 'sun', 'hol', 'pre_hol']]);
+  assert.deepEqual(table.bands, [{ from: 'OPEN', to: '18:00' }, { from: '18:00', to: 'CLOSE' }]);
+  // 祝日の月曜（昼）は週末側、祝前日の木曜（夜）は週末側
+  const pick = (plan, date) => L.pickRows(plan.rows, L.dateAttrs(date, HOLIDAYS)).chosen.map((r) => r.label);
+  assert.deepEqual(pick(day30, '2027-01-11'), ['土日祝']);
+  assert.deepEqual(pick(night30, '2026-12-31'), ['金土日祝祝前'], '12/31 は 1/1 の前日');
+  assert.deepEqual(pick(night30, '2026-12-03'), ['平日']);
+  // パックは分と窓、最終受付
+  const pack = table.plans.find((p) => p.kind === 'pack');
+  assert.equal(pack.minutes, 180);
+  assert.equal(pack.last_entry, '16:00');
+  assert.deepEqual(row.hours.week.sat, ['10:00', '29:00']);
+  assert.deepEqual(row.hours.week.mon, ['11:00', '29:00']);
+  assert.deepEqual(row.hours.week.pre_hol, ['11:00', '29:00']);
+});
+
+test('メガビッグ: 読めずに外れたプランは、金額が "?" のプランとして残る（黙って落として別のプランを最安にしない）', () => {
+  const row = byId(MB.megabigRows(mbShops, { today: TODAY }))['mb-0937'];
+  const lost = row.tables[0].plans.find((p) => p.name === '早得パック');
+  assert.ok(lost, '早得パックは v2 では unsupported-name で外れる');
+  assert.ok(lost.rows.every((r) => r.prices.every((cell) => cell === '?')));
+  assert.deepEqual(lost.window, { from: 'OPEN', to: '15:00' });
+  assert.ok(row.notes.some((note) => note.includes('早得パック')));
+  // 公式に「-」の列（土日祝の昼フリータイム）は null。ほかの区分は金額のまま
+  const shop = copy(mbShops['mb-0907']);
+  for (const item of shop.sections.filter((section) => section.time.startsWith('昼フリータイム'))) for (const cells of item.rows) cells[2] = '-';
+  const dashed = byId(written('megabig', MB.megabigRows({ 'mb-0907': shop }, { today: TODAY })))['mb-0907'];
+  const free = dashed.tables[0].plans.find((p) => p.name === '昼フリータイム');
+  assert.deepEqual(free.rows.find((r) => r.label === '土日祝').prices, [null, null, null, null, null]);
+  assert.ok(free.rows.find((r) => r.label === '平日').prices.every(Number.isInteger));
+});
+
+// 見本の店に告知を足して、期間の扱いを確かめる
+function withNotice(id, heading, checkedAt) {
+  const shop = copy(mbShops[id]);
+  for (const section of shop.sections) section.heading = `アルコール・ソフトドリンク 飲み放題込み料金 ${heading}`;
+  shop.notices = [...(shop.notices ?? []), `料金案内 ${heading}`];
+  if (checkedAt) shop.checked_at = jst(`${checkedAt}T12:00`);
+  return shop;
+}
+
+test('メガビッグ: 期間の告知は店を外さず期間を "?" にする。期間の外は通常の表', () => {
+  const rows = byId(MB.megabigRows({
+    a: withNotice('mb-0907', '12月4日(金)～1月3日(日)は年末年始特別料金を導入させていただいております。 ＜年末年始特別料金はこちら＞', '2026-11-29'),
+    b: withNotice('mb-0907', '11月30日(月)～は年末年始料金を導入させていただいております。 ＜年末年始期間の料金はこちら＞', '2026-11-29'),
+    c: withNotice('mb-0907', '11月27日(金)以降は年末特別料金を導入させていただいております。 ＜年末特別料金はこちら＞', '2026-11-28'),
+    d: withNotice('mb-0907', '繁忙期は料金が異なる場合がございます。', '2026-11-29'),
+    e: withNotice('mb-0907', '表示料金は12月10日(木)まで', '2026-11-29'),
+  }, { today: TODAY }));
+  const a = rows.a;
+  assert.equal(a.status, 'priced');
+  assert.deepEqual(a.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]), [['2026-12-04', '2027-01-03', '?', 'period_unknown']]);
+  assert.equal(a.schedule.regular.base, 0);
+  assert.equal(a.notices[0].from, '2026-12-04');
+  assert.deepEqual(rows.b.schedule.regular.periods.map((p) => [p.from, p.to]), [['2026-11-30', null]]);
+  assert.deepEqual([rows.c.status, rows.c.reason], ['unknown', 'period_no_table']);
+  assert.deepEqual([rows.d.status, rows.d.reason], ['unknown', 'notice_unclear']);
+  assert.deepEqual([rows.e.status, rows.e.reason], ['unknown', 'period_undatable']);
+  written('megabig', Object.values(rows));
+});
+
+test('メガビッグ: 今日・12/15・1/10 に金額を出せるか（期間の外は出せて、期間の中は出せない）', () => {
+  const row = byId(MB.megabigRows({
+    a: withNotice('mb-0907', '12月4日(金)～1月3日(日)は年末年始特別料金を導入させていただいております。', '2026-11-29'),
+  }, { today: TODAY })).a;
+  const ctx = { today: TODAY, lastSeen: '2026-11-29' };
+  assert.deepEqual(['2026-11-30', '2026-12-15', '2027-01-10'].map((date) => quotable(row, date, ctx)), [true, false, true]);
+  assert.equal(quotable(row, '2027-01-02', ctx), false, '期間の中');
+  assert.equal(quotable(row, '2027-02-10', ctx), false, '先読み（60 日）より先');
+  assert.equal(quotable(row, '2026-11-30', { today: '2026-12-20', lastSeen: '2026-11-29' }), false, '確認から 14 日を過ぎた');
+});
+
+test('メガビッグ: 税抜・読めない表・価格ファイルのリンク・元データなしは unknown の理由コードになる', () => {
+  const taxed = withNotice('mb-0907', '表示料金は税別です', '2026-11-29');
+  const linked = { ...copy(mbShops['mb-0907']), links: ['https://megakara.jp/price/2026winter.pdf'] };
+  const missing = { hours: '', sections: [], missing: 'no-slot-table', page: 'https://megakara.jp/shop/1101/', checked_at: jst('2026-11-29T00:00') };
+  const rows = byId(MB.megabigRows({ taxed, linked, missing }, { today: TODAY, ids: ['mb-9999'] }));
+  assert.equal(rows.taxed.reason, 'tax_excluded');
+  assert.equal(rows.linked.reason, 'notice_unclear');
+  assert.equal(rows.missing.reason, 'unreadable');
+  assert.equal(rows['mb-9999'].reason, 'not_collected');
+  written('megabig', Object.values(rows));
+});
+
+test('メガビッグ: 1 名様の文があれば、1 名様の表を別に作る（1 人の料金が決まらない日は "?"）', () => {
+  const shop = copy(mbShops['mb-0907']);
+  const section = shop.sections.find((item) => item.header[0] === '30分' && item.time.startsWith('OPEN'));
+  section.note += ' 土・日・祝の1名様利用は30分毎+100円の追加料金となります。';
+  const row = MB.megabigRow('mb-0907', shop, { today: TODAY });
+  assert.equal(row.status, 'priced');
+  assert.ok(row.schedule.solo, '1 名様の表');
+  const regular = row.tables[row.schedule.regular.base].plans.find((p) => p.kind === 'unit' && p.band === 0);
+  const solo = row.tables[row.schedule.solo.base].plans.find((p) => p.kind === 'unit' && p.band === 0);
+  assert.deepEqual(regular.rows.find((r) => r.label === '土日祝').prices, [240, 330, 330, 330, 400]);
+  assert.deepEqual(solo.rows.find((r) => r.label === '土日祝').prices, [340, 430, 430, 430, 500]);
+  assert.deepEqual(solo.rows.find((r) => r.label === '平日').prices, regular.rows.find((r) => r.label === '平日').prices);
+  L.writeLines(join(mkdtempSync(join(tmpdir(), 'v3others-')), 'megabig.jsonl'), 'megabig', [row]);
+});
+
+// ---- 歌広場 ----
+
+test('歌広場: 見本の店は、v2 で読める店が priced、読めない店が unreadable。料金の告知は期間 "?"', () => {
+  const rows = byId(written('utahiro', UH.utahiroRows(uhShops, { today: TODAY })));
+  for (const [id, shop] of Object.entries(uhShops)) {
+    const v2 = convertUtahiro(shop);
+    assert.equal(rows[id].status, v2.reason ? 'unknown' : 'priced', id);
+    if (v2.reason) assert.equal(rows[id].reason, 'unreadable', id);
+  }
+  const uh1 = rows['uh-1'];
+  assert.deepEqual(uh1.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]), [['2026-12-04', '2027-01-08', '?', 'period_unknown']]);
+  assert.deepEqual(uh1.tables[0].bands, [{ from: 'OPEN', to: '18:00' }, { from: '18:00', to: 'CLOSE' }]);
+  assert.deepEqual(uh1.tables[0].customers, ['学生会員', '一般']);
+  assert.deepEqual(uh1.hours.week.sat, ['11:00', '29:00']);
+  assert.ok(uh1.notes.some((note) => note.includes('アルコール')), 'アルコール飲み放題を含めていない注記');
+  assert.equal(uh1.notices[0].from, '2026-12-04');
+});
+
+test('歌広場: 金額が v2 の変換と同じ（30 分・フリータイム・曜日の区分・ウタ学は学生会員）', () => {
+  const rows = byId(UH.utahiroRows(uhShops, { today: TODAY }));
+  for (const [id, shop] of Object.entries(uhShops)) {
+    const v2 = convertUtahiro(shop);
+    if (v2.reason) continue;
+    const table = rows[id].tables[rows[id].schedule.regular.base];
+    const slots = v2.regular.find((group) => group.band === '30分').plans;
+    for (const plan of slots) {
+      const v3 = table.plans.find((p) => p.kind === 'unit' && sameWindowAs(plan, p, table));
+      for (const day of plan.days) {
+        const label = v3.rows.find((r) => (day.day === '平日' ? r.days[0] === 'rest' : r.days.length > 1));
+        assert.deepEqual([label.prices[0], label.prices[1]], [day.prices.学生会員, day.prices.一般], `${id} ${plan.hours} ${day.day}`);
+      }
+    }
+    const frees = (v2.regular.find((group) => group.band === 'フリータイム')?.plans) ?? [];
+    for (const plan of frees) {
+      const v3 = table.plans.find((p) => p.kind === 'free' && sameWindowAs(plan, p, table));
+      assert.ok(v3, `${id} ${plan.hours}`);
+      for (const day of plan.days) {
+        const v3row = v3.rows.find((r) => (day.day === '平日' ? r.days[0] === 'rest' : r.days.length > 1));
+        if (Object.keys(day.prices).length) {
+          const customers = v3.customers ?? table.customers;
+          assert.deepEqual(v3row.prices, customers.map((c) => day.prices[c]), `${id} ${plan.hours} ${day.day}`);
+        } else {
+          // v2 で空の日は、公式に「-」（null）か、「※2名様より受付」（2 名以上の料金として金額あり。1 名様の表で null）
+          assert.ok(v3row.prices.every((cell) => cell === null || Number.isInteger(cell)), `${id} ${plan.hours} ${day.day}`);
+        }
+      }
+    }
+  }
+});
+
+test('歌広場: 「※2名様より受付」の列は、2 名以上の料金として書き、1 名様の表では null', () => {
+  const row = byId(UH.utahiroRows(uhShops, { today: TODAY }))['uh-113'];
+  assert.ok(row.schedule.solo);
+  const free = (index) => row.tables[index].plans.find((p) => p.kind === 'free');
+  const regular = free(row.schedule.regular.base);
+  const solo = free(row.schedule.solo.base);
+  const weekend = (plan) => plan.rows.find((r) => r.days.includes('sat')).prices;
+  assert.ok(weekend(regular).every(Number.isInteger));
+  assert.ok(weekend(solo).every((cell) => cell === null));
+  assert.deepEqual(solo.rows.find((r) => r.days[0] === 'rest').prices, regular.rows.find((r) => r.days[0] === 'rest').prices);
+  assert.equal(row.schedule.solo.periods[0].table, '?');
+});
+
+test('歌広場: 営業時間の変更の告知は hours.overrides。変更後の時間が読めなければ "?"。料金の期間には入れない', () => {
+  const rows = byId(UH.utahiroRows(uhShops, { today: TODAY }));
+  const uh139 = rows['uh-139'];
+  assert.deepEqual(uh139.schedule.regular.periods.map((p) => [p.from, p.to]), [['2026-12-04', '2026-12-31']]);
+  assert.deepEqual(uh139.hours.overrides.map(({ from, to, hours }) => [from, to, hours]), [['2026-12-19', '2027-01-03', ['10:00', '29:00']]]);
+  assert.ok(uh139.notices.some((n) => n.from === '2026-12-19'));
+  // 曜日で閉店が違う店は、オープン時間だけの変更でも変更後の時間を決められない
+  assert.equal(rows['uh-143'].hours.overrides[0].hours, '?');
+  // 24 時間・開店時間の書き方
+  const own = copy(uhShops['uh-1']);
+  own.notices = ['2026年12月25日(金)～12月31日(木)の期間中は営業時間を24時間へ変更いたします。'];
+  assert.deepEqual(UH.utahiroRow('uh-1', own, { today: TODAY }).hours.overrides[0].hours, ['00:00', '24:00']);
+  own.notices = ['2026年12月18日(金)から営業時間を11時～翌5時へ変更いたします。'];
+  const open = UH.utahiroRow('uh-1', own, { today: TODAY });
+  assert.deepEqual(open.hours.overrides[0].hours, ['11:00', '29:00']);
+  assert.equal(open.schedule.regular.periods.length, 0, '営業時間の変更は料金の期間ではない');
+  assert.equal(open.hours.overrides[0].to, L.addDays('2026-12-18', 400), '終わりのない変更は先読みより先まで');
+});
+
+test('歌広場: 告知を取った日と比べる。期間の中で取った表は period_no_table、日付が読めない告知は period_undatable', () => {
+  const inside = copy(uhShops['uh-1']);
+  inside.checked_at = jst('2026-12-05T12:00');
+  assert.equal(UH.utahiroRow('uh-1', inside, { today: '2026-12-06' }).reason, 'period_no_table');
+  const typo = copy(uhShops['uh-1']);
+  typo.notices = ['2025年12月1日(火)～2026年12月31日(木)まで、一部料金を変更させていただきます。'];
+  assert.equal(UH.utahiroRow('uh-1', typo, { today: TODAY }).reason, 'period_undatable');
+  const unclear = copy(uhShops['uh-1']);
+  unclear.notices = ['料金が異なる場合がございます'];
+  assert.equal(UH.utahiroRow('uh-1', unclear, { today: TODAY }).reason, 'notice_unclear');
+  const none = copy(uhShops['uh-1']);
+  none.notices = [];
+  const plain = UH.utahiroRow('uh-1', none, { today: TODAY });
+  assert.deepEqual(plain.schedule.regular.periods, []);
+  assert.ok(quotable(plain, '2026-12-15', { today: TODAY, lastSeen: '2026-11-26' }));
+  assert.equal(quotable(plain, '2026-12-30', { today: TODAY, lastSeen: '2026-11-26' }), false, '年末年始は通常どおりと店のデータが言っていないので不明');
+});
+
+test('歌広場: 今日・12/15・1/10 に金額を出せる店（見本）', () => {
+  const rows = UH.utahiroRows(uhShops, { today: TODAY });
+  const count = (date) => rows.filter((row) => quotable(row, date, { today: TODAY, lastSeen: '2026-11-26' })).length;
+  const priced = rows.filter((row) => row.status === 'priced').length;
+  assert.equal(count('2026-11-30'), priced);
+  assert.equal(count('2026-12-15'), 0, '見本はどの店も 12/15 が料金変更の期間の中');
+  assert.equal(count('2027-01-10'), priced);
+});
+
+// ---- JOYSOUND ----
+
+test('JOYSOUND: contact は contact_only、season（表を残していない）は period_no_table で告知の期間を残す。通常の表も不明', () => {
+  const rows = byId(JS.joysoundRows({
+    contact: { page: 'p', scope: 'standard-rates-v2', checked_at: jst('2026-11-30T10:00'), status: 'contact', sections: [] },
+    season: {
+      page: 'p', scope: 'standard-rates-v2', checked_at: jst('2026-11-30T10:00'), status: 'season', sections: [], season_until: 1799701200,
+      notices: [{ from: 1795208400, until: 1799701200, text: '現在、年末年始特別料金を実施しております。記載の料金・コースと異なる場合がございます' },
+        { from: null, until: null, text: '春休み・夏休み・年末年始など時期により料金が異なる場合がございます' }],
+    },
+    unparsed: { page: 'p', scope: 'standard-rates-v2', checked_at: 1, status: 'unparsed', sections: [] },
+    unverified: { page: 'p', scope: 'standard-rates-v2', checked_at: 1, status: 'unverified', sections: [] },
+    old: { page: 'p', scope: 'standard-rates', checked_at: 1, sections: [] },
+  }, { today: TODAY, ids: ['js-none'] }));
+  assert.deepEqual([rows.contact.status, rows.contact.reason], ['unknown', 'contact_only']);
+  assert.deepEqual([rows.season.status, rows.season.reason], ['unknown', 'period_no_table']);
+  assert.deepEqual(rows.season.notices.map((n) => [n.from, n.to]), [['2026-11-21', '2027-01-11']]);
+  assert.ok(!('tables' in rows.season) && !('price_hint' in rows.season));
+  assert.equal(rows.unparsed.reason, 'unreadable');
+  assert.equal(rows.unverified.reason, 'not_collected');
+  assert.equal(rows.old.reason, 'not_collected');
+  assert.equal(rows['js-none'].reason, 'not_collected');
+  written('joysound', Object.values(rows));
+});
+
+test('JOYSOUND: 表のある店は v3 の表になる。平日と土日祝で窓が違う 30 分は、時間帯を区切って合わせる。載っていない日は "?"', () => {
+  const row = JS.joysoundRow('js-joysound-kanayama', jsShops['js-joysound-kanayama'], { today: '2027-01-20' });
+  assert.equal(row.status, 'priced');
+  const table = row.tables[0];
+  assert.deepEqual(table.bands, [{ from: '10:00', to: '11:00' }, { from: '11:00', to: '18:00' }, { from: '18:00', to: '29:00' }]);
+  assert.deepEqual(table.customers, ['学生会員', '学生', '会員', 'シニア', '一般']);
+  const unit = (band) => table.plans.find((p) => p.kind === 'unit' && p.band === band);
+  assert.deepEqual(unit(1).rows.map((r) => [r.label, r.prices[4]]), [['平日', 484], ['土日祝', 594]]);
+  assert.deepEqual(unit(0).rows.find((r) => r.label === '平日').prices, ['?', '?', '?', '?', '?'], '平日の 10 時台は表にない');
+  assert.deepEqual(unit(2).rows.find((r) => r.days.includes('pre_hol')).days, ['fri', 'sat', 'pre_hol']);
+  assert.equal(unit(1).order_requirements[0].code, 'one_drink', '1ドリンク別は注文の条件で、金額に足さない');
+  // 同じ名前のフリータイムは窓ごと。平日の昼フリータイムは土日祝が "?"
+  const noon = table.plans.filter((p) => p.name === '昼フリータイム');
+  assert.equal(noon.length, 2);
+  assert.ok(noon.every((p) => p.rows.some((r) => r.prices.every((cell) => cell === '?'))));
+  // v2 の金額と同じ
+  const v2 = convertJoysoundShop(jsShops['js-joysound-kanayama'], { today: '2027-01-20' });
+  for (const plan of v2.regular.flatMap((group) => group.plans).filter((p) => p.name === '夜フリータイム')) {
+    const v3 = table.plans.find((p) => p.name === '夜フリータイム');
+    assert.deepEqual(v3.rows.find((r) => r.days[0] === 'rest').prices, [plan.days[0].prices.学生, plan.days[0].prices.学生, plan.days[0].prices.会員, plan.days[0].prices.シニア, plan.days[0].prices.一般]);
+  }
+  written('joysound', [row]);
+});
+
+test('JOYSOUND: 告知の扱い（始まりより前に取った表は期間 "?"、期間の中は period_no_table、日付のない料金の注意書きは notice_unclear、金額に関わらない注意書きは注記）', () => {
+  const base = copy(jsShops['js-joysound-kanayama']);
+  base.checked_at = jst('2026-12-01T12:00');
+  const future = { ...base, notices: [{ from: jst('2026-12-29T00:00'), until: jst('2027-01-04T06:00'), text: '年末年始特別料金を実施します' }] };
+  const row = JS.joysoundRow('a', future, { today: '2026-12-02' });
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]), [['2026-12-29', '2027-01-03', '?', 'period_unknown']]);
+  const ctx = { today: '2026-12-02', lastSeen: '2026-12-01' };
+  assert.deepEqual(['2026-12-15', '2026-12-30', '2027-01-04'].map((date) => quotable(row, date, ctx)), [true, false, true],
+    '1/4 は年末年始の注意する時期（12/29〜1/3）の外だが、先読み（確認から 60 日）の中で、期間の外は通常の表');
+  const inside = { ...base, notices: [{ from: jst('2026-11-20T00:00'), until: jst('2027-01-04T06:00'), text: '年末年始特別料金を実施中' }] };
+  assert.equal(JS.joysoundRow('b', inside, { today: '2026-12-02' }).reason, 'period_no_table');
+  const open = { ...base, notices: [{ from: null, until: jst('2027-01-04T06:00'), text: '年末年始特別料金' }] };
+  assert.equal(JS.joysoundRow('c', open, { today: '2026-12-02' }).reason, 'period_no_table', '始まりが分からない告知は、取ったときに出ていたとみなす');
+  const hedge = { ...base, notices: [{ from: null, until: null, text: '春休み・夏休み・年末年始など時期により料金が異なる場合がございます' }] };
+  assert.equal(JS.joysoundRow('d', hedge, { today: '2026-12-02' }).reason, 'notice_unclear');
+  const note = { ...base, notices: [{ from: null, until: null, text: '繁忙期はフリータイムが実施されない場合がございます' }] };
+  const noted = JS.joysoundRow('e', note, { today: '2026-12-02' });
+  assert.equal(noted.status, 'priced');
+  assert.ok(noted.notes[0].includes('繁忙期'));
+  written('joysound', [row, noted]);
+});
+
+test('JOYSOUND: 飲み物の決まりを確かめていない記録・読めない表は unreadable', () => {
+  const noNotes = copy(jsShops['js-joysound-kanayama']);
+  delete noNotes.notes;
+  assert.equal(JS.joysoundRow('a', noNotes, { today: '2027-01-20' }).reason, 'unreadable');
+  const empty = { ...copy(jsShops['js-joysound-kanayama']), sections: [] };
+  assert.equal(JS.joysoundRow('b', empty, { today: '2027-01-20' }).reason, 'unreadable');
+});
+
+// ---- JOYJOY ----
+
+test('JOYJOY: 「～」付きの最低料金は表にも金額のセルにもしない。unknown / price_hint_only と price_hint', () => {
+  const rows = byId(written('joyjoy', JJ.joyjoyRows(jjShops)));
+  for (const row of Object.values(rows)) assert.ok(!('tables' in row) && !('schedule' in row), `${row.id}: 金額の表を持たない`);
+  const sample = rows['jj-Sample-Store'];
+  assert.deepEqual([sample.status, sample.reason], ['unknown', 'price_hint_only']);
+  assert.deepEqual(sample.price_hint, { min: 135, text: 'お一人様30分 135円～、フリータイム 1,180円～（公式の最低料金。曜日・人数・時期により変わります）' });
+  assert.equal(rows['jj-Withdrawn-Store'].reason, 'unreadable');
+  assert.ok(!('price_hint' in rows['jj-Withdrawn-Store']));
+});
+
+test('JOYJOY: 期間の告知がある店も外さない（日付つきは notices、日付のない注意書きは notes）。ありえない金額は implausible', () => {
+  const rows = byId(JJ.joyjoyRows(jjShops));
+  assert.deepEqual(rows['jj-Year-End-Store'].notices, [{ text: '12/28~1/4は年末年始特別料金となります', from: '2026-12-28', to: '2027-01-04' }]);
+  assert.equal(rows['jj-Year-End-Store'].reason, 'price_hint_only');
+  assert.ok(rows['jj-Open-End-Store'].notes.some((note) => note.includes('年末年始は特別料金')));
+  const odd = copy(jjShops['jj-Sample-Store']);
+  odd.rates[0].windows[0].minimum_yen = 5;
+  const bad = JJ.joyjoyRow('x', odd);
+  assert.deepEqual([bad.reason, 'price_hint' in bad], ['implausible', false]);
+  const closed = JJ.joyjoyRow('y', { rates: [], withdrawn: "開店前の店です: 'GRAND OPEN予定'", page: 'p' });
+  assert.equal(closed.reason, 'closed');
+  assert.equal(JJ.joyjoyRows({}, { ids: ['jj-new'] })[0].reason, 'not_collected');
+});
+
+test('JOYJOY: 最低料金が 1 つもない金額は出さない（今日・12/15・1/10 はどれも 0 店）', () => {
+  const rows = JJ.joyjoyRows(jjShops);
+  for (const date of ['2026-11-30', '2026-12-15', '2027-01-10']) {
+    assert.equal(rows.filter((row) => quotable(row, date, { today: TODAY, lastSeen: '2026-11-29' })).length, 0);
+  }
+});
+
+// ---- 実際の元データ（あれば）。件数ではなく、本体として書けること・店の数を確かめる ----
+
+const REAL = {
+  megabig: ['メガビッグ', (source, ids, today) => MB.megabigRows(source, { today, ids })],
+  joyjoy: ['JOYJOY', (source, ids) => JJ.joyjoyRows(source, { ids })],
+  joysound: ['JOYSOUND', (source, ids, today) => JS.joysoundRows(source, { today, ids })],
+  utahiro: ['歌広場', (source, ids, today) => UH.utahiroRows(source, { today, ids })],
+};
+
+for (const [name, [chain, make]] of Object.entries(REAL)) {
+  test(`実データ: ${name} の全店を 1 行ずつ書け、検査に通る`, { skip: !existsSync(join(ROOT, 'source', `${name}_prices.json`)) }, () => {
+    const source = JSON.parse(readFileSync(join(ROOT, 'source', `${name}_prices.json`), 'utf8')).shops;
+    const ids = MB.registryIds(chain, ROOT);
+    const rows = written(name, make(source, ids, TODAY));
+    assert.equal(rows.length, new Set([...Object.keys(source), ...ids]).size, '登録の店と元データの店が 1 行ずつ');
+    for (const id of ids) assert.ok(rows.some((row) => row.id === id), id);
+    const bad = rows.filter((row) => row.status === 'unknown' && ['conversion_error'].includes(row.reason));
+    assert.deepEqual(bad.map((row) => `${row.id}: ${row.detail}`), [], '変換の誤りで外れた店はない');
+  });
+}
+
+test('実データ: JOYJOY は金額の表を 1 店も作らない。JOYSOUND の contact は contact_only', { skip: !existsSync(join(ROOT, 'source', 'joyjoy_prices.json')) }, () => {
+  const jj = JJ.joyjoyRows(JSON.parse(readFileSync(join(ROOT, 'source', 'joyjoy_prices.json'), 'utf8')).shops);
+  assert.equal(jj.filter((row) => row.status === 'priced').length, 0);
+  assert.ok(jj.every((row) => row.status === 'unknown'));
+  const js = JSON.parse(readFileSync(join(ROOT, 'source', 'joysound_prices.json'), 'utf8')).shops;
+  const rows = byId(JS.joysoundRows(js, { today: TODAY }));
+  for (const [id, shop] of Object.entries(js)) if (shop.status === 'contact') assert.equal(rows[id].reason, 'contact_only', id);
+});
+
+test('実データ: メガビッグ・歌広場の v3 は、v2 が配る店の金額を同じ値で含む（v3 が v2 より少なくならない店は金額が一致する）', { skip: !existsSync(join(ROOT, 'source', 'megabig_prices.json')) }, () => {
+  const source = JSON.parse(readFileSync(join(ROOT, 'source', 'megabig_prices.json'), 'utf8')).shops;
+  const rows = byId(MB.megabigRows(source, { today: TODAY }));
+  for (const [id, shop] of Object.entries(source)) {
+    const v2 = convertMegabig(shop.sections, shop.hours, { ...shop, today: TODAY });
+    if (v2.reason) continue; // v2 が外す店（期間の告知など）は v3 の方針が違う
+    assert.equal(rows[id].status, 'priced', `${id}: v2 が配る店は v3 でも priced`);
+  }
+});

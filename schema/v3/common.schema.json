@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "common.schema.json",
+  "title": "common の行（kind が common の本体の 2 行目から。SPEC.md 6 章）",
+  "oneOf": [
+    { "$ref": "#/$defs/settings" },
+    { "$ref": "#/$defs/seasons" },
+    { "$ref": "#/$defs/holidays" },
+    { "$ref": "#/$defs/chain" }
+  ],
+  "$defs": {
+    "settings": {
+      "type": "object",
+      "required": ["id", "kind", "horizon_days", "stale_days"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "const": "settings" },
+        "kind": { "const": "settings" },
+        "horizon_days": {
+          "description": "店を最後に公式で確かめた日からこの日数より先の日付は不明（beyond_horizon）",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 366
+        },
+        "stale_days": {
+          "description": "店を最後に公式で確かめてからこの日数を過ぎたら、その店の金額は不明（stale）",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        }
+      }
+    },
+    "seasons": {
+      "type": "object",
+      "required": ["id", "kind", "seasons"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "const": "seasons" },
+        "kind": { "const": "seasons" },
+        "seasons": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["id", "label", "from", "to"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "defs.schema.json#/$defs/code" },
+              "label": { "$ref": "defs.schema.json#/$defs/short_text" },
+              "from": { "$ref": "defs.schema.json#/$defs/month_day" },
+              "to": { "$ref": "defs.schema.json#/$defs/month_day" }
+            }
+          }
+        }
+      }
+    },
+    "holidays": {
+      "type": "object",
+      "required": ["id", "kind", "year", "dates", "source", "retrieved"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^holidays/[0-9]{4}$" },
+        "kind": { "const": "holidays" },
+        "year": { "type": "integer", "minimum": 2000, "maximum": 2100 },
+        "dates": {
+          "description": "その年の国民の祝日・振替休日・国民の休日（内閣府の一覧）。昇順",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 40,
+          "uniqueItems": true,
+          "items": { "$ref": "defs.schema.json#/$defs/date" }
+        },
+        "source": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "retrieved": { "$ref": "defs.schema.json#/$defs/date" }
+      }
+    },
+    "chain": {
+      "type": "object",
+      "required": ["id", "kind", "name", "label", "rules"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^chain/[a-z0-9_]{1,32}$" },
+        "kind": { "const": "chain" },
+        "name": { "$ref": "defs.schema.json#/$defs/name" },
+        "label": { "$ref": "defs.schema.json#/$defs/short_text" },
+        "rules": {
+          "type": "object",
+          "required": ["customers", "solo", "unit_boundary", "overnight_day", "period_day", "day_precedence", "after_plan"],
+          "additionalProperties": false,
+          "properties": {
+            "customers": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_customers" }]
+            },
+            "solo": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_solo" }]
+            },
+            "unit_boundary": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_unit_boundary" }]
+            },
+            "overnight_day": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_day_side" }]
+            },
+            "period_day": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_day_side" }]
+            },
+            "day_precedence": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_precedence" }]
+            },
+            "after_plan": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_after_plan" }]
+            },
+            "horizon_days": { "$ref": "#/$defs/rule_horizon" }
+          }
+        },
+        "labels": {
+          "description": "公式の列の見出し → アプリの区分（変換の記録。エンジンは読まない）",
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": { "type": "string", "minLength": 1, "maxLength": 50 },
+          "additionalProperties": { "$ref": "defs.schema.json#/$defs/customer" }
+        }
+      }
+    },
+    "basis": {
+      "description": "規則の根拠。basis は公式の記述の要約か引用、src は URL か資料の場所、checked は確かめた日",
+      "type": "object",
+      "required": ["basis", "src", "checked"],
+      "properties": {
+        "basis": { "$ref": "defs.schema.json#/$defs/text" },
+        "src": { "$ref": "defs.schema.json#/$defs/text" },
+        "checked": { "$ref": "defs.schema.json#/$defs/date" }
+      }
+    },
+    "rule_customers": {
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "type": "object",
+          "required": ["classes", "map"],
+          "additionalProperties": false,
+          "properties": {
+            "classes": { "$ref": "defs.schema.json#/$defs/customers" },
+            "map": {
+              "description": "チェーンに無い区分 → 払う区分。キーは classes に無い区分、値は classes にある区分",
+              "type": "object",
+              "maxProperties": 4,
+              "propertyNames": { "$ref": "defs.schema.json#/$defs/customer" },
+              "additionalProperties": { "$ref": "defs.schema.json#/$defs/customer" }
+            }
+          }
+        },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    },
+    "rule_solo": {
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "enum": ["same", "overlay"] },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    },
+    "rule_unit_boundary": {
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "enum": ["start"] },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    },
+    "rule_day_side": {
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "enum": ["band_start", "calendar"] },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    },
+    "rule_precedence": {
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "uniqueItems": true,
+            "items": { "$ref": "defs.schema.json#/$defs/attr_token" }
+          }
+        },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    },
+    "rule_after_plan": {
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "enum": ["unit_price"] },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    },
+    "rule_horizon": {
+      "allOf": [{ "$ref": "#/$defs/basis" }],
+      "type": "object",
+      "required": ["v"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "type": "integer", "minimum": 1, "maximum": 366 },
+        "basis": true,
+        "src": true,
+        "checked": true
+      }
+    }
+  }
+}

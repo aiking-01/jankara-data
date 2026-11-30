@@ -1,0 +1,111 @@
+# scripts/v3 — v3 の変換を書く人への手引き
+
+仕様の正は [schema/v3/SPEC.md](../../schema/v3/SPEC.md)、形は `schema/v3/*.schema.json`、例は `schema/v3/examples/`。
+この手引きと SPEC.md が食い違うときは SPEC.md に従う。SPEC.md・`lib.mjs`・`schema/v3/` は Spec 担当だけが変える。
+直してほしいところがあれば、自分の報告に書く。
+
+## 大原則
+
+料金を推測しない。公式から確定できないものは unknown。特別期間の表が無ければ、その期間に通常料金を出さない。
+誤った金額を出すより、出さないほうがよい。迷ったら `"?"`（セル・期間）か、行ごと `status: "unknown"` にする。
+
+## v2 を変えない
+
+次のファイルと、その出力を変えない（06 §3）。v2 の関数は読むだけなら import してよい。
+
+- `scripts/web/*.js`、`scripts/convert.mjs`、`scripts/publish.py` の v2 の部分
+- `build/*.json`、`dist/manifest.json`、`dist/*.json.xz`
+
+v3 の変換は `scripts/v3/<チェーン>.mjs`（か `.py`）に置き、`build/v3/<name>.jsonl` だけを書く。`dist/` には書かない
+（`dist/v3/` は `publish_v3` が書く）。
+
+## 入力
+
+| 入れるもの | 置き場所 | 注意 |
+|---|---|---|
+| 公式から取った元データ | `source/prices.json`（ジャンカラ）、`source/<チェーン>_prices.json`、`source/ocr.json`（カラオケ館）など | **こちらを優先する。** 期間・注記・「－」の区別は元データにしか残っていない |
+| v2 の変換の結果 | `build/<チェーン>.json` | 読むだけ。v2 の `null` は「－」（提供なし）と「読めない」を区別していない。期間の外の情報も落ちている |
+| 確認日時 | `source/seen.json` | 変換では使わない（`publish_v3` が manifest の `fresh` に使う） |
+
+変換は通信しない。今日の日付（「本日～」の起点、カレンダーの読み）は引数で受け取る（`{ today: 'YYYY-MM-DD' }`、日本時間）。
+
+元データの癖（lib で今の元データ全体を読んでみて見つけたもの）:
+
+- ジャンカラの `source/prices.json` には、`period_tables` の無い店で `regular` に期間タブの欄（昼・夜・深夜）が続けて入っているものがある。
+  そのまま 1 つの表にすると時間帯が重なり、検査に通らない。タブの切れ目は `update_prices.parse_period_tabs` と `scripts/jankara_periods.py` を読む。
+- ジャンカラの元データには、欄の `band` にプラン名（「エンドレスフリータイム」「昼3時間パック」）、プランの `name` に窓の表記（「開店～閉店」）が入り、
+  `hours` が空の欄がある。
+- ビッグエコーなどでは、同じ時間帯に `drink`（「1ドリンク別」「ドリンクバー付」）の違う 30 分の料金が並び、区分の列もプランごとに違う
+  （1ドリンク別は会員・一般、ドリンクバー付は学生会員・学生）。v3 では時間帯を 1 つにし、`course` と、プランの `customers` で分ける。
+- 窓の読めないプラン（「※土日祝は10時～22時」など）を黙って落とさない。落とすと、ほかのプランを誤って「最安」と言いうる。
+  店を `unknown`（`unreadable`）にするか、落とすならその理由と店の数を報告に書く。
+
+## 出力
+
+- `build/v3/<name>.jsonl`。`<name>` は manifest の名前（`jankara`・`bigecho`・`maneki` など。`^[a-z0-9_]{1,32}$`）。
+- **チェーンの全店を 1 行ずつ書く。** 金額を出せない店も `{"id": …, "status": "unknown", "reason": "<コード>"}` で書く
+  （理由のコードは SPEC.md 8 章）。行の無い店は「取得していない」（`not_collected`）として扱われる。
+- id は v2 と同じ値・同じ型（ジャンカラは整数、ほかは文字列）。
+- 書き出しは必ず `writeLines` を使う。id の順に並べ、検査に通らなければ書かずに例外を投げる。
+
+```js
+import { writeLines } from './lib.mjs';
+writeLines('build/v3/bigecho.jsonl', 'bigecho', rows, { precedence: CHAIN_PRECEDENCE });
+```
+
+`precedence` はそのチェーンの `day_precedence`（common の規則。決まっていなければ省く＝既定 `[["hol"], [月〜日]]`）。
+
+## lib.mjs の部品
+
+| 部品 | すること |
+|---|---|
+| `labelToDays(label, { paired })` | 曜日の表記 → `days`。読めなければ `null`。「平日」は同じプランにほかの行があれば `["rest"]`、1 行だけなら月〜金 |
+| `rowsFromV2(v2rows, customers, { nullAs })` | v2 のプランの `days` → v3 の `rows`。キーの無い区分は `"?"`。**v2 の `null` は既定で `"?"`**。元データで「－」と確かめた変換だけ `{ nullAs: null }` |
+| `presentCustomers(v2rows)`、`pricesArray(prices, customers)` | 区分の並びと、金額の配列 |
+| `completeRows(rows, fill)` | 覆っていない曜日（1 行だけの「平日」なら土・日・祝日）の行を足す。`fill` は `null`（公式の表から提供なしと言える）か `"?"` |
+| `parseWindow(text)` | 「開店～19時」「18時～5時」→ `{from: "18:00", to: "29:00"}`。24 時を超える時計。読めなければ `null` |
+| `parseLastEntry(text, window)` | 「3時※金土祝前 2:30」→ `[{days:["rest"],at:"27:00"},{days:["fri","sat","pre_hol"],at:"26:30"}]`。空なら `null`、読めなければ `undefined`（そのときはプランの `last_entry` を `"?"` にする） |
+| `parseClock`、`clockToMinutes`、`minutesToClock` | 時刻と分 |
+| `categoryOf(name, kind)` | v2 と同じプランの種類（`slot`・`free`・`night`・`endless`・`pack`） |
+| `dedupeTables(tables)` | 同じ中身の表を 1 つにまとめ、`{tables, index}` を返す。期間の `table` は `index` で付け替える |
+| `periodsFromDays(days)`、`mergePeriods(periods)` | 日ごとの対応 `{date, table, label, reason?}` を期間にまとめる |
+| `isDate`、`addDays`、`weekdayOf`、`dateAttrs(date, holidaysSet)`、`pickRows(rows, attrs, precedence)` | 日付と行の選び方（エンジンと同じ決まり。試験に使う） |
+| `REASONS`、`SHOP_REASONS`、`PERIOD_REASONS` | 理由のコード |
+| `validateRow(row, { name, idType, precedence })` | 1 行の検査。誤りの文の配列（空なら合格） |
+| `checkLines(text, { name, precedence })`、`readLines(path)` | 本体全体の検査と読み込み |
+| `canonicalJson`、`compareIds`、`headerFor`、`writeLines` | 決まった書き方と書き出し |
+
+コマンド: `node scripts/v3/lib.mjs check build/v3/*.jsonl` で検査できる（誤りがあれば終了コード 1）。
+
+## 変換の決まり（SPEC.md 5 章の要点）
+
+1. **表 1 つ = ある期間・パターンの料金表の全部。** v2 の「昼・夜・深夜」の欄は 1 つの表にまとめる。単位料金の時間帯は `bands`、
+   フリータイム・パックは `window`。表を作ったら `dedupeTables` でまとめる。どの表も `schedule` から指す。
+2. **曜日:** `labelToDays` で読む。ROUND1 の「土」は公式の意味（土曜と 3 連休の中日）なので、変換が `["sat", "mid3"]` にする。
+   読めない表記がある表は、その店を `unknown`（`unreadable`）にする。
+3. **金額のセル:** 整数（税込の円）・`null`（公式に「－」）・`"?"`（欄はあるが読めない）。税抜しか書いていない表は、店を
+   `unknown`（`tax_excluded`）にする。
+4. **期間:**
+   - 告知の期間に表が無い → その期間を `{"table": "?", "reason": "period_unknown"}`。
+   - 告知の期間の中で取った表しか無い（期間の表か通常の表か分からない）→ 店を `unknown`（`period_no_table`）。
+   - 告知の日付が読めない → 店を `unknown`（`period_undatable`）。
+   - カレンダー（まねきねこ・コート・ダジュール）→ 日ごとの対応を `periodsFromDays` でまとめ、最後の日の翌日から
+     `{"to": null, "table": "?", "reason": "calendar_end"}` を足す（終わりのない項目「1月12日以降」があればそれを使う）。
+   - 「本日～」は変換した日（引数の `today`）から。
+   - 期間の外の表（`base`）は、公式に終わりのない通常の表があるときだけ番号。無ければ `"?"`。
+5. **ジャンカラの年末年始:** 注記「12月の金土日、12月21日～1月3日は年末年始料金を適用」の日付の集合を作る。その日のタブの表が、
+   注記の無い期間の表と同じならその日は `"?"`、違えばその表（06 §2）。例は `schema/v3/examples/jankara.jsonl` の 4 番。
+6. **1 名様:** 公式に 1 名様の料金があれば `schedule.solo` に完全な表を作る（1 名様の欄に載る時間帯だけを差し替え、ほかは通常の表を写す）。
+   店に 1 名様の料金があるのに、ある期間のタブに 1 名様の欄が無ければ、その期間の `solo` は `"?"`。
+7. **料金と注文の条件:** 金額が決まっていて必ず掛かるもの（一律価格など）は `fees`。1ドリンク制・1ドリンク別は `order_requirements`
+   （金額に足さない）。クーポン・アプリ・予約限定などは `conditions`（見積りに使わない）。
+8. **注記:** `notes` は表示だけ。金額に関わる注記は、変換が `"?"`・期間・店の `unknown`（`notice_unclear`）に直してから入れる。
+9. **店の情報**（名前・住所・緯度経度など）はジャンカラの行だけに書く。ほかのチェーンは `chains` にある。
+
+## 試験の書き方
+
+- `tests/v3_<チェーン>.test.mjs`（Python なら `tests/test_v3_<チェーン>.py`）。`node:test` と `node:assert/strict` を使う。
+- 入力は小さな固定データ（`tests/fixtures/v3/<チェーン>/`）。公式に取りに行かない。今日の日付は引数で渡す。
+- 出力は `writeLines` で一時ディレクトリ（`mkdtempSync`）に書いて、検査に通ることを確かめる。
+- 金額だけでなく、`"?"`・期間・`unknown` の理由になる場面（読めない表記、期間の表が無い、税抜など）を必ず入れる。
+- 実行は自分の試験だけ: `node --test tests/v3_<チェーン>.test.mjs`。lib の試験は `node --test tests/v3_lib.test.mjs`。

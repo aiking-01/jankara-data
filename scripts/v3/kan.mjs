@@ -1,0 +1,821 @@
+// カラオケ館の v3 変換。source/ocr.json の「2 回一致した」OCR の読み取りから build/v3/kan.jsonl を作る。
+// 実行: node scripts/v3/kan.mjs [--today YYYY-MM-DD] [--source source/ocr.json] [--out build/v3/kan.jsonl] [--last-seen 店ごとの確認日時.json]
+//
+// 方針（jankara/docs/report/06-integrated-design.md、schema/v3/SPEC.md）
+// - 料金を推測しない。読めないものは "?" か、店ごと unknown。誤った金額を出すより出さない。
+// - OCR の 2 回一致は緩めない。金額・時間帯・曜日・区分・注記の読みが 2 回で完全に同じときだけ使う。
+//   飲み物の見出しをどの列に掛けるか（表示用の drink_for とコース）は、2 回が同じ読みのときだけ使い、違えば「不明」に落とす。
+// - v2（scripts/web/ocr.js と convert.mjs、build/kan.json）は変えない。ocr.js が公開している関数（convertKanShop・withoutPeriods）は
+//   そのまま呼び、公開していない部品（正規表現など）は、読み方を同じにするためにここへ写してある。ocr.js の読み方を変えたら、ここも見直す。
+// - v2 が読める店は、v3 でも同じ金額で読める（試験で v2 の金額と突き合わせる）。v2 が読めなかった形のうち、v3 の形で表せるものだけを足す。
+//
+// v3 で足したもの
+// 1. 「1ドリンク制 or ドリンクバー+¥N」を 2 つのコース（1ドリンク制 / ドリンクバー付き）にする。ドリンクバーの料金 N は
+//    fees の course（1 人 1 回、コースがドリンクバー付きで、会員・一般のとき）。
+// 2. 「別途ドリンクバー¥N をご注文」（朝の時間帯で必須）は、その時間帯をドリンクバー付きのコースだけにして、同じ fees を掛ける。
+// 3. 「ひとりカラオケ +¥N」: 時間帯・曜日・区分が分かる注記は、1 名様の表（schedule.solo）に足した金額で表す。
+//    全時間帯・全曜日・全区分に掛かる注記だけ fees の solo_extra（1 人のとき 1 単位ごと）。時間帯のない注記や、読めない上乗せの文は、
+//    1 名様だけを不明（schedule.solo の base が "?"）にして、2 名以上の金額は出す。
+// 4. 学生・シニアの列の「0円 120分 延長30分…」（平日の学生向けの別のプラン）や空のセルは、その列だけ "?"。
+// 5. 学生・シニアの列の検算（平日が土日祝より高くない、会員の 1/4 から 一般の 1.5 倍の間）。合わなければ店ごと unknown。
+
+import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { convertKanShop, todayJst, withoutPeriods } from '../web/ocr.js';
+import { CUSTOMERS, dedupeTables, labelToDays, parseWindow, writeLines } from './lib.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const NAME = 'kan';
+
+const MAX_SLOT_PRICE = 1500;
+const DAY_SECONDS = 86400;
+const STALE_DAYS = 14;
+// ocr.js の LEGACY_*（確かめた記録がまだない店は、2026-11-25 22:10 UTC の実行で確かめたとみなす。12-10 に切れる）
+const LEGACY_VERIFIED_AT = Date.UTC(2026, 10, 25, 22, 10) / 1000;
+const LEGACY_UNCHECKED = new Set(['123', '167', '205', '24', '63', '84']);
+const UNKNOWN_DRINK = 'ドリンク条件は公式の表で確認';
+const COURSE_ONE = '1ドリンク制';
+const COURSE_BAR = 'ドリンクバー付き';
+const WEEK = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+// ---- 文字（ocr.js と同じ） ----
+
+const norm = (text) => (text ?? '').normalize('NFKC').replace(/\s+/g, '');
+const PICTURE = /<[a-z][^>]*?\s(?:alt|title|aria-label)=(?:"([^"]*)"|'([^']*)')[^>]*>|<img\b[^>]*>/gi;
+const pictureOf = (html) => html.replace(PICTURE, (tag, double, single) => `${tag} 〔画像:${(double ?? single ?? '').replace(/[〔〕<>]/g, '')}〕 `);
+const textOf = (html) => pictureOf(html).replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '')
+  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ');
+
+// <table> を行ごとのセルの配列にする（ocr.js の tablesOf に colspan を足したもの）
+export function tablesOf(html) {
+  return [...html.matchAll(/<table>([\s\S]*?)<\/table>/g)].map((table) => [...table[1].matchAll(/<tr>([\s\S]*?)<\/tr>/g)]
+    .map((row) => [...row[1].matchAll(/<(t[hd])([^>]*)>([\s\S]*?)<\/t[hd]>/g)]
+      .map((cell) => ({ head: cell[1] === 'th', rowspan: /rowspan/.test(cell[2]), text: norm(textOf(cell[0])) }))));
+}
+
+function strayInTable(html) {
+  return [...html.matchAll(/<table>([\s\S]*?)<\/table>/g)].some(([, inner]) =>
+    norm(textOf(inner.replace(/<(th|td)(?:\s[^>]*)?>[\s\S]*?<\/t[hd]>/g, ''))) !== ''
+    || (inner.match(/<tr\b/g) ?? []).length !== (inner.match(/<tr>/g) ?? []).length);
+}
+
+// ---- 読み取りの部品（ocr.js から写したもの） ----
+
+const RANGE = /^(\d{1,2}:\d{2})~(\d{1,2}:\d{2})/;
+const KAN_PRICE = /^¥(\d{1,3}(?:,\d{3})?)$/;
+const TAXED_PRICE = /^¥(\d{1,3}(?:,\d{3})?)\(税込¥(\d{1,3}(?:,\d{3})?)\)$/;
+// 列の見出し → アプリの区分
+const KAN_CUSTOMER = {
+  学生: ['学生会員', '学生'],
+  '学生・シニア': ['学生会員', '学生', 'シニア'],
+  学生シニア: ['学生会員', '学生', 'シニア'],
+  シニア: ['シニア'],
+  会員: ['会員'],
+  '会員・シニア': ['会員', 'シニア'],
+  一般: ['一般'],
+};
+const customerOf = (name) => (Object.hasOwn(KAN_CUSTOMER, name) ? KAN_CUSTOMER[name] : null);
+const isStudentColumn = (name) => ['学生', '学生・シニア', '学生シニア', 'シニア'].includes(name);
+const DAY_LABEL = /^(?:全日|[月火水木金土日祝前・~]+)$/;
+const DRINK_HEAD = /^(?:ドリンクバー付|ソフトドリンク飲み放題|(?:ドリンクバー付)?1ドリンク制(?:or(?:ドリンクバー|ソフトドリンク飲み放題)(?:\+¥\d{3}(?:\(税込¥\d{3}\))?|付))?)$/;
+const isDrinkHead = (text) => text === '' || DRINK_HEAD.test(text);
+
+const BAR_ONLY = /★?(\d{1,2}:\d{2})~(\d{1,2}:\d{2})まで(?:は)?、?ドリンクバーのみの営業となります。?/g;
+const REQUIRED_WORD = /別途(?:ドリンクバー|ソフトドリンク飲み放題)/;
+
+const YEN = String.raw`¥\d{3}(?:\(税込¥\d{3}\))?`;
+const DAYS_WORD = '(?:月~金|月~木|日~木・祝|金・土・祝前日|金・土・日|土・日・祝)';
+const STUDENT_DRINK = String.raw`但し、?(?:1ドリンク制、もしくは)?(?:${DAYS_WORD}?\+?${YEN}、?)+で(?:ドリンクバー|ソフトドリンク飲み放題)`
+  + String.raw`(?:付?をご注文いただきます。?|付?・ソフトクリーム(?:食べ放題)?付|付?&ソフトクリーム付|付き?)?`;
+const STUDENT_CONDITION = String.raw`(?:[\[【]?${STUDENT_DRINK}[\]】]?`
+  + String.raw`|但し、?月~金は1ドリンク制、もしくは\+${YEN}でドリンクバー付をご注文、土・日・祝\+${YEN}でドリンクバー付をご注文いただきます。?`
+  + String.raw`|(?:${DAYS_WORD}\+${YEN}、?)+でドリンクバー付)`;
+const STUDENT_NOTE = new RegExp(String.raw`★?中学生は\d{1,2}時、高校生は\d{1,2}時まで(?:\(土・日・祝は\d{1,2}時まで\))?、?`
+  + String.raw`(?:月~[金土])?(?:[室堂宝全会生料有実]料|料金)¥?0(?:\(土・日・祝は2名様以上対象\))?(?:${STUDENT_CONDITION})?`
+  + String.raw`(?:\(2名様以上対象\))?(?:\(土・日・祝の実施時間は(?:OPEN~\d{1,2}時\/)?\d{1,2}時~\d{1,2}時とさせて頂きます。?`
+  + String.raw`(?:[^()★|]{1,20}店は、実施時間に制限はございません。)?\))?`, 'g');
+const MORNING_NOTE = new RegExp(String.raw`(?:モーニングパック実施中!!)?(?:オープン~12時の間で最大3時間まで利用可能)?`
+  + String.raw`※他のサービスとの併用はできません。OPEN~12:00※最終受付11:00カラオケ\+ドリンクバー`
+  + String.raw`(?:平日|土日・?祝|\d{3}(?:円\(税込\)|\(税込\)円|円))*\+350(?:円\(税込\)|\(税込\)円)でモーニングメニュー1品!!`, 'g');
+const KNOWN_NOTES = [
+  /~?お1[人名]様30分(?:税込)?(?:料金)?~?/g,
+  /★?混雑時はご利用(?:時間)?を制限(?:させていただく場合がございます|、?又は?(?:ご利用を|ご制限を|お制限を)?お断りさせて(?:頂く場合がございます|いただく場合がございます|頂きます))。?/g,
+  STUDENT_NOTE,
+  MORNING_NOTE,
+  /★?ダーツのご利用は、?投げ放題で(?:上記同一料金|30分料金は上記同一|上記料金\+¥\d{2,3})となります。?/g,
+  /★?ドリンクバー選択の(?:学生の)?お客様はソフトクリーム食べ放題となります。?/g,
+  /ドリンクバー飲み放題利用でソフトクリーム\+120円で食べ放題!!/g,
+];
+const DECORATION = /〔画像:(?:illustrationof)?a?(?:swirlof)?(?:soft-?serve|swirl)?icecream(?:cone)?(?:onacone)?(?:illustration)?〕/gi;
+// 消した後に残ってよい文字（区切りと、消した文の括弧の片方）
+const LEFTOVER = /^[|★、。・※()\[\]]*$/;
+
+const SOLO_NOTE = /★?(会員・一般)?\(?(土・?日・?祝)?[(:]?((?:O?OPEN|\d{1,2}:\d{2})~\d{1,2}:\d{2})?\)?の?、?(?:お一人様|ひとりカラオケ)(?:での?|の)ご利用は上記(?:金額|料金)\+¥(\d{1,3})となります。?/g;
+const SOLO_WORD = /お一人様|ひとりカラオケ|お?1[人名]様での/;
+const DARTS = /ダーツのご利用は[^★。]*?となります/g;
+const STUDENT_SOLO = /\(?学生は上記(?:金額|料金)\+¥?\d{2,3}となります。?\)?/;
+
+// 帯に付く括弧は曜日ごとの時刻。帯より狭い曜日があれば読まない
+const minutesOf = (clock) => clock.split(':').reduce((hours, minutes) => Number(hours) * 60 + Number(minutes));
+function spanOf(start, end) {
+  const from = minutesOf(start);
+  let to = minutesOf(end);
+  if (to <= from) to += 1440;
+  return [from, to];
+}
+function narrowed(start, end, rest) {
+  const [from, to] = spanOf(start, end);
+  const notes = [...rest.matchAll(/\(([^()]*)\)/g)].map((match) => match[1]);
+  if (rest.replace(/\([^()]*\)/g, '') !== '') return true;
+  for (const note of notes) {
+    const parts = [...note.matchAll(/(\d{1,2}:\d{2})?~(\d{1,2}:\d{2})?/g)];
+    if (!parts.length || parts.some((part) => !part[1] && !part[2])) return true;
+    for (const [, noteFrom, noteTo] of parts) {
+      if (noteFrom && minutesOf(noteFrom) > from) return true;
+      if (noteTo && spanOf(start, noteTo)[1] < to) return true;
+    }
+  }
+  return false;
+}
+
+function priceOf(text) {
+  const plain = KAN_PRICE.exec(text);
+  if (plain) return Number(plain[1].replace(',', ''));
+  const taxed = TAXED_PRICE.exec(text);
+  if (!taxed) return null;
+  const base = Number(taxed[1].replace(',', ''));
+  const total = Number(taxed[2].replace(',', ''));
+  return Math.abs(total - base * 1.1) < 1 ? total : null;
+}
+
+// 「月~金」と「祝前日」が 2 行に分かれて「月~金祝前日」と読まれる
+const dayText = (text) => text.replace(/^([月火水木金土日]~[月火水木金土日])(祝前日?|祝日?)$/, '$1・$2');
+// 曜日の欄の文字 → days（v3 の語）。読めなければ null
+function daysOf(text) {
+  if (!DAY_LABEL.test(text ?? '')) return null;
+  return labelToDays(dayText(text));
+}
+
+// 学生・シニアの列の、30 分料金ではないセル（平日の学生向けの別のプラン、空）
+const STUDENT_SPECIAL = /^(?:(?:\d{2,3}分)?0円(?:\d{2,3}分)?(?:延長30分¥?\d{2,3}円)?)?$/;
+
+// ---- 飲み物の見出し ----
+
+function headOf(text) {
+  if (/^(?:ドリンクバー付|ソフトドリンク飲み放題)$/.test(text)) return { kind: 'incl', label: text };
+  if (text === '1ドリンク制') return { kind: 'one', label: COURSE_ONE };
+  const choice = /^1ドリンク制or(ドリンクバー|ソフトドリンク飲み放題)(?:\+¥(\d{3})(?:\(税込¥(\d{3})\))?|付)$/.exec(text);
+  if (choice) {
+    let amount = '?';
+    if (choice[2] !== undefined) {
+      amount = Number(choice[2]);
+      if (choice[3] !== undefined) amount = Math.abs(Number(choice[3]) - amount * 1.1) < 1 ? Number(choice[3]) : '?';
+    }
+    return { kind: 'or', amount, label: `1ドリンク制 or ${choice[1]}${typeof amount === 'number' ? `+¥${amount}` : ''}` };
+  }
+  return { kind: null, label: text };
+}
+
+// 表の外か中の「別途ドリンクバー¥N をご注文いただきます」。who: null=全員、'mg'=会員・一般、'stu'=学生・シニア。
+// 曜日で金額が違う形（月~金¥480 土・日・祝¥560）は、学生・シニアの列を "?" にするときだけ許す（金額は使わない）
+const REQUIRED_SENTENCE = new RegExp(String.raw`^(会員・一般|学生・シニア|学生|平日学生0円プランをご利用)?(?:のお客様は、?)?別途(?:ドリンクバー|ソフトドリンク飲み放題)\+?`
+  + String.raw`(¥\d{3}(?:\(税込¥\d{3}\))?|月~金¥\d{3}土・日・祝¥\d{3})をご注文いただきます。?$`);
+function requiredOf(sentence) {
+  const match = REQUIRED_SENTENCE.exec(sentence.replace(/^[|★]+/, ''));
+  if (!match) return null;
+  const who = match[1] === undefined ? null : match[1] === '会員・一般' ? 'mg' : 'stu';
+  const simple = /^¥(\d{3})(?:\(税込¥(\d{3})\))?$/.exec(match[2]);
+  let amount = null;
+  if (simple) {
+    amount = Number(simple[1]);
+    if (simple[2] !== undefined) amount = Math.abs(Number(simple[2]) - amount * 1.1) < 1 ? Number(simple[2]) : null;
+  }
+  if (amount === null && who !== 'stu') return null;
+  return { who, amount };
+}
+
+// 飲み物の見出しを列に対応づける。決められない列は null（その列の飲み物は不明）。
+// - 見出し 1 つ: 会員・一般の列だけの表なら全部の列に。学生・シニアの列もある表では、OCR が学生の列だけに掛かる見出しを
+//   全部の列に広げることがあるので、1ドリンク制と「or ドリンクバー」は会員・一般の列へ、ドリンクバー付は学生・シニアの列へだけ掛ける
+// - 見出し 2 つ: 先頭から学生・シニアの列、後ろが会員・一般の列に並ぶときだけ、1 つずつ掛ける。分けられない並びは全部 null
+function attributeHeads(headTexts, columns) {
+  const attrs = columns.map(() => null);
+  const heads = headTexts.map(headOf);
+  if (!heads.length || heads.some((head) => head.kind === null)) return attrs;
+  const isStudent = columns.map((column) => isStudentColumn(column.name));
+  const lastStudent = isStudent.lastIndexOf(true);
+  const firstMember = isStudent.indexOf(false);
+  const studentsFirst = lastStudent === -1 || firstMember === -1 || lastStudent < firstMember;
+  const members = isStudent.map((value) => !value);
+  const assign = (head, picks) => picks.forEach((pick, index) => { if (pick) attrs[index] = head; });
+  if (heads.length === 1) {
+    if (isStudent.every((value) => !value)) assign(heads[0], members);
+    else if (heads[0].kind === 'incl') assign(heads[0], isStudent);
+    else assign(heads[0], members);
+  } else if (heads.length === 2 && studentsFirst && isStudent.some(Boolean) && members.some(Boolean)) {
+    assign(heads[0], isStudent);
+    assign(heads[1], members);
+  }
+  return attrs;
+}
+
+// 「別途ドリンクバー」の文を表に付ける。付けられなければ false
+function applyRequired(table, requirement) {
+  if (requirement.who === 'stu') {
+    // 学生・シニアの列に、ドリンクバーの注文が別に要る。表せないので、その列は "?"
+    table.columns.forEach((column, index) => {
+      if (isStudentColumn(column.name)) table.rows.forEach((row) => { row.cells[index] = '?'; });
+    });
+    return true;
+  }
+  table.required = requirement;
+  let ok = true;
+  table.columns.forEach((column, index) => {
+    if (requirement.who !== null && isStudentColumn(column.name)) return;
+    const attr = table.attrs[index];
+    if (attr && attr.kind !== 'or') ok = false;
+    else table.attrs[index] = { kind: 'req', amount: requirement.amount, label: `ドリンクバー付き（別途 +¥${requirement.amount}）` };
+  });
+  return ok;
+}
+
+// ---- 1 つの表 ----
+
+// 「別途ドリンクバー」の文がある表（朝の帯）は、形が読めなくても時間帯だけ分かれば、その時間帯の金額を "?" にして残す
+// （v2 は、その表を丸ごと外していた）
+function blankOf(table, why) {
+  return {
+    start: table.start, end: table.end, columns: [], rows: [], required: { who: 'blank', amount: null }, requirement: null,
+    headless: false, attrs: [], blank: true, why,
+  };
+}
+
+export function readTable(rows) {
+  const result = readTableMain(rows);
+  if (!result.reason || !rows.some((row) => row.some((cell) => REQUIRED_WORD.test(cell.text)))) return result;
+  const rangeCell = [rows[0]?.[0], rows[1]?.[0]].find((cell) => cell && RANGE.test(cell.text));
+  const range = rangeCell && RANGE.exec(rangeCell.text);
+  // 曜日ごとの時刻の括弧（帯より狭い）があっても、金額を出さない帯なので、括弧は読まなくてよい
+  if (!range) return result;
+  return blankOf({ start: range[1], end: range[2] }, result.reason);
+}
+
+function readTableMain(rows) {
+  // 表の中の「別途ドリンクバー」の文（セルか行）を取り出す
+  const required = [];
+  const kept = [];
+  for (const row of rows) {
+    const cells = [];
+    for (const cell of row) {
+      if (!REQUIRED_WORD.test(cell.text)) {
+        cells.push(cell);
+        continue;
+      }
+      const found = requiredOf(cell.text);
+      if (!found) return { reason: 'required-bar' };
+      required.push(found);
+    }
+    if (cells.length) kept.push(cells);
+  }
+  if (required.length > 1) return { reason: 'required-bar' };
+  let [first, second, ...body] = kept;
+  if (!first || !second) return { reason: 'table-shape' };
+  let rangeCell = first[0];
+  let heads = first.slice(1);
+  let headRow = second;
+  if (!RANGE.test(first[0]?.text ?? '') && RANGE.test(second[0]?.text ?? '') && !first.some((cell) => RANGE.test(cell.text))) {
+    rangeCell = second[0];
+    heads = first;
+    headRow = [{ text: '' }, ...second.slice(1)];
+  }
+  const range = RANGE.exec(rangeCell?.text ?? '');
+  if (!range) return { reason: 'no-range' };
+  if (narrowed(range[1], range[2], rangeCell.text.slice(range[0].length))) return { reason: 'band-note' };
+  // 区分の見出しが 1 行目に並ぶ表。区分の前に、飲み物の見出しがあってもよい
+  let flat = false;
+  let dropped = 0;
+  if (headRow === second && daysOf(second[0]?.text)) {
+    let split = heads.length;
+    while (split > 0 && customerOf(heads[split - 1].text)) split -= 1;
+    if (split === heads.length) return { reason: 'customer-head' };
+    const drinkHeads = heads.slice(0, split);
+    if (!drinkHeads.every((cell) => isDrinkHead(cell.text))) return { reason: 'unknown-head' };
+    flat = true;
+    headRow = [{ text: '' }, ...heads.slice(split)];
+    dropped = drinkHeads.length;
+    heads = drinkHeads;
+    body = [second, ...body];
+  }
+  if (!body.length) return { reason: 'table-shape' };
+  let skip = 0;
+  while (skip < headRow.length && (headRow[skip].text === '' || /ドリンク/.test(headRow[skip].text))) skip += 1;
+  heads = [...heads, ...headRow.slice(0, skip)];
+  let customers = headRow.slice(skip).map((cell) => cell.text);
+  // 1 行目に入った区分（2 行にまたがる見出し。学生など）は、飲み物の見出しより前にあるときだけ、列の先頭に読む
+  const classAt = heads.map((cell, index) => (cell.text !== '' && customerOf(cell.text) ? index : -1)).filter((index) => index >= 0);
+  const lead = classAt.map((index) => heads[index].text);
+  if (classAt.length) {
+    const firstDrink = heads.findIndex((cell) => cell.text !== '' && !customerOf(cell.text));
+    if (firstDrink !== -1 && classAt.some((index) => index > firstDrink)) return { reason: 'unknown-head' };
+    heads = heads.filter((_, index) => !classAt.includes(index));
+    customers = [...lead, ...customers];
+  }
+  if (!heads.every((cell) => isDrinkHead(cell.text))) return { reason: 'unknown-head' };
+  // 飲み物の見出しごとに「学生 会員 一般」を 2 回繰り返す読み方がある。後ろ半分が空か前半と同じなら前半を使う
+  const half = customers.length / 2;
+  const texts = (cells) => cells.map((cell) => cell.text).join('|');
+  if (!lead.length && Number.isInteger(half) && half > 1 && customers.slice(0, half).join() === customers.slice(half).join()
+    && body.every((row) => row.length === customers.length + 1 && (row.slice(1 + half).every((cell) => cell.text === '')
+      || texts(row.slice(1 + half)) === texts(row.slice(1, 1 + half))))) {
+    customers = customers.slice(0, half);
+    body = body.map((row) => row.slice(0, 1 + half));
+  }
+  // 「ドリンクバー付[学生] | 1ドリンク制[会員 一般]」の夜の表を「学生|会員|学生|会員」と読むことがある
+  if (!lead.length && !flat && headRow === second && first.length === 3 && customers.length === 4
+    && customers[0] === customers[2] && /^学生/.test(customers[0]) && customers[1] === '会員' && customers[3] === '会員'
+    && body.every((row) => row.length === 5 && row[4].text === '')) {
+    customers = [customers[0], '会員', '一般'];
+    body = body.map((row) => row.slice(0, 4));
+  }
+  if (!customers.length || !customers.every((name) => customerOf(name)) || new Set(customers).size !== customers.length) {
+    return { reason: 'customer-head' };
+  }
+  // 会員と一般の列がない表は検算できないので読まない
+  if (!customers.includes('一般') || !customers.some((name) => customerOf(name).includes('会員'))) return { reason: 'ratio' };
+  const parsed = [];
+  for (const row of body) {
+    let [label, ...cells] = row;
+    const days = daysOf(label?.text);
+    if (!days) return { reason: 'day-label' };
+    if (flat && cells.length === customers.length + dropped && cells.slice(0, dropped).every((cell) => cell.text === '')) {
+      cells = cells.slice(dropped);
+    }
+    if (cells.length !== customers.length) return { reason: 'price-count' };
+    const values = [];
+    for (const [index, cell] of cells.entries()) {
+      const value = priceOf(cell.text);
+      if (value !== null) {
+        if (value < 1 || value > MAX_SLOT_PRICE) return { reason: 'price-range' };
+        values.push(value);
+      } else if (isStudentColumn(customers[index]) && STUDENT_SPECIAL.test(cell.text)) {
+        values.push('?');
+      } else {
+        return { reason: 'price-text' };
+      }
+    }
+    // 一般は会員の 4/3 倍（1 円未満切り捨て）。どの店のどの行もこの関係なので、合わなければ読み違い
+    const by = {};
+    for (const [index, value] of values.entries()) for (const name of customerOf(customers[index])) by[name] = value;
+    if (by.一般 !== Math.floor(by.会員 * 4 / 3)) return { reason: 'ratio' };
+    parsed.push({ label: label.text, days, cells: values });
+  }
+  // 曜日の欄: 7 曜日を覆い、同じ曜日を 2 つの行に書かず、祝日の扱いが分かること
+  const union = new Set(parsed.flatMap((row) => row.days));
+  if (!WEEK.every((day) => union.has(day))) return { reason: 'days' };
+  if (WEEK.some((day) => parsed.filter((row) => row.days.includes(day)).length > 1)) return { reason: 'days' };
+  if (!union.has('hol') && !parsed.some((row) => row.days.includes('mon') && row.days.includes('sun'))) return { reason: 'days' };
+  const columns = customers.map((name) => ({ name, classes: customerOf(name) }));
+  const bad = studentCheck(columns, parsed);
+  if (bad) return { reason: 'implausible', detail: bad };
+  const headTexts = heads.map((cell) => cell.text).filter((text) => text !== '');
+  return {
+    start: range[1],
+    end: range[2],
+    columns,
+    rows: parsed,
+    required: null,
+    requirement: required[0] ?? null,
+    headless: !headTexts.length && !required.length,
+    attrs: attributeHeads(headTexts, columns),
+  };
+}
+
+// 学生・シニアの列の検算。平日が土日祝より高くなく、値が会員の 1/4 から一般の 1.5 倍の間にあること
+// （v2 が配っている 124 店のどの行もこの範囲に入る）。特別なプラン・空のセル（"?"）は見ない
+function studentCheck(columns, rows) {
+  const at = (name) => columns.findIndex((column) => column.classes.includes(name));
+  const member = at('会員');
+  const general = at('一般');
+  for (const [index, column] of columns.entries()) {
+    if (!isStudentColumn(column.name)) continue;
+    for (const row of rows) {
+      const value = row.cells[index];
+      if (value === '?') continue;
+      if (value < row.cells[member] / 4 || value > row.cells[general] * 1.5) return `${column.name} ${row.label} ${value} 円`;
+    }
+    const weekday = rows.find((row) => row.days.includes('mon') && !row.days.includes('sat'));
+    const weekend = rows.find((row) => row.days.includes('sat') && row.days.includes('sun'));
+    if (weekday && weekend && typeof weekday.cells[index] === 'number' && typeof weekend.cells[index] === 'number'
+      && weekday.cells[index] > weekend.cells[index]) return `${column.name} の平日が土日祝より高い`;
+  }
+  return null;
+}
+
+// ---- 1 回分の読み取り ----
+
+export function readOne(html, today = todayJst()) {
+  return readHtml(html, today);
+}
+
+function readHtml(html, today) {
+  const text = norm(textOf(html));
+  if (!/30分/.test(text)) return { reason: 'not-30min' };
+  if (/税[別抜]/.test(text)) return { reason: 'tax-excluded' };
+  const tables = tablesOf(html);
+  if (!tables.length) return { reason: 'no-table' };
+  if (strayInTable(html)) return { reason: 'table-shape' };
+  const segments = html.split(/<table>[\s\S]*?<\/table>/g).map((part) => norm(textOf(part)).replace(DECORATION, ''));
+  const read = [];
+  for (const rows of tables) {
+    const table = readTable(rows);
+    if (table.reason) return table;
+    read.push(table);
+  }
+  // 表の外の文。「別途ドリンクバー」の文は、すぐ上の表のもの
+  const outside = read.map(() => null);
+  let soloUnknown = false;
+  const flags = new Set();
+  for (const [at, segment] of segments.entries()) {
+    const kept = withoutPeriods(segment, today);
+    if (kept === null) return { reason: 'period' };
+    let rest = '';
+    for (const sentence of kept.split(/(?=★)|(?<=[|。])/)) {
+      if (!REQUIRED_WORD.test(sentence)) {
+        rest += sentence;
+        continue;
+      }
+      const found = requiredOf(sentence);
+      if (!found || at === 0 || outside[at - 1]) return { reason: 'required-bar' };
+      outside[at - 1] = found;
+    }
+    rest = rest.replace(new RegExp(SOLO_NOTE.source, 'g'), '').replace(new RegExp(BAR_ONLY.source, 'g'), '');
+    for (const pattern of KNOWN_NOTES) {
+      const again = new RegExp(pattern.source, 'g');
+      if (pattern === STUDENT_NOTE && again.test(rest)) flags.add('student_room');
+      if (pattern === MORNING_NOTE && new RegExp(pattern.source, 'g').test(rest)) flags.add('morning_pack');
+      rest = rest.replace(new RegExp(pattern.source, 'g'), '');
+    }
+    if (LEFTOVER.test(rest)) continue;
+    // 1 人用の上乗せらしい文は、1 名様だけを不明にする。ほかの文は、料金に掛かる条件かもしれないので店ごと読まない
+    for (const sentence of rest.split(/(?=★)|(?<=[|。])/)) {
+      if (LEFTOVER.test(sentence)) continue;
+      if (SOLO_WORD.test(sentence) || /^★?\(?学生は上記[^★。]*?\+¥?\d/.test(sentence)) soloUnknown = true;
+      else return { reason: 'unknown-note', detail: sentence };
+    }
+  }
+  for (const [at, table] of read.entries()) {
+    if (table.blank) continue;
+    if (table.requirement && outside[at]) return { reason: 'required-bar' };
+    const requirement = table.requirement ?? outside[at];
+    delete table.requirement;
+    // 表の飲み物の見出しと食い違う（付いているはずの見出しと、必須の注文が合わない）ときは、その時間帯の金額を "?" にして残す
+    if (requirement && !applyRequired(table, requirement)) read[at] = blankOf(table, 'required-conflict');
+  }
+  // 飲み物の見出しのない表は、必須のドリンクバーの見出しを落とした読み方かもしれない（ocr.js と同じ）
+  if (read.some((table) => table.headless) && REQUIRED_WORD.test(text)) return { reason: 'required-bar' };
+  const spans = read.map((table) => spanOf(table.start, table.end));
+  // ドリンクバーの注文が必須の表は朝の帯にしかない。後ろの帯の表に付いていたら、注記が隣の表に移った読み違いかもしれない
+  const barStarts = read.flatMap((table, index) => (table.required ? [spans[index][0]] : []));
+  const keptStarts = read.flatMap((table, index) => (table.required ? [] : [spans[index][0]]));
+  if (barStarts.length && (!keptStarts.length || Math.max(...barStarts) > Math.min(...keptStarts))) return { reason: 'required-bar' };
+  for (const [index, span] of spans.entries()) {
+    if (spans.some(([from, to], other) => other < index && span[0] < to && from < span[1])) return { reason: 'band-overlap' };
+  }
+  // 「ドリンクバーのみの営業」の時間は料金がない。帯の始めから途中までならその分を削り、それ以外は読まない
+  for (const match of text.matchAll(new RegExp(BAR_ONLY.source, 'g'))) {
+    const [from, to] = spanOf(match[1], match[2]);
+    for (const [index, table] of read.entries()) {
+      const [begin, finish] = spans[index];
+      if (to <= begin || finish <= from) continue;
+      if (from !== begin || to >= finish) return { reason: 'bar-only' };
+      table.start = match[2];
+      spans[index] = [to, finish];
+    }
+  }
+  if (/ドリンクバーのみ/.test(text.replace(new RegExp(BAR_ONLY.source, 'g'), ''))) return { reason: 'bar-only' };
+  const solo = soloOf(text, spans, soloUnknown);
+  if (solo.reason) return solo;
+  return { tables: read, solo: solo.solo, notes: [...flags].sort() };
+}
+
+// 注記から 1 人の上乗せを読む。時間帯のない注記や読めない文は 1 名様を不明にする
+function soloOf(text, spans, unknown) {
+  const notes = [];
+  let state = unknown ? 'unknown' : 'none';
+  for (const match of text.matchAll(new RegExp(SOLO_NOTE.source, 'g'))) {
+    const [, customers, days, window, extra] = match;
+    if (!window) {
+      state = 'unknown';
+      continue;
+    }
+    const [from, to] = window.split('~');
+    const start = /OPEN/.test(from) ? Math.min(...spans.map(([begin]) => begin)) : minutesOf(from);
+    let end = minutesOf(to);
+    if (end <= start) end += 1440;
+    const inside = spans.map(([begin, finish]) => start <= begin && finish <= end);
+    const touches = spans.map(([begin, finish]) => begin < end && start < finish);
+    if (!touches.some(Boolean)) {
+      state = 'unknown';
+      continue;
+    }
+    notes.push({ inside, touches, days: days ? '土日祝' : null, customers: customers ? ['会員', '一般'] : null, extra: Number(extra) });
+  }
+  let rest = text.replace(new RegExp(SOLO_NOTE.source, 'g'), '').replace(new RegExp(DARTS.source, 'g'), '');
+  // 「ひとりカラオケ…上記料金+¥40（学生は上記料金+¥110）」。学生の上乗せも、1 人の上乗せの続きなので 1 名様を不明にする
+  if (SOLO_WORD.test(text) && STUDENT_SOLO.test(rest)) {
+    rest = rest.replace(new RegExp(STUDENT_SOLO.source, 'g'), '');
+    state = 'unknown';
+  }
+  if (SOLO_WORD.test(rest)) state = 'unknown';
+  else if (/上記[^★。]*?\+¥?\d/.test(rest)) return { reason: 'surcharge-note' };
+  if (state === 'unknown') return { solo: { state: 'unknown' } };
+  return notes.length ? { solo: { state: 'notes', notes } } : { solo: { state: 'none' } };
+}
+
+// ---- 2 回の読み取りが一致するか ----
+
+// 金額・時間帯・曜日・区分・注記の読みに、飲み物の見出しの対応づけは入れない
+const moneyKey = (read) => JSON.stringify({
+  solo: read.solo,
+  notes: read.notes,
+  tables: read.tables.map((table) => ({
+    start: table.start, end: table.end, columns: table.columns, rows: table.rows, required: table.required,
+  })),
+});
+
+// 2 回とも読めて、金額などが完全に同じときだけ使う（ocr.js の convertKanOcr と同じ）。
+// 飲み物の見出しの対応づけは、2 回が同じ列に同じ読みを付けたときだけ使い、違えば「不明」にする
+export function readShop(reads, { today = todayJst() } = {}) {
+  if (!reads || reads.length < 2) return { reason: 'single-read' };
+  const results = reads.map((html) => readHtml(html, today));
+  const failed = results.find((result) => result.reason);
+  if (failed) return failed;
+  // 「別途ドリンクバー」の表が片方の読みで読めなかったら、2 回の一致が確かめられないので、その時間帯は金額を出さない
+  // （時間帯は 2 回で同じでなければならない）
+  const count = results[0].tables.length;
+  if (results.some((result) => result.tables.length !== count)) return { reason: 'reads-differ' };
+  for (let at = 0; at < count; at += 1) {
+    const tables = results.map((result) => result.tables[at]);
+    if (!tables.some((table) => table.blank)) continue;
+    if (tables.some((table) => table.start !== tables[0].start || table.end !== tables[0].end)) return { reason: 'reads-differ' };
+    for (const result of results) result.tables[at] = blankOf(tables[0], 'reads-differ');
+  }
+  const [first, ...others] = results;
+  if (others.some((other) => moneyKey(other) !== moneyKey(first))) return { reason: 'reads-differ' };
+  const merged = structuredClone(first);
+  merged.tables.forEach((table, at) => {
+    table.attrs = table.attrs.map((attr, index) => (results.every((result) => JSON.stringify(result.tables[at].attrs[index]) === JSON.stringify(attr))
+      ? attr : null));
+  });
+  return merged;
+}
+
+// ---- v3 の行にする ----
+
+const ordered = (classes) => CUSTOMERS.filter((name) => classes.includes(name));
+const classesOf = (table, pick = () => true) => ordered([...new Set(table.columns.filter((_, index) => pick(table.attrs[index]))
+  .flatMap((column) => column.classes))]);
+
+function bandOf(table) {
+  const window = parseWindow(`${table.start}~${table.end}`);
+  if (!window) throw new Error(`時間帯を読めません: ${table.start}~${table.end}`);
+  return window;
+}
+
+// 区分の順の金額の配列（同じ区分を 2 つの列が覆うときは、後ろの列を使う。ocr.js と同じ）
+function cellsFor(table, row, classes) {
+  const by = {};
+  table.columns.forEach((column, index) => { for (const name of column.classes) by[name] = row.cells[index]; });
+  return classes.map((name) => (Object.hasOwn(by, name) ? by[name] : '?'));
+}
+
+// ドリンクバーの追加料金（or の見出し・別途の注文）があるときだけコースにする。すべての列の飲み物が決まり、
+// 会員・一般の列にドリンクバー付が無く、追加料金が 1 種類のとき。決められない店は、コースにしない（必須の注文があれば店ごと不明）
+function courseMode(read) {
+  if (read.tables.some((table) => table.blank)) return { mode: 'plain' };
+  const attrs = read.tables.flatMap((table) => table.attrs);
+  const paid = attrs.filter((attr) => attr && (attr.kind === 'or' || attr.kind === 'req'));
+  if (!paid.length) return { mode: 'plain' };
+  const amounts = new Set(paid.map((attr) => attr.amount));
+  const memberIncluded = read.tables.some((table) => table.columns.some((column, index) => !isStudentColumn(column.name)
+    && table.attrs[index]?.kind === 'incl'));
+  if (attrs.some((attr) => !attr) || memberIncluded || amounts.size !== 1) return { mode: 'plain' };
+  const customers = ordered([...new Set(read.tables.flatMap((table) => classesOf(table, (attr) => ['or', 'req'].includes(attr?.kind))))]);
+  return { mode: 'course', amount: [...amounts][0], customers };
+}
+
+// コースにできないとき、ドリンクバーが必須の時間帯は、掛かる区分の金額を "?" にする（追加料金を足せない）
+function withoutRequired(read) {
+  const copy = structuredClone(read);
+  for (const table of copy.tables) {
+    if (table.blank || !table.required) continue;
+    table.columns.forEach((column, index) => {
+      if (table.required.who !== null && isStudentColumn(column.name)) return;
+      table.rows.forEach((row) => { row.cells[index] = '?'; });
+      table.attrs[index] = null;
+    });
+    table.required = null;
+  }
+  return copy;
+}
+
+function plansFor(table, band, mode, change, shopClasses) {
+  const group = `${table.start}~${table.end}`;
+  if (table.blank) {
+    return [{
+      kind: 'unit', name: '30分', category: 'slot', band, unit: 30, group, customers: shopClasses, drink: UNKNOWN_DRINK,
+      rows: [{ label: '読み取れません', days: ['rest'], prices: shopClasses.map(() => '?') }],
+    }];
+  }
+  const rowsFor = (classes) => table.rows.map((row) => {
+    const cells = cellsFor(table, row, classes);
+    return { label: row.label, days: row.days, prices: change ? change(row, cells, classes) : cells };
+  });
+  const base = { kind: 'unit', name: '30分', category: 'slot', band, unit: 30, group };
+  if (mode.mode === 'course') {
+    const plans = [];
+    const one = classesOf(table, (attr) => ['one', 'or'].includes(attr?.kind));
+    const bar = classesOf(table, (attr) => ['incl', 'or', 'req'].includes(attr?.kind));
+    if (one.length) {
+      plans.push({ ...base, course: COURSE_ONE, customers: one, order_requirements: [{ code: 'one_drink', text: COURSE_ONE }], rows: rowsFor(one) });
+    }
+    if (bar.length) plans.push({ ...base, course: COURSE_BAR, customers: bar, rows: rowsFor(bar) });
+    return plans;
+  }
+  const every = classesOf(table);
+  const labels = {};
+  table.columns.forEach((column, index) => { if (table.attrs[index]) for (const name of column.classes) labels[name] = table.attrs[index].label; });
+  const plan = { ...base, customers: every, rows: rowsFor(every) };
+  if (Object.keys(labels).length) plan.drink_for = Object.fromEntries(ordered(Object.keys(labels)).map((name) => [name, labels[name]]));
+  if (Object.keys(labels).length < every.length) plan.drink = UNKNOWN_DRINK;
+  if (table.attrs.every((attr) => attr?.kind === 'one')) plan.order_requirements = [{ code: 'one_drink', text: COURSE_ONE }];
+  return [plan];
+}
+
+// changeFor(読み取りの表の番号) が、行の金額を書き換える関数（1 名様の表）か null
+function buildTable(read, mode, changeFor) {
+  const order = read.tables.map((_, index) => index)
+    .sort((a, b) => spanOf(read.tables[a].start, read.tables[a].end)[0] - spanOf(read.tables[b].start, read.tables[b].end)[0]);
+  const bands = order.map((index) => bandOf(read.tables[index]));
+  const plans = [];
+  const shopClasses = ordered([...new Set(read.tables.filter((table) => !table.blank).flatMap((table) => classesOf(table)))]);
+  order.forEach((index, band) => plans.push(...plansFor(read.tables[index], band, mode, changeFor ? changeFor(index) : null, shopClasses)));
+  const classes = ordered([...new Set(plans.flatMap((plan) => plan.customers))]);
+  for (const plan of plans) {
+    if (plan.customers.length === classes.length && plan.customers.every((name, at) => name === classes[at])) delete plan.customers;
+  }
+  return { customers: classes, bands, plans };
+}
+
+// 1 人の上乗せ（時間帯・曜日・区分が決まる注記）を足す。注記の時間帯が帯の途中までしか掛からない帯と、
+// 曜日の行が注記の曜日と合わない行は、掛かる区分の金額を "?" にする
+function soloChange(notes) {
+  return (index) => (row, cells, classes) => {
+    const out = [...cells];
+    const weekend = row.days.length === 3 && ['sat', 'sun', 'hol'].every((day) => row.days.includes(day));
+    const weekdayOnly = !row.days.some((day) => ['sat', 'sun', 'hol'].includes(day));
+    for (const note of notes) {
+      if (!note.touches[index]) continue;
+      // 注記の曜日（土日祝）に当たる行だけ足す。月~金だけの行は掛からない。それ以外の行は、掛かるか決められない
+      const kind = !note.days || weekend ? 'applies' : weekdayOnly ? 'none' : 'unclear';
+      if (kind === 'none') continue;
+      for (const [at, name] of classes.entries()) {
+        if ((note.customers && !note.customers.includes(name)) || typeof out[at] !== 'number') continue;
+        out[at] = kind === 'applies' && note.inside[index] ? out[at] + note.extra : '?';
+      }
+    }
+    return out;
+  };
+}
+
+const NOTE_TEXT = {
+  student_room: '中学生・高校生の室料 0 円の条件は公式の表で確認',
+  morning_pack: 'モーニングパック（OPEN~12:00、別料金のプラン）は公式の表で確認',
+};
+
+// 読み取りの結果（readShop）から v3 の行を作る。作れなければ { reason }
+export function buildRow(id, original) {
+  const mode = courseMode(original);
+  const read = mode.mode === 'course' ? original : withoutRequired(original);
+  const tables = [buildTable(read, mode, null)];
+  const schedule = { regular: { base: 0, periods: [] } };
+  const fees = [];
+  if (mode.mode === 'course') {
+    fees.push({
+      code: 'course',
+      text: typeof mode.amount === 'number' ? `ドリンクバー付きのコース +¥${mode.amount}` : 'ドリンクバー付きのコースの追加料金',
+      per: 'person_visit',
+      amount: mode.amount,
+      when: { course: COURSE_BAR, customers: mode.customers },
+    });
+  }
+  const { solo } = read;
+  if (solo.state === 'unknown') {
+    schedule.solo = { base: '?', periods: [] };
+  } else if (solo.state === 'none') {
+    schedule.solo = { base: 0, periods: [] };
+  } else {
+    const uniform = solo.notes.length === 1 && solo.notes[0].days === null && solo.notes[0].customers === null
+      && solo.notes[0].inside.every(Boolean);
+    if (uniform) {
+      const { extra } = solo.notes[0];
+      fees.push({ code: 'solo_extra', text: `ひとりカラオケ +¥${extra}`, per: 'person_unit', amount: extra, when: { people: 1 }, applies_to: ['unit'] });
+      schedule.solo = { base: 0, periods: [] };
+    } else {
+      tables.push(buildTable(read, mode, soloChange(solo.notes)));
+      schedule.solo = { base: 1, periods: [] };
+    }
+  }
+  const dedupe = dedupeTables(tables);
+  schedule.regular.base = dedupe.index[0];
+  if (typeof schedule.solo?.base === 'number') schedule.solo.base = dedupe.index[schedule.solo.base];
+  const row = { id, status: 'priced', tables: dedupe.tables, schedule };
+  if (fees.length) {
+    row.fees = fees;
+    if (fees.length > 1) row.fee_overlap = 'sum';
+  }
+  const notes = read.notes.map((code) => NOTE_TEXT[code]).filter(Boolean);
+  if (notes.length) row.notes = notes;
+  return { row };
+}
+
+// ---- 店ごと ----
+
+const timeOf = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
+
+// 店の確認日時（UNIX 秒）。ocr.js の convertKanShop と同じ（manifest の checked_at・fresh に使う）
+export function kanLastSeen(shop) {
+  let verified = Math.max(timeOf(shop.verified_at), timeOf(shop.checked_at));
+  const number = /\/shop2price\/image\/(\d+)\//.exec(shop.url ?? '')?.[1];
+  if (shop.latest_key === undefined && number && !LEGACY_UNCHECKED.has(number)) verified = Math.max(verified, LEGACY_VERIFIED_AT);
+  return verified;
+}
+
+const SHOP_REASON = {
+  'image-changed': 'unreadable',
+  'single-read': 'unreadable',
+  'reads-differ': 'unreadable',
+  period: 'period_undatable',
+  'tax-excluded': 'tax_excluded',
+  implausible: 'implausible',
+};
+
+export function convertShop(id, shop, { today = todayJst() } = {}) {
+  const unknown = (reason, detail) => ({ id, status: 'unknown', reason: SHOP_REASON[reason] ?? 'unreadable', detail: String(detail ?? reason).slice(0, 190) });
+  // 画像が変わったのに読めていない店は、読んだ金額が今の画像のものと限らない
+  if (shop.latest_key !== undefined && shop.latest_key !== shop.key) return { row: unknown('image-changed') };
+  const read = readShop(shop.reads, { today });
+  if (read.reason) return { row: unknown(read.reason, read.detail ?? read.reason), reason: read.reason };
+  let built;
+  try {
+    built = buildRow(id, read);
+  } catch (error) {
+    return { row: unknown('conversion_error', error.message), reason: 'conversion_error' };
+  }
+  if (built.reason) return { row: unknown(built.reason), reason: built.reason };
+  return { row: built.row, read };
+}
+
+// source/ocr.json 全体 → 行と集計
+export function convertKan(source, { today = todayJst() } = {}) {
+  const rows = [];
+  const lastSeen = {};
+  const reasons = {};
+  for (const [key, shop] of Object.entries(source.shops ?? {})) {
+    if (shop.chain !== 'カラオケ館') continue;
+    const result = convertShop(key, shop, { today });
+    rows.push(result.row);
+    lastSeen[key] = kanLastSeen(shop);
+    if (result.row.status === 'unknown') reasons[result.reason ?? result.row.detail] = (reasons[result.reason ?? result.row.detail] ?? 0) + 1;
+  }
+  return { rows, lastSeen, reasons };
+}
+
+// v2 が読める店か（試験・報告用）
+export function v2Reads(shop, { today, now }) {
+  return !convertKanShop(shop, { today, now }).reason;
+}
+
+// ---- コマンド ----
+
+function option(name, fallback) {
+  const at = process.argv.indexOf(`--${name}`);
+  return at >= 0 ? process.argv[at + 1] : fallback;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const today = option('today', todayJst());
+  const sourcePath = resolve(ROOT, option('source', 'source/ocr.json'));
+  const out = resolve(ROOT, option('out', 'build/v3/kan.jsonl'));
+  const source = JSON.parse(readFileSync(sourcePath, 'utf8'));
+  const { rows, reasons, lastSeen } = convertKan(source, { today });
+  const priced = rows.filter((row) => row.status === 'priced').length;
+  const result = writeLines(out, NAME, rows);
+  // 店ごとの確認日時（manifest の checked_at・fresh 用）。--last-seen で書き出す
+  const lastSeenPath = option('last-seen', null);
+  if (lastSeenPath) writeFileSync(resolve(ROOT, lastSeenPath), `${JSON.stringify(lastSeen, null, 1)}
+`, 'utf8');
+  console.log(`kan: ${priced} / ${rows.length} 店を配ります（${result.bytes} バイト）`);
+  for (const [reason, count] of Object.entries(reasons).sort((a, b) => b[1] - a[1])) console.log(`  ${reason}: ${count}`);
+}

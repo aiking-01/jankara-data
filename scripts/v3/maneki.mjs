@@ -1,0 +1,963 @@
+// まねきねこの v3 変換（schema/v3/SPEC.md、scripts/v3/README.md）。
+// source/maneki_prices.json（店ページの告知と、PDF の文字・座標・ページの量）から build/v3/maneki.jsonl を作る。通信しない。
+//
+// 店の読み方は 3 通り:
+//   1. 古い形の料金表（会員・一般の欄と曜日の見出し）: v2 の scripts/web/maneki.js の convertManeki を、告知を外して呼ぶ（読むだけ。v2 は変えない）。
+//      告知は v3 で読み直し、期間を "?" にするか、店を unknown にする。
+//   2. 新しい形「特別料金表カレンダー」＋「パターンごと料金」: カレンダーの日付→パターンを periods に、パターンの表を tables にする。
+//      パターンの表は PDF の文字の座標で読む。カレンダーは、座標が残っているページ（料金表と同じページ）では座標で、
+//      ほかは文字の並び（update_maneki_prices.py は料金表でないページの座標を残さない）で、週ごとの日付と見出しの数が合うときだけ読む。
+//   3. 読めない店は {"status":"unknown","reason":…,"detail":…}。画像のページがある店は、画像の中に料金表があるかもしれないので unknown
+//      （SPEC 8 章に image_only の理由コードは無いので、reason は unreadable、detail は image_only）。
+//
+// 載せるのは 30 分の単位料金（古い形は v2 と同じ帯、新しい形は「昼 通常」「夜 通常」）だけ。朝うた・フリータイム・パック・ZEROカラ・
+// 小中学生コース・まふは載せない（v2 と同じ。最終受付やコースの決まりが表から読めないため）。
+// 1ドリンク制は order_requirements（金額に足さない。06 §2）。一律価格は fees。
+//
+// 使い方: node scripts/v3/maneki.mjs [--today YYYY-MM-DD] [--out build/v3/maneki.jsonl] [--report YYYY-MM-DD,…]
+
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { commonLooks, convertManeki, EXTRACT_VERSION } from '../web/maneki.js';
+import { implausiblePrice } from '../plausible.mjs';
+import {
+  addDays, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, parseLastEntry, parseWindow, periodsFromDays,
+  pickRows, presentCustomers, rowsFromV2, validateRow, WEEK, writeLines,
+} from './lib.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const NAME = 'maneki';
+
+const ONE_DRINK = { code: 'one_drink', text: '1ドリンク別（ワンドリンクの注文が必要）' };
+const MAX_SLOT_PRICE = 1999; // v2 の plausible.mjs と同じ（30 分の料金は 0〜1999 円）
+const VISUAL_AREA = 0.15; // v2 の maneki.js と同じ
+const TEXT_LIMIT = 300; // notices の text に残す長さ（表示用）
+
+const norm = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
+const centerX = (token) => (token.left + token.right) / 2;
+const centerY = (token) => (token.top + token.bottom) / 2;
+const clip = (text) => (text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT - 1)}…` : text);
+const shown = (text) => clip(String(text ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim());
+
+const unknown = (id, reason, detail, extra = {}) => ({
+  id, status: 'unknown', reason, ...(detail ? { detail: String(detail).slice(0, 200) } : {}), ...extra,
+});
+
+// ---- PDF の文字 ----
+
+// 上から別の文字を貼って直した PDF がある。下に隠れた文字を捨てる。隠れているのが数字なら、どちらが正しいか分からないので null（v2 の readTokens と同じ）
+export function visibleTokens(raw) {
+  const tokens = (raw ?? []).map(([text, left, top, right, bottom]) => ({ text: norm(text), left, top, right, bottom }))
+    .filter((token) => token.text);
+  const covers = (above, below) => {
+    const width = Math.min(above.right, below.right) - Math.max(above.left, below.left);
+    const height = Math.min(above.bottom, below.bottom) - Math.max(above.top, below.top);
+    return width > 0.5 * Math.min(above.right - above.left, below.right - below.left)
+      && height > 0.5 * Math.min(above.bottom - above.top, below.bottom - below.top);
+  };
+  const visible = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const cover = tokens.slice(i + 1).find((later) => covers(later, tokens[i]));
+    if (!cover) visible.push(tokens[i]);
+    else if (/\d/.test(tokens[i].text) && cover.text !== '未実施') return null;
+  }
+  return visible;
+}
+
+// 「1」「,155円」のように切れた金額をつなぐ
+function joinAmounts(tokens) {
+  const sorted = [...tokens].sort((a, b) => a.left - b.left);
+  const joined = [];
+  for (const token of sorted) {
+    const before = joined.findLast((other) => /^\d[\d,]*$/.test(other.text)
+      && Math.abs(centerY(other) - centerY(token)) < 6 && token.left - other.right > -2 && token.left - other.right < 4);
+    if (before && /^,\d[\d,]*円?$/.test(token.text)) {
+      before.text += token.text;
+      before.right = token.right;
+      before.top = Math.min(before.top, token.top);
+      before.bottom = Math.max(before.bottom, token.bottom);
+    } else joined.push({ ...token });
+  }
+  return joined.sort((a, b) => a.top - b.top || a.left - b.left);
+}
+
+const AMOUNT = /^(\d{1,3}(?:,\d{3})+|\d{1,5})円?$/;
+const NOT_OFFERED = /^(?:未実施|実施なし|実施無し?)$/;
+const CLOCK = /^翌?\d{1,2}:\d{2}$/;
+const PATTERN_HEAD = /^(?:通常|[A-H])$/;
+
+// 同じ高さの文字を行にまとめる（上から、行の中は左から）
+function linesOf(tokens, gap = 5) {
+  const sorted = [...tokens].sort((a, b) => centerY(a) - centerY(b));
+  const lines = [];
+  for (const token of sorted) {
+    const last = lines.at(-1);
+    if (last && centerY(token) - last.y <= gap) last.tokens.push(token);
+    else lines.push({ y: centerY(token), tokens: [token] });
+  }
+  for (const line of lines) line.tokens.sort((a, b) => a.left - b.left);
+  return lines;
+}
+
+// ---- パターンごと料金の表 ----
+
+// 表の外の注記。決まった文（flag を立てる）と、載せないプランだけの話（無視する）。ほかの注記がある表は読まない（notice_unclear）
+const STANDARD_NOTES = [
+  [/^※表記は全て税込かつ、?お一人様あたりの(?:室料)?価格です。?$/, 'perPerson'],
+  [/^※非会員の方、?お一人様の場合料金が異なる場合がございます。?$/, 'nonMemberSolo'],
+  [/^※非会員の方、?お一人様の場合料金が異なります。?$/, 'nonMemberSolo'],
+  [/^※非会員の(?:場合|方の場合)、?料金が異なる場合がございます。?$/, 'nonMember'],
+  [/^※各種学生コースに付きましては店舗にお問合せ下さい。?$/, null],
+  [/^※混雑状況によってフリータイムがご利用頂けない場合がございます。?$/, null],
+];
+// 載せないプランの名前。注記がこれだけの話なら、30 分の通常料金には関わらない
+const SKIPPED_PLAN = /ZEROカラ|ZERO|小中学生|中学生|フリータイム|フリー|FT|パック|ック|\d時間P|まふ|朝うた/;
+// 30 分の通常料金・営業・閉店・パターンの日に関わる語。載せないプランの話でもこれがあれば読まない
+const TOUCHES_SLOT = /通常|閉店|営業|開店|OPEN|CLOSE|最終|受付|[A-H]料金|料金日|[A-H]期間|全て|全日|一律|追加|\+/;
+
+function classifyNote(text) {
+  for (const [pattern, flag] of STANDARD_NOTES) if (pattern.test(text)) return { flag };
+  if (SKIPPED_PLAN.test(text) && !TOUCHES_SLOT.test(text.replace(/フリータイム|フリー/g, ''))) return { flag: null };
+  return null;
+}
+
+// 1 ページのパターンごと料金の表を読む。{ title, columns, rows, flags, requirement, minStay } か { reason, detail }。
+// rows は載せる 30 分の行（group: 昼・夜）だけ。cells は columns の順で、整数・null（未実施）・"?"（欄に金額が無い）
+export function readPatternTable(raw) {
+  const visible = visibleTokens(raw);
+  if (!visible) return { reason: 'unreadable', detail: 'covered-number' };
+  const tokens = joinAmounts(visible);
+  const title = tokens.find((token) => token.text.includes('パターンごと料金'));
+  const head = tokens.filter((token) => token.text === 'コース名');
+  if (!title || head.length !== 1) return { reason: 'unreadable', detail: 'pattern-header' };
+  // ルームチャージ（1 部屋の料金）の表は、1 人あたりの金額にできない
+  if (tokens.some((token) => token.text.includes('ルームチャージ'))) return { reason: 'unreadable', detail: 'pattern-room-charge' };
+  const headerY = centerY(head[0]);
+  // 見出しは 1 行か、「料金」「体系」が 2 段に分かれている
+  const onHeader = tokens.filter((token) => Math.abs(centerY(token) - headerY) <= 12
+    || (/^(?:料金|体系)$/.test(token.text) && Math.abs(centerY(token) - headerY) <= 16));
+  const timeHead = onHeader.find((token) => /^時間帯?$/.test(token.text));
+  if (!timeHead || timeHead.left <= head[0].right) return { reason: 'unreadable', detail: 'pattern-header' };
+  const priceHead = onHeader.find((token) => /^料金(?:体系)?$|^体系$/.test(token.text) && token.left > timeHead.right);
+  const heads = onHeader.filter((token) => PATTERN_HEAD.test(token.text) && token.left > (priceHead ?? timeHead).right)
+    .sort((a, b) => a.left - b.left);
+  const labels = heads.map((token) => token.text);
+  if (!heads.length || new Set(labels).size !== labels.length) return { reason: 'unreadable', detail: 'pattern-columns' };
+  // ほかに見出しの行の語が無いこと（「※平日は」など、列の意味が変わる見出しは読まない）
+  const headerWords = new Set(['コース名', '時間帯', '時間', '料金体系', '料金', '体系', ...labels]);
+  if (onHeader.some((token) => !headerWords.has(token.text) && centerY(token) - headerY > -4)) {
+    return { reason: 'unreadable', detail: 'pattern-header-extra' };
+  }
+  const centers = heads.map(centerX);
+  const spacing = centers.length > 1 ? Math.min(...centers.slice(1).map((x, i) => x - centers[i])) : 80;
+  const colLeft = centers[0] - spacing / 2;
+  const colRight = centers.at(-1) + spacing / 2;
+  const unitLeft = priceHead ? Math.min(priceHead.left, ...onHeader.filter((t) => /^(?:料金|体系)$/.test(t.text)).map((t) => t.left)) - 8 : colLeft;
+  const timeLeft = timeHead.left - 8;
+  const headerBottom = Math.max(...onHeader.map((token) => token.bottom));
+  const footer = tokens.filter((token) => token.text.startsWith('※表記は全て税込') && token.top > headerBottom);
+  const bottom = footer.length ? Math.min(...footer.map((token) => token.top)) : Infinity;
+  const body = tokens.filter((token) => token.top > headerBottom - 1 && token.bottom < bottom + 1);
+
+  // 金額の行: 列の中の金額と「未実施」を高さでまとめる
+  const isCell = (token) => AMOUNT.test(token.text) || NOT_OFFERED.test(token.text);
+  const cellTokens = body.filter((token) => isCell(token) && centerX(token) >= colLeft && centerX(token) <= colRight);
+  // 1 つの行の金額が少しずれて 2 段に描かれていることがある（列が重ならず、14 より近ければ 1 つの行）
+  const clusters = [];
+  for (const line of linesOf(cellTokens, 6)) {
+    const last = clusters.at(-1);
+    const columnsOf = (list) => new Set(list.map((token) => Math.round((centerX(token) - centers[0]) / spacing)));
+    const before = last ? columnsOf(last.tokens) : null;
+    if (last && line.y - last.y <= 14 && [...columnsOf(line.tokens)].every((column) => !before.has(column))) {
+      last.y = (last.y * last.tokens.length + line.y * line.tokens.length) / (last.tokens.length + line.tokens.length);
+      last.tokens.push(...line.tokens);
+    } else clusters.push({ y: line.y, tokens: [...line.tokens] });
+  }
+  if (!clusters.length) return { reason: 'unreadable', detail: 'pattern-no-rows' };
+  const consumed = new Set([...onHeader]);
+  const rows = [];
+  clusters.forEach((cluster, index) => {
+    const top = index ? (clusters[index - 1].y + cluster.y) / 2 : headerBottom;
+    const end = index + 1 < clusters.length ? (cluster.y + clusters[index + 1].y) / 2 : (Number.isFinite(bottom) ? bottom : cluster.y + 40);
+    const inside = body.filter((token) => centerY(token) > top && centerY(token) <= end);
+    const name = inside.filter((token) => centerX(token) < timeLeft && !token.text.startsWith('※'))
+      .sort((a, b) => a.top - b.top || a.left - b.left);
+    const times = inside.filter((token) => CLOCK.test(token.text) && centerX(token) >= timeLeft && centerX(token) < unitLeft)
+      .sort((a, b) => centerY(a) - centerY(b));
+    const units = inside.filter((token) => centerX(token) >= unitLeft && centerX(token) < colLeft && !CLOCK.test(token.text));
+    const cells = labels.map(() => []);
+    let stray = false;
+    for (const token of cluster.tokens) {
+      const column = centers.reduce((best, x, i) => (Math.abs(x - centerX(token)) < Math.abs(centers[best] - centerX(token)) ? i : best), 0);
+      if (Math.abs(centers[column] - centerX(token)) > spacing * 0.45) stray = true;
+      else cells[column].push(token);
+    }
+    const used = new Set([...name, ...times, ...units, ...cluster.tokens]);
+    const others = inside.filter((token) => !used.has(token));
+    rows.push({ name: name.map((token) => token.text).join(''), times, units, cells, stray, others, used, top, end });
+  });
+
+  const out = [];
+  for (const row of rows) {
+    const group = /^(昼|夜)通常$/.exec(row.name)?.[1];
+    if (!group) {
+      // 載せないプランの行。知らない名前の行がある表は、30 分の別の料金かもしれないので読まない
+      if (!SKIPPED_PLAN.test(row.name) && !/^深夜/.test(row.name)) return { reason: 'unreadable', detail: `pattern-row ${row.name || '(名前なし)'}`.slice(0, 200) };
+      for (const token of row.used) consumed.add(token);
+      continue;
+    }
+    if (row.stray || row.others.length) return { reason: 'notice_unclear', detail: `pattern-row-note ${group} ${row.others.map((token) => token.text).join(" ")}`.slice(0, 200) };
+    if (row.times.length !== 2) return { reason: 'unreadable', detail: `pattern-time ${group}` };
+    if (!row.units.some((token) => /^30分(?:ごと)?$/.test(token.text)) || row.units.some((token) => !/^(?:30分|ごと|30分ごと)$/.test(token.text))) {
+      return { reason: 'unreadable', detail: `pattern-unit ${group}` };
+    }
+    const window = parseWindow(`${row.times[0].text}~${row.times[1].text}`);
+    if (!window || window.from === 'OPEN' || window.to === 'CLOSE') return { reason: 'unreadable', detail: `pattern-time ${group}` };
+    const cells = row.cells.map((list) => {
+      if (list.length !== 1) return '?';
+      if (NOT_OFFERED.test(list[0].text)) return null;
+      return Number(AMOUNT.exec(list[0].text)[1].replace(/,/g, ''));
+    });
+    if (cells.some((cell) => Number.isInteger(cell) && cell > MAX_SLOT_PRICE)) return { reason: 'implausible', detail: `pattern-price ${group}` };
+    if (out.some((item) => item.group === group)) return { reason: 'unreadable', detail: `pattern-same-row ${group}` };
+    out.push({ group, window, cells });
+    for (const token of row.used) consumed.add(token);
+  }
+  if (!out.length) return { reason: 'unreadable', detail: 'pattern-no-slot' };
+  // 時間帯が重なる（「昼 12:00～20:00」と「夜 18:00～」）なら、どちらの料金か決められない
+  out.sort((a, b) => a.window.from.localeCompare(b.window.from));
+  const minutes = (clock) => Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3));
+  for (let i = 1; i < out.length; i += 1) {
+    if (minutes(out[i].window.from) < minutes(out[i - 1].window.to)) return { reason: 'unreadable', detail: 'pattern-band-overlap' };
+  }
+  if (minutes(out.at(-1).window.to) - 1440 > minutes(out[0].window.from)) return { reason: 'unreadable', detail: 'pattern-band-overlap' };
+
+  // 題の行（2名様以上・お1人様利用・注文の条件）
+  const titleLine = tokens.filter((token) => Math.abs(centerY(token) - centerY(title)) < 8
+    || (/^(?:お一人様料金|お1人様料金|おひとり様料金|1名様料金|お1人様用)$/.test(token.text) && Math.abs(centerY(token) - centerY(title)) < 20));
+  const titleText = titleLine.sort((a, b) => a.left - b.left).map((token) => token.text).join('');
+  let requirement = null;
+  if (/ドリンクバーオプション制/.test(titleText)) requirement = { fee: { code: 'other', text: 'ドリンクバーオプション制（金額は公式の表に無い）', per: 'person_visit', amount: '?' } };
+  else if (/ドリンクオプション制/.test(titleText)) requirement = { order: { code: 'other', text: 'ドリンクオプション制' } };
+  else if (/ワンドリンク\((\d+)円以上のドリンク\)制/.test(titleText)) {
+    requirement = { order: { code: 'one_drink', text: `ワンドリンク制（${/\((\d+)円以上/.exec(titleText)[1]}円以上のドリンクの注文が必要）` } };
+  } else if (/ワンドリンクオーダー制/.test(titleText)) requirement = { order: ONE_DRINK };
+  const kind = /お1人様利用|1人カラオケ|お1人様用|お一人様料金|お1人様料金|おひとり様料金|1名様料金/.test(titleText) ? 'solo' : /2名様以上/.test(titleText) ? 'group' : 'all';
+  const knownTitle = titleText.replace(/パターンごと料金|\(2名様以上\)|\(お1人様利用\)|1人カラオケ|お一人様料金|お1人様料金|おひとり様料金|1名様料金|お1人様用|※ワンドリンクオーダー制|※ドリンク(?:バー)?オプション制|※ワンドリンク\(\d+円以上のドリンク\)制/g, '');
+  if (knownTitle) return { reason: 'notice_unclear', detail: `pattern-title ${knownTitle}`.slice(0, 200) };
+  for (const token of titleLine) consumed.add(token);
+
+  // 表の下と、行に属さない注記。題より上（同じページのカレンダー）は見ない。
+  // 載せないプランの行の中の文字（金額の欄の「※12月25日のみ実施」、時間帯の欄の「3時間」など）は、その行の話として無視する。
+  // ただしコース名の欄にある「※」で始まる文字は、表全体への注記かもしれないので読む
+  const skipped = rows.filter((row) => !/^(昼|夜)通常$/.test(row.name));
+  const inSkipped = (token) => skipped.some((row) => centerY(token) > row.top && centerY(token) <= row.end)
+    && (centerX(token) >= timeLeft || !token.text.startsWith('※'));
+  const flags = new Set();
+  // 同じページのカレンダー（題より上）はカレンダーの読み方が見る。ほかのページでは題より上の文字も注記として読む
+  const calendarAbove = tokens.some((token) => token.text === '特別料金表カレンダー' && token.top < title.top);
+  const left = tokens.filter((token) => !consumed.has(token) && !inSkipped(token)
+    && (!calendarAbove || centerY(token) > centerY(title) + 4));
+  const noteLines = [];
+  for (const line of linesOf(left)) {
+    const text = line.tokens.map((token) => token.text).join('');
+    if (/^[、。,]/.test(text) && noteLines.length) noteLines[noteLines.length - 1] += text;
+    else noteLines.push(text);
+  }
+  for (const text of noteLines) {
+    const note = classifyNote(text);
+    if (!note) return { reason: 'notice_unclear', detail: `pattern-note ${text}`.slice(0, 200) };
+    if (note.flag) flags.add(note.flag);
+  }
+  // 「1 人あたりの室料」と書いていない表は、部屋の料金かもしれない
+  if (!flags.has('perPerson')) return { reason: 'unreadable', detail: 'pattern-not-per-person' };
+  flags.delete('perPerson');
+  const whole = tokens.map((token) => token.text).join('');
+  return { kind, columns: labels, rows: out, flags: [...flags], requirement, minStay: /ご利用は1時間から/.test(whole) ? 60 : 0 };
+}
+
+// ---- 特別料金表カレンダー ----
+
+const WEEK_HEAD = ['日', '月', '火', '水', '木', '金', '土'];
+const CAL_DATE = /^(\d{1,2})\/(\d{1,2})$/;
+const CAL_LABEL = /^(?:通常|[A-Z])$/;
+
+// 「※2026/11/28時点」の日付
+function asOfDate(text) {
+  const m = /(20\d{2})\/(\d{1,2})\/(\d{1,2})時点/.exec(norm(text));
+  if (!m) return null;
+  const date = `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  return isDate(date) ? date : null;
+}
+
+// 「月/日」の並びに年を付ける。最初の日は基準日（「…時点」か取得日）の前後 60 日にあり、あとは 1 日ずつ続くこと。
+// 曜日の見出しと日付の曜日は確かめない（呉中通店は「日」の列が 11/27（金）から始まる。日付と見出しの組は日付で決まる）
+function datesOf(monthDays, reference) {
+  if (!monthDays.length) return null;
+  const [m0, d0] = monthDays[0];
+  const year = Number(reference.slice(0, 4));
+  const candidates = [year - 1, year, year + 1].map((y) => `${y}-${String(m0).padStart(2, '0')}-${String(d0).padStart(2, '0')}`)
+    .filter((date) => isDate(date) && Math.abs(dayNumber(date) - dayNumber(reference)) <= 60);
+  if (candidates.length !== 1) return null;
+  const dates = monthDays.map((_, i) => addDays(candidates[0], i));
+  for (let i = 0; i < dates.length; i += 1) {
+    const [m, d] = monthDays[i];
+    if (Number(dates[i].slice(5, 7)) !== m || Number(dates[i].slice(8, 10)) !== d) return null;
+  }
+  return dates;
+}
+
+// カレンダーの文（PDF の文字を描かれた順につないだもの）を読む。{ days: [{date, label|null}], asOf } か { reason, detail }。
+// 「日付の並び → 見出しの並び」をくり返す。日付の並びは 7 日ずつの週に分け（見出しの無い週が続くと 1 つの並びになる）、
+// 見出しの並びはその最後の週のもの。見出しの数が週の日数と違う週、見出しでない語がある週は、その週の日を null（読めない）にする。
+// 文字の並びだけでは、空の枠がどの日か分からないため
+export function readCalendarText(text, reference) {
+  const raw = String(text ?? '').normalize('NFKC');
+  const start = raw.indexOf('特別料金表カレンダー');
+  if (start < 0) return { reason: 'unreadable', detail: 'calendar-missing' };
+  const bodyEnd = raw.indexOf('※', start);
+  let words = raw.slice(start, bodyEnd < 0 ? undefined : bodyEnd).split(/\s+/).filter(Boolean);
+  const asOf = asOfDate(raw.slice(start)) ?? null;
+  if (words[0] !== '特別料金表カレンダー') return { reason: 'unreadable', detail: 'calendar-head' };
+  words = words.slice(1);
+  if (/^[^\s]{1,30}店$/.test(words[0] ?? '')) words = words.slice(1); // 題の後の店名（「広大前店」）
+  if (words.slice(0, 7).join() !== WEEK_HEAD.join()) return { reason: 'unreadable', detail: 'calendar-head' };
+  let rest = words.slice(7);
+  if (rest.slice(-7).join() === WEEK_HEAD.join()) rest = rest.slice(0, -7);
+  const runs = [];
+  let i = 0;
+  while (i < rest.length) {
+    const dates = [];
+    while (i < rest.length && CAL_DATE.test(rest[i])) dates.push(rest[i++]);
+    const labels = [];
+    while (i < rest.length && !CAL_DATE.test(rest[i])) labels.push(rest[i++]);
+    if (!dates.length) return { reason: 'unreadable', detail: 'calendar-week' };
+    runs.push({ dates, labels });
+  }
+  if (!runs.length) return { reason: 'unreadable', detail: 'calendar-week' };
+  const monthDays = runs.flatMap((run) => run.dates.map((date) => CAL_DATE.exec(date).slice(1, 3).map(Number)));
+  const dates = datesOf(monthDays, asOf ?? reference);
+  if (!dates) return { reason: 'unreadable', detail: 'calendar-dates' };
+  // 週は 7 日。最初の並びだけは途中から始まる週（7 日より短い）でもよく、最後の並びだけは途中で終わってよい
+  if (runs.slice(1, -1).some((run) => run.dates.length % 7)) return { reason: 'unreadable', detail: 'calendar-week' };
+  if (runs.length > 1 && runs[0].dates.length > 7 && runs[0].dates.length % 7) return { reason: 'unreadable', detail: 'calendar-week' };
+  const days = [];
+  let k = 0;
+  for (const run of runs) {
+    const weeks = Math.ceil(run.dates.length / 7);
+    for (let w = 0; w < weeks; w += 1) {
+      const size = Math.min(7, run.dates.length - w * 7);
+      const labels = w === weeks - 1 ? run.labels : [];
+      const ok = labels.length === size && labels.every((label) => CAL_LABEL.test(label));
+      for (let j = 0; j < size; j += 1) days.push({ date: dates[k++], label: ok ? labels[j] : null });
+    }
+  }
+  return { days, asOf };
+}
+
+// 料金表と同じページにあるカレンダーを、文字の座標で読む。曜日の見出しの列に合う日付と、その下の見出しを組にする
+export function readCalendarTokens(raw, reference) {
+  const tokens = visibleTokens(raw);
+  if (!tokens) return { reason: 'unreadable', detail: 'covered-number' };
+  const title = tokens.find((token) => token.text === '特別料金表カレンダー');
+  if (!title) return { reason: 'unreadable', detail: 'calendar-missing' };
+  const headLines = linesOf(tokens.filter((token) => WEEK_HEAD.includes(token.text) && token.top > title.top));
+  const head = headLines.find((line) => line.tokens.map((token) => token.text).join() === WEEK_HEAD.join());
+  if (!head) return { reason: 'unreadable', detail: 'calendar-head' };
+  const columns = head.tokens.map(centerX);
+  const columnOf = (token) => {
+    const index = columns.reduce((best, x, i) => (Math.abs(x - centerX(token)) < Math.abs(columns[best] - centerX(token)) ? i : best), 0);
+    return Math.abs(columns[index] - centerX(token)) <= 15 ? index : -1;
+  };
+  const footer = tokens.filter((token) => token.text.startsWith('※') && token.top > head.y);
+  const limit = footer.length ? Math.min(...footer.map((token) => token.top)) : Infinity;
+  const area = tokens.filter((token) => centerY(token) > head.y + 4 && token.bottom < limit);
+  const dateLines = linesOf(area.filter((token) => CAL_DATE.test(token.text)));
+  if (!dateLines.length) return { reason: 'unreadable', detail: 'calendar-week' };
+  const weeks = [];
+  for (const [n, line] of dateLines.entries()) {
+    const next = dateLines[n + 1]?.y ?? Math.max(line.y + 30, ...area.map(centerY));
+    const cells = Array(7).fill(null);
+    for (const token of line.tokens) {
+      const column = columnOf(token);
+      if (column < 0 || cells[column]) return { reason: 'unreadable', detail: 'calendar-week' };
+      cells[column] = { date: token.text, labels: [] };
+    }
+    const filled = cells.map((cell, i) => (cell ? i : -1)).filter((i) => i >= 0);
+    // 日付は詰めて並ぶ（最初の週は日曜から、最後の週だけ短くてよい）
+    if (filled[0] !== 0 || filled.some((value, i) => value !== i)) return { reason: 'unreadable', detail: 'calendar-week' };
+    const below = area.filter((token) => !CAL_DATE.test(token.text) && centerY(token) > line.y + 4 && centerY(token) < next - 4);
+    let bad = false;
+    for (const token of below) {
+      const column = columnOf(token);
+      if (column < 0 || !cells[column]) bad = true;
+      else cells[column].labels.push(token.text);
+    }
+    weeks.push({ cells: cells.filter(Boolean), bad });
+  }
+  const monthDays = weeks.flatMap((week) => week.cells.map((cell) => CAL_DATE.exec(cell.date).slice(1, 3).map(Number)));
+  const asOf = asOfDate(tokens.map((token) => token.text).join('')) ?? null;
+  const dates = datesOf(monthDays, asOf ?? reference);
+  if (!dates) return { reason: 'unreadable', detail: 'calendar-dates' };
+  if (weeks.slice(0, -1).some((week) => week.cells.length !== 7)) return { reason: 'unreadable', detail: 'calendar-week' };
+  const days = [];
+  let k = 0;
+  for (const week of weeks) {
+    for (const cell of week.cells) {
+      const ok = !week.bad && cell.labels.length === 1 && CAL_LABEL.test(cell.labels[0]);
+      // 見出しの無い日（空の枠）は、文字の並びで読むときと同じく、読めない日にする
+      days.push({ date: dates[k++], label: ok ? cell.labels[0] : null });
+    }
+  }
+  return { days, asOf };
+}
+
+// ---- 告知の期間（v2 maneki.js の告知の読み方の写し。v2 は理由だけを返すが、v3 では期間を返す） ----
+
+const PERIOD_WORDS = /特別(?:料金|価格|期間|営業|日料金|室料)|年末|年始|正月|大晦日|元旦|元日|三が日|お盆|GW|ゴールデンウィーク|大型連休|繁忙|改定|改訂|値上げ|値下げ|(?:料金|価格|室料)を?変更|新料金|新価格|特定日|休業|臨時休|時短営業|営業時間の?変更|クリスマス(?:料金|価格|期間)/g;
+const SEASONS = [
+  [/年末|年始|正月|大晦日|元旦|元日|三が日/, [12, 1]],
+  [/お盆/, [7, 8]],
+  [/GW|ゴールデンウィーク/, [4, 5]],
+  [/クリスマス/, [12]],
+];
+const HEDGE_NAMES = '(?:ゴールデンウィーク|GW|夏休み期間|夏休み|春休み|冬休み|お盆|年末年始|大型連休|連休|土日祝日?|祝日|祝前日)';
+const HEDGES = new RegExp([
+  `(?:${HEDGE_NAMES}[・、]?)*(?:など|等)?の?(?:特別期間|繁忙期|特定日)は、?(?:料金|室料)が異なる場合が(?:ござい|あり)ます`,
+  '上記料金表?および料金は予告なく変更(?:に|と)なる場合が(?:ござい|あり)ます',
+].join('|'), 'g');
+const NEAR_BEFORE = 40;
+const NEAR_AFTER = 60;
+const DATE_ITEM = new RegExp([
+  /(?:(20\d{2})年)?(\d{1,2})月(\d{1,2})日/.source,
+  /(?<![\d/.])(?:(20\d{2})[/.])?(\d{1,2})\/(\d{1,2})(?![\d/])/.source,
+  /(20\d{2})\.(\d{1,2})\.(\d{1,2})(?![\d.])/.source,
+  /(?<=[~〜・、,])(\d{1,2})日/.source,
+  /(?:(20\d{2})年)?(\d{1,2})月(?!\d)(?![~〜](?!\d))/.source,
+  /(?<=[~〜・、,])(\d{1,2})(?![\d:/.,月日時分名人円%])/.source,
+].join('|'), 'g');
+const FOLLOWS = /^(?:\([^()]{0,6}\))?[~〜・、,]$/;
+const AS_OF = /^(?:\([^()]{0,6}\))?(?:現在|時点|更新|掲載|発行|作成|付け?)/;
+const RANGE = /^(?:[~〜\-ー－]|から|より)$/;
+const DAY = 86400000;
+const dayOf = (year, month, day) => Date.UTC(year, month - 1, day) / DAY;
+const lastDayOf = (year, month) => new Date(Date.UTC(year, month, 0)).getUTCDate();
+const noticeText = (raw) => (raw ?? '').normalize('NFKC').replace(/(\d)\s+(?=\d)/g, '$1_').replace(/\s+/g, '');
+const stripDays = (text) => text.replace(/\([^()]{0,6}\)/g, '');
+
+function dateItems(text) {
+  const items = [];
+  for (const match of text.matchAll(DATE_ITEM)) {
+    const [, y1, m1, d1, y2, m2, d2, y3, m3, d3, d4, y5, m5, d6] = match;
+    const base = { index: match.index, end: match.index + match[0].length };
+    const last = items.at(-1);
+    let item = null;
+    if (m1) item = { ...base, year: y1, month: m1, day: d1 };
+    else if (m2) item = { ...base, year: y2, month: m2, day: d2 };
+    else if (m3) item = { ...base, year: y3, month: m3, day: d3 };
+    else if (d4 && last) item = { ...base, year: last.year, month: last.month, day: d4, follows: true };
+    else if (m5) item = { ...base, year: y5, month: m5, day: null };
+    else if (d6 && last && last.day !== null && FOLLOWS.test(text.slice(last.end, match.index))) {
+      item = { ...base, year: last.year, month: last.month, day: d6, follows: true };
+    }
+    if (!item || AS_OF.test(text.slice(item.end))) continue;
+    item.year = item.year ? Number(item.year) : null;
+    item.month = Number(item.month);
+    item.day = item.day === null ? null : Number(item.day);
+    if (item.month < 1 || item.month > 12 || (item.day !== null && (item.day < 1 || item.day > 31))) continue;
+    items.push(item);
+  }
+  return items;
+}
+
+// yearOf(month, day) で年の無い日付の年を決める
+function spansOf(text, items, yearOf) {
+  const spans = [];
+  const at = (item, year, first) => (item.day !== null ? dayOf(year, item.month, item.day)
+    : dayOf(year, item.month, first ? 1 : lastDayOf(year, item.month)));
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const next = items[i + 1];
+    const year = item.year ?? yearOf(item.month, item.day ?? 15);
+    if (next && RANGE.test(stripDays(text.slice(item.end, next.index)))) {
+      const start = at(item, year, true);
+      let nextYear = next.year ?? year;
+      if (!next.year && at(next, nextYear, false) < start) nextYear += 1;
+      spans.push({ start, end: at(next, nextYear, false), index: item.index, last: next.end });
+      i += 1;
+      continue;
+    }
+    const after = stripDays(text.slice(item.end, item.end + 10));
+    const before = text.slice(Math.max(0, item.index - 2), item.index);
+    const place = { index: item.index, last: item.end };
+    if (/^(?:[~〜]|から|より|以降)/.test(after)) spans.push({ start: at(item, year, true), end: Infinity, ...place });
+    else if (/^まで/.test(after) || /[~〜]$/.test(before)) spans.push({ start: -Infinity, end: at(item, year, false), ...place });
+    else spans.push({ start: at(item, year, true), end: at(item, year, false), ...place });
+  }
+  return spans;
+}
+
+function inSeason(span, months) {
+  if (!Number.isFinite(span.start) || !Number.isFinite(span.end) || span.end - span.start > 366) return true;
+  for (let day = span.start; day <= span.end; day += 1) {
+    if (months.includes(new Date(day * DAY).getUTCMonth() + 1)) return true;
+  }
+  return false;
+}
+
+// 年の無い日付の年の決め方を 2 つ試し、両方の期間を返す（どちらかで今日以降に掛かれば、その期間は不明にする。広く不明にする側）。
+// v2 と同じ「今日に最も近い年」と、「告知の日（店ページの掲載日・PDF の日付）の 30 日前より後で最初の年」
+function yearRules(today, reference) {
+  const nearest = (month, day) => {
+    const year = new Date(today * DAY).getUTCFullYear();
+    return [year - 1, year, year + 1].reduce((best, y) => (Math.abs(dayOf(y, month, day) - today) < Math.abs(dayOf(best, month, day) - today) ? y : best));
+  };
+  if (reference === null) return [nearest];
+  const after = (month, day) => {
+    let year = new Date(reference * DAY).getUTCFullYear() - 1;
+    while (dayOf(year, month, Math.min(day, lastDayOf(year, month))) < reference - 30) year += 1;
+    return year;
+  };
+  return [nearest, after];
+}
+
+// 告知の文から期間を読む。{ undated: 語があるのに日付が無い, spans: [{start, end, text}] }（start・end は日の番号。開いた端は ±Infinity）。
+// 今日より前に終わった期間は返さない
+export function noticeSpans(items, today) {
+  const spans = [];
+  let undated = null;
+  for (const { text: raw, reference } of items) {
+    // 表示の文: 全体が短ければ全体、長ければその節（noticeText は空白を消すだけなので、節の数は同じ）
+    const whole = String(raw ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+    const parts = whole.split(/[。※◆■●★☆]/);
+    for (const [index, clause] of noticeText(raw).split(/[。※◆■●★☆]/).entries()) {
+      const display = shown(whole.length <= TEXT_LIMIT ? whole : parts[index]);
+      const found = yearRules(today, reference).map((yearOf) => spansOf(clause, dateItems(clause), yearOf));
+      const hedges = [...clause.matchAll(HEDGES)].map((match) => [match.index, match.index + match[0].length]);
+      const picked = new Set();
+      for (const word of clause.matchAll(PERIOD_WORDS)) {
+        const from = word.index;
+        const to = word.index + word[0].length;
+        if (hedges.some(([start, end]) => start <= from && to <= end)) continue;
+        const season = SEASONS.find(([pattern]) => pattern.test(word[0]))?.[1];
+        const near = found.flatMap((list) => list.filter((span) => span.last >= from - NEAR_BEFORE && span.index <= to + NEAR_AFTER
+          && (!season || inSeason(span, season))));
+        if (!near.length) undated ??= clause;
+        for (const span of near) picked.add(span);
+      }
+      // 語が無くても、今日以降の日付（営業時間の変更・休業・催しなど）は期間にする（v2 の notice-date と同じ考え）
+      for (const list of found) for (const span of list) if (Math.max(...[span.start, span.end].filter(Number.isFinite)) >= today) picked.add(span);
+      for (const span of picked) if (span.end >= today) spans.push({ start: span.start, end: span.end, text: display });
+    }
+  }
+  return { undated, spans };
+}
+
+// ---- 店の記録の確かめ ----
+
+const isVisual = (page) => !page.table
+  && ((page.image_area ?? 0) >= VISUAL_AREA || ((page.chars ?? 0) < 20 && ((page.paths ?? 0) >= 100 || (page.images ?? 0) >= 10)));
+
+const STATUS_REASON = {
+  closed: 'closed', 'pdf-unfetched': 'not_collected', 'pdf-missing': 'not_collected', 'no-pdf': 'not_collected',
+  'several-pdfs': 'unreadable', 'unreadable-pdf': 'unreadable',
+};
+
+// 読む前に確かめる。読まない店は unknown の行、読めるなら null
+function recordRow(id, shop, looks) {
+  if (!shop || shop.extract !== EXTRACT_VERSION) return unknown(id, 'not_collected', 'old-extract');
+  if (shop.status) return unknown(id, STATUS_REASON[shop.status] ?? 'unreadable', shop.status);
+  if (shop.pdfs !== 1) return unknown(id, shop.pdfs ? 'unreadable' : 'not_collected', shop.pdfs ? 'several-pdfs' : 'no-pdf');
+  if ([...(shop.notices ?? []), ...(shop.news ?? [])].some((notice) => notice?.cut)) return unknown(id, 'notice_unclear', 'notice-cut');
+  for (const page of shop.pages ?? []) {
+    if (page.table && (page.image_area ?? 0) >= VISUAL_AREA) return unknown(id, 'unreadable', 'image_only (image-on-table)');
+    if (isVisual(page) && !looks.has(page.look)) return unknown(id, 'unreadable', 'image_only (image-page)');
+  }
+  return null;
+}
+
+// PDF の日付（JST の日の番号）。無ければ null
+function pdfDay(shop) {
+  const time = Date.parse(shop.last_modified ?? '');
+  return Number.isFinite(time) ? Math.floor((time + 9 * 3600000) / DAY) : null;
+}
+
+const newsDay = (notice) => (isDate(notice?.date ?? '') ? dayNumber(notice.date) : null);
+
+// 告知 → 期間。{ periods: [...], notices: [...] } か { reason, detail }。
+// tableDay: 表を載せた PDF の日（無ければ今日）。tableDay より後に始まる期間は "?"、tableDay 以前に始まり今日以降に続く期間は
+// 表が期間の表か通常の表か分からないので店を unknown（period_no_table）。calendar があれば、その範囲に掛かる期間は calendar に任せる
+function periodsFromNotices(shop, today, { skip = () => false, calendar = null } = {}) {
+  const tableDay = pdfDay(shop) ?? today;
+  const items = [];
+  for (const notice of shop.notices ?? []) if (notice?.text && !skip(notice)) items.push({ text: notice.text, reference: pdfDay(shop) });
+  for (const notice of shop.news ?? []) {
+    if (!notice?.text || notice.kind === 'special-hours') continue;
+    items.push({ text: notice.text, reference: newsDay(notice) });
+  }
+  const special = (shop.news ?? []).filter((notice) => notice?.kind === 'special-hours' && notice.text);
+  const { undated, spans } = noticeSpans(items, today);
+  if (undated) return { reason: 'period_undatable', detail: `notice-undated ${norm(undated)}` };
+  const specialSpans = [];
+  for (const notice of special) {
+    const found = noticeSpans([{ text: notice.text, reference: null }], today);
+    const clean = noticeText(notice.text);
+    // 特別営業時間の欄に日付が無ければ、いつのことか分からない
+    if (!yearRules(today, null).some((yearOf) => spansOf(clean, dateItems(clean), yearOf).length)) {
+      return { reason: 'notice_unclear', detail: `special-hours ${norm(notice.text)}` };
+    }
+    specialSpans.push(...found.spans);
+  }
+  const periods = [];
+  const notices = [];
+  for (const span of [...spans, ...specialSpans]) {
+    if (calendar && span.start <= calendar.last && span.end >= calendar.first) continue;
+    if (calendar && span.start > calendar.last) continue; // カレンダーの後はどのみち不明（calendar_end）
+    if (span.start <= tableDay) return { reason: 'period_no_table', detail: `notice ${span.text}` };
+    const from = fromDayNumber(span.start);
+    const to = Number.isFinite(span.end) ? fromDayNumber(span.end) : null;
+    periods.push({ from, to, table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' });
+    notices.push({ text: span.text, from, to });
+  }
+  return { periods: mergeUnknown(periods), notices: dedupeNotices(notices) };
+}
+
+// "?" の期間を日付の順に並べ、重なり・隣り合いをまとめる
+function mergeUnknown(periods) {
+  const sorted = [...periods].sort((a, b) => a.from.localeCompare(b.from));
+  const out = [];
+  for (const period of sorted) {
+    const last = out.at(-1);
+    if (last && (last.to === null || dayNumber(period.from) <= dayNumber(last.to) + 1)) {
+      if (last.to !== null && (period.to === null || period.to > last.to)) last.to = period.to;
+    } else out.push({ ...period });
+  }
+  return out;
+}
+
+function dedupeNotices(notices) {
+  const seen = new Set();
+  return notices.filter((notice) => {
+    const key = JSON.stringify(notice);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 32);
+}
+
+// 期間の外の表（base）と "?" の期間を合わせた schedule の部分
+const part = (base, periods) => ({ base, periods: periods.map((period) => ({ ...period })) });
+
+// ---- 古い形の表（v2 の結果から） ----
+
+// v2 の 1 つの表（band: '30分'）の plans を v3 の表にする。{ table } か { detail }
+function tableFromV2(plans, { customers } = {}) {
+  const items = [];
+  for (const plan of plans ?? []) {
+    if (plan.name !== '30分') return { detail: `v2-plan ${plan.name}` };
+    const window = parseWindow(plan.hours);
+    if (!window || window.from === 'OPEN' || window.to === 'CLOSE') return { detail: `v2-hours ${plan.hours}` };
+    items.push({ plan, window });
+  }
+  if (!items.length) return { detail: 'v2-no-plan' };
+  items.sort((a, b) => a.window.from.localeCompare(b.window.from));
+  const columns = customers ?? (() => {
+    const present = presentCustomers(items.flatMap((item) => item.plan.days));
+    return present.length ? present : ['会員', '一般'];
+  })();
+  const out = { customers: columns, bands: [], plans: [] };
+  for (const [band, { plan, window }] of items.entries()) {
+    const rows = rowsFromV2(plan.days, columns);
+    if (!rows) return { detail: `v2-days ${plan.days.map((day) => day.day).join('/')}` };
+    const entry = {
+      kind: 'unit', name: '30分', category: 'slot', band, unit: 30, rows,
+    };
+    const last = parseLastEntry(plan.last_entry ?? '', window);
+    if (last === undefined) entry.last_entry = '?';
+    else if (last !== null) entry.last_entry = last;
+    out.bands.push(window);
+    out.plans.push(entry);
+  }
+  return { table: out };
+}
+
+// 1 名様の表（v2 の solo）を、通常の表と同じ時間帯の完全な表にする。1 名様の欄の無い時間帯は "?"（v2 は通常の料金を使うが、根拠が無い）
+function soloTableFromV2(soloPlans, regular) {
+  const table = { customers: regular.customers, bands: regular.bands.map((band) => ({ ...band })), plans: [] };
+  for (const [index, plan] of regular.plans.entries()) {
+    const source = (soloPlans ?? []).find((item) => {
+      const window = parseWindow(item.hours);
+      return window && window.from === regular.bands[index].from && window.to === regular.bands[index].to;
+    });
+    let rows;
+    if (source) {
+      rows = rowsFromV2(source.days, regular.customers);
+      if (!rows) return null;
+    } else {
+      rows = [{ label: '1名様の料金は公式の表に無い', days: [...WEEK], prices: regular.customers.map(() => '?') }];
+    }
+    table.plans.push({ ...plan, rows });
+  }
+  return table;
+}
+
+function feesFromFlat(flat) {
+  if (!flat) return null;
+  const fees = [];
+  // v2 の flatCharge と同じ: 1 人のとき、または非会員（会員・学生会員でない区分）のとき、1 回の利用で 1 度だけ掛かる。30 分の料金だけに掛かる
+  if (Number.isInteger(flat.solo)) {
+    fees.push({ code: 'flat', text: '一律価格（1名様）', per: 'person_visit', amount: flat.solo, when: { people: 1 }, applies_to: ['unit'] });
+  }
+  if (Number.isInteger(flat.general)) {
+    fees.push({ code: 'flat', text: '一律価格（非会員）', per: 'person_visit', amount: flat.general, when: { customers: ['学生', 'シニア', '一般'] }, applies_to: ['unit'] });
+  }
+  return fees.length ? fees : null;
+}
+
+function rowFromV2(id, shop, converted, today) {
+  const odd = implausiblePrice(converted);
+  if (odd) return unknown(id, 'implausible', odd);
+  const regular = tableFromV2(converted.regular?.[0]?.plans);
+  if (!regular.table) return unknown(id, 'conversion_error', regular.detail);
+  const tables = [regular.table];
+  let soloIndex = null;
+  if (converted.solo?.length) {
+    const solo = soloTableFromV2(converted.solo[0].plans, regular.table);
+    if (!solo) return unknown(id, 'conversion_error', 'v2-solo');
+    tables.push(solo);
+    soloIndex = 1;
+  }
+  const notice = periodsFromNotices(shop, today);
+  if (notice.reason) return unknown(id, notice.reason, notice.detail);
+  const row = { id, status: 'priced', tables, schedule: { regular: part(0, notice.periods) } };
+  if (soloIndex !== null) row.schedule.solo = part(soloIndex, notice.periods);
+  else if (converted.soloDiffers) row.schedule.solo = part('?', []);
+  const fees = feesFromFlat(converted.flat);
+  if (fees) {
+    row.fees = fees;
+    if (fees.length > 1) row.fee_overlap = '?';
+  }
+  if (converted.regular[0].plans.some((plan) => plan.drink === '1ドリンク別')) row.order_requirements = [ONE_DRINK];
+  if (converted.minStay) row.min_stay = converted.minStay;
+  if (notice.notices.length) row.notices = notice.notices;
+  return row;
+}
+
+// ---- 新しい形（カレンダーとパターンの表） ----
+
+const isCalendarNotice = (notice) => String(notice?.text ?? '').includes('特別料金表カレンダー');
+const hasPatternTable = (raw) => (raw ?? []).some((token) => norm(token[0]).includes('パターンごと料金'));
+
+function patternTable(read, label, nonMember) {
+  const index = read.columns.indexOf(label);
+  if (index < 0) return null;
+  if (read.rows.some((row) => row.cells[index] === undefined)) return null;
+  const bands = read.rows.map((row) => row.window);
+  return {
+    customers: ['会員', '一般'],
+    bands,
+    plans: read.rows.map((row, band) => ({
+      kind: 'unit', name: '30分', category: 'slot', group: row.group, band, unit: 30,
+      rows: [{ label: '全日', days: [...WEEK], prices: [row.cells[index], nonMember ? '?' : row.cells[index]] }],
+    })),
+  };
+}
+
+function rowFromCalendar(id, shop, today) {
+  const pages = (shop.tables ?? []).filter((raw) => raw?.length);
+  const patternPages = pages.filter(hasPatternTable);
+  if (!patternPages.length) return unknown(id, 'unreadable', 'calendar-without-pattern-table');
+  // 古い形の表が混ざっていれば、どちらがいつの料金か分からない
+  if (patternPages.length !== pages.length) return unknown(id, 'unreadable', 'calendar-with-other-table');
+  const reads = [];
+  for (const raw of patternPages) {
+    const read = readPatternTable(raw);
+    if (read.reason) return unknown(id, read.reason, read.detail);
+    reads.push(read);
+  }
+  // 同じ種類（全員・2名様以上・1名様）の表が 2 ページにまたがるときは、列が重ならず、行の時間帯が同じこと
+  const merged = {};
+  for (const read of reads) {
+    const kind = read.kind === 'all' ? 'group' : read.kind;
+    const prev = merged[kind];
+    if (!prev) {
+      merged[kind] = { ...read, all: read.kind === 'all' };
+      continue;
+    }
+    if (prev.all !== (read.kind === 'all') || read.columns.some((label) => prev.columns.includes(label))) return unknown(id, 'unreadable', 'pattern-pages');
+    const same = prev.rows.length === read.rows.length && prev.rows.every((row, i) => row.group === read.rows[i].group
+      && row.window.from === read.rows[i].window.from && row.window.to === read.rows[i].window.to);
+    if (!same) return unknown(id, 'unreadable', 'pattern-pages-rows');
+    merged[kind] = {
+      ...prev,
+      columns: [...prev.columns, ...read.columns],
+      rows: prev.rows.map((row, i) => ({ ...row, cells: [...row.cells, ...read.rows[i].cells] })),
+      flags: [...new Set([...prev.flags, ...read.flags])],
+      requirement: prev.requirement ?? read.requirement,
+      minStay: Math.max(prev.minStay, read.minStay),
+    };
+  }
+  const group = merged.group;
+  if (!group) return unknown(id, 'unreadable', 'pattern-only-solo');
+  const requirements = [group.requirement, merged.solo?.requirement].filter(Boolean);
+  if (new Set(requirements.map((item) => JSON.stringify(item))).size > 1) return unknown(id, 'notice_unclear', 'pattern-requirements-differ');
+
+  // カレンダー: 料金表と同じページなら座標で、ほかは文字の並びで
+  const calendarNotice = (shop.notices ?? []).find(isCalendarNotice);
+  const reference = jstDate(shop.checked_at ?? 0);
+  const onTable = pages.find((raw) => (raw ?? []).some((token) => norm(token[0]) === '特別料金表カレンダー'));
+  const calendar = onTable ? readCalendarTokens(onTable, reference) : readCalendarText(calendarNotice.text, reference);
+  if (calendar.reason) return unknown(id, calendar.reason, calendar.detail);
+
+  // 表: パターンごと（全員か 2名様以上）と、1名様のパターンの表
+  const nonMember = group.flags.includes('nonMember') || group.flags.includes('nonMemberSolo');
+  // カレンダーに出てくるパターンの表だけを作る（指されない表は誤り）
+  const used = new Set(calendar.days.map((day) => day.label).filter(Boolean));
+  const raw = [];
+  const regularOf = new Map();
+  for (const label of group.columns.filter((item) => used.has(item))) {
+    const table = patternTable(group, label, nonMember);
+    if (table) regularOf.set(label, raw.push(table) - 1);
+  }
+  const soloOf = new Map();
+  if (merged.solo) {
+    const soloNonMember = merged.solo.flags.includes('nonMember') || merged.solo.flags.includes('nonMemberSolo');
+    for (const label of merged.solo.columns.filter((item) => used.has(item))) {
+      const table = patternTable(merged.solo, label, soloNonMember);
+      if (table) soloOf.set(label, raw.push(table) - 1);
+    }
+  }
+  if (!raw.length) return unknown(id, 'unreadable', 'pattern-not-in-calendar');
+  const { tables, index } = dedupeTables(raw);
+
+  const notice = periodsFromNotices(shop, today, {
+    skip: isCalendarNotice,
+    calendar: { first: dayNumber(calendar.days[0].date), last: dayNumber(calendar.days.at(-1).date) },
+  });
+  if (notice.reason) return unknown(id, notice.reason, notice.detail);
+
+  const daysFor = (map) => calendar.days.map(({ date, label }) => {
+    if (label === null) return { date, table: '?', label: '特別料金表カレンダー（読めない日）', reason: 'period_unknown' };
+    if (!map.has(label)) return { date, table: '?', label: `${label === '通常' ? '通常' : `パターン${label}`}（公式の料金表に無い）`, reason: 'period_unknown' };
+    return { date, table: index[map.get(label)], label: label === '通常' ? '通常' : `パターン${label}` };
+  });
+  const after = addDays(calendar.days.at(-1).date, 1);
+  const tail = { from: after, to: null, table: '?', label: '特別料金表カレンダーの外', reason: 'calendar_end' };
+  const schedule = { regular: { base: '?', periods: [...periodsFromDays(daysFor(regularOf)), tail] } };
+  if (merged.solo) schedule.solo = { base: '?', periods: [...periodsFromDays(daysFor(soloOf)), { ...tail }] };
+  else if (group.flags.includes('nonMemberSolo') || !group.all) schedule.solo = { base: '?', periods: [] };
+
+  const row = { id, status: 'priced', tables, schedule };
+  const requirement = requirements[0];
+  if (requirement?.order) row.order_requirements = [requirement.order];
+  if (requirement?.fee) row.fees = [requirement.fee];
+  const minStay = Math.max(group.minStay, merged.solo?.minStay ?? 0);
+  if (minStay) row.min_stay = minStay;
+  row.notices = [{ text: shown(calendarNotice?.text ?? '特別料金表カレンダー'), from: calendar.days[0].date, to: calendar.days.at(-1).date }];
+  return row;
+}
+
+// ---- 全店 ----
+
+// 1 店を v3 の行にする。today は "YYYY-MM-DD"（日本時間の変換する日）。looks は commonLooks の結果
+export function convertShop(id, shop, { today, looks }) {
+  const day = dayNumber(today);
+  const blocked = recordRow(id, shop, looks);
+  if (blocked) return blocked;
+  if ((shop.notices ?? []).some(isCalendarNotice) || (shop.tables ?? []).some(hasPatternTable)) {
+    if (!(shop.notices ?? []).some(isCalendarNotice)) return unknown(id, 'unreadable', 'pattern-without-calendar');
+    return rowFromCalendar(id, shop, day);
+  }
+  // 古い形: 告知を外して v2 の表の読み方だけを使い、告知は v3 で読み直す
+  const converted = convertManeki(shop.tables, { ...shop, notices: [], news: [] }, { today, commonLooks: looks });
+  if (converted.reason) {
+    if (converted.reason === 'tax-excluded') return unknown(id, 'tax_excluded', converted.reason);
+    return unknown(id, 'unreadable', converted.reason);
+  }
+  return rowFromV2(id, shop, converted, day);
+}
+
+export function convertManekiV3(source, { today, precedence } = {}) {
+  if (!isDate(today)) throw new TypeError('today は YYYY-MM-DD です');
+  const shops = source?.shops ?? {};
+  const looks = commonLooks(shops, dayNumber(today));
+  const rows = [];
+  for (const [id, shop] of Object.entries(shops)) {
+    let row;
+    try {
+      row = convertShop(id, shop, { today, looks });
+    } catch (error) {
+      row = unknown(id, 'conversion_error', `exception ${error?.message ?? error}`);
+    }
+    // 1 店の誤りで全体を止めない。検査に通らない行は conversion_error にする
+    const errors = validateRow(row, { name: NAME, idType: 'str', precedence });
+    if (errors.length) row = unknown(id, 'conversion_error', errors[0]);
+    rows.push(row);
+  }
+  return rows;
+}
+
+// ---- 金額を出せる店の数（報告用。エンジンの代わりではない） ----
+
+// その日に、2 名・会員で、どれかの 30 分の時間帯の金額が決まるか（表・期間・注意する時期・先の上限・確認の古さ）
+export function pricedOn(row, date, { holidays, today, lastSeen, horizon = 60, stale = 14, seasons = [['12-29', '01-03']] }) {
+  if (row.status !== 'priced') return false;
+  if (lastSeen === undefined || lastSeen === null) return false;
+  if (dayNumber(today) - dayNumber(lastSeen) > stale) return false;
+  if (dayNumber(date) > dayNumber(lastSeen) + horizon) return false;
+  const partOf = row.schedule.regular;
+  const period = partOf.periods.find((item) => (item.from === null || item.from <= date) && (item.to === null || date <= item.to));
+  let table;
+  if (period) table = period.table;
+  else {
+    const md = date.slice(5);
+    const inSeasonDay = seasons.some(([from, to]) => (from <= to ? from <= md && md <= to : md >= from || md <= to));
+    if (inSeasonDay && !(partOf.seasons ?? []).includes('nenmatsu')) return false;
+    table = partOf.base;
+  }
+  if (!Number.isInteger(table)) return false;
+  const attrs = dateAttrs(date, holidays);
+  const t = row.tables[table];
+  const column = t.customers.indexOf('会員');
+  if (column < 0) return false;
+  return t.plans.some((plan) => {
+    const { chosen } = pickRows(plan.rows, attrs);
+    return chosen.length && chosen.every((r) => Number.isInteger(r.prices[column]));
+  });
+}
+
+// ---- コマンド ----
+
+function argValue(args, name) {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
+  const today = argValue(args, '--today') ?? process.env.CONVERT_TODAY ?? jstDate(Math.floor(Date.now() / 1000));
+  const out = argValue(args, '--out') ?? join(ROOT, 'build', 'v3', `${NAME}.jsonl`);
+  const source = JSON.parse(readFileSync(join(ROOT, 'source', 'maneki_prices.json'), 'utf8'));
+  const rows = convertManekiV3(source, { today });
+  const { count } = writeLines(out, NAME, rows);
+  const tally = {};
+  for (const row of rows) {
+    const key = row.status === 'priced' ? 'priced' : `${row.reason}:${String(row.detail ?? '').split(' ')[0]}`;
+    tally[key] = (tally[key] ?? 0) + 1;
+  }
+  console.log(`maneki v3: ${count} 店（金額あり ${tally.priced ?? 0}）`);
+  for (const [key, n] of Object.entries(tally).sort((a, b) => b[1] - a[1])) if (key !== 'priced') console.log(`  ${key}: ${n}`);
+  const report = argValue(args, '--report');
+  if (report) {
+    const seen = JSON.parse(readFileSync(join(ROOT, 'source', 'seen.json'), 'utf8')).files?.['source/maneki_prices.json'] ?? {};
+    const common = readFileSync(join(ROOT, 'schema', 'v3', 'examples', 'common.jsonl'), 'utf8').trim().split('\n').slice(1).map((line) => JSON.parse(line));
+    const holidays = new Set(common.filter((line) => line.kind === 'holidays').flatMap((line) => line.dates));
+    for (const date of [...new Set([today, ...report.split(',')])]) {
+      const n = rows.filter((row) => pricedOn(row, date, {
+        holidays, today, lastSeen: seen[row.id] ? jstDate(seen[row.id]) : (source.shops[row.id]?.checked_at ? jstDate(source.shops[row.id].checked_at) : null),
+      })).length;
+      console.log(`  ${date}: 金額を出せる店 ${n}`);
+    }
+  }
+}

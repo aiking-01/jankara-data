@@ -1,0 +1,6 @@
+{"format":3,"id_type":"str","kind":"chains","name":"chains","schema":1}
+{"address":"（例）東京都千代田区","chain":"ビッグエコー","hours":"（例）11:00～翌5:00","id":"be-example","lat":35.68123,"lng":139.76712,"name":"（例）駅前店","prefecture":"東京都","reserve":"","url":"https://example.com/shop"}
+{"address":"（例）東京都千代田区","chain":"コート・ダジュール","hours":"（例）11:00～翌5:00","id":"cd-example","lat":35.68,"lng":139.76,"name":"（例）本店","prefecture":"東京都","reserve":"","url":"https://example.com/shop"}
+{"address":"（例）東京都千代田区","chain":"CLUB DAM","hours":"（例）11:00～翌5:00","id":"dam-（例） 駅前店","lat":35.69,"lng":139.7,"name":"（例） 駅前店","prefecture":"東京都","reserve":"","url":"https://example.com/shop"}
+{"address":"（例）東京都千代田区","chain":"カラオケ館","hours":"（例）11:00～翌5:00","id":"kan-example","lat":35.7,"lng":139.71,"name":"（例）本店","prefecture":"東京都","reserve":"","url":"https://example.com/shop"}
+{"address":"（例）東京都千代田区","chain":"まねきねこ","hours":"（例）11:00～翌5:00","id":"mn-example","lat":35.71,"lng":139.72,"modified":"2026-11-28","name":"（例）本店","prefecture":"東京都","reserve":"","url":"https://example.com/shop"}

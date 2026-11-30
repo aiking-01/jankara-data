@@ -1,0 +1,622 @@
+// scripts/v3/lib.mjs の試験。通信しない。日付は引数で渡す（今日に頼らない）。
+// 実行: node --test tests/v3_lib.test.mjs
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import * as L from '../scripts/v3/lib.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const EXAMPLES = join(ROOT, 'schema', 'v3', 'examples');
+const LIB = join(ROOT, 'scripts', 'v3', 'lib.mjs');
+const WEEK = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+const readExample = (name) => readFileSync(join(EXAMPLES, `${name}.jsonl`), 'utf8');
+const rowsOf = (name) => readExample(name).trimEnd().split('\n').slice(1).map((line) => JSON.parse(line));
+const rowOf = (name, id) => structuredClone(rowsOf(name).find((row) => row.id === id));
+const holidays = new Set(rowsOf('common').filter((row) => row.kind === 'holidays').flatMap((row) => row.dates));
+const hasError = (errors, pattern) => errors.some((message) => pattern.test(message));
+
+// ---- 曜日の表記 ----
+
+test('v2 の 21 の曜日の表記を days に読む', () => {
+  const expected = {
+    平日: ['rest'],
+    土日祝: ['sat', 'sun', 'hol'],
+    金土日祝祝前: ['fri', 'sat', 'sun', 'hol', 'pre_hol'],
+    金土祝前: ['fri', 'sat', 'pre_hol'],
+    月火水木: ['mon', 'tue', 'wed', 'thu'],
+    日祝: ['sun', 'hol'],
+    全日: WEEK,
+    祝: ['hol'],
+    月火水木日祝: ['mon', 'tue', 'wed', 'thu', 'sun', 'hol'],
+    月火水木日: ['mon', 'tue', 'wed', 'thu', 'sun'],
+    土日祝祝前: ['sat', 'sun', 'hol', 'pre_hol'],
+    金祝前: ['fri', 'pre_hol'],
+    金土日祝前: ['fri', 'sat', 'sun', 'pre_hol'],
+    金土祝祝前: ['fri', 'sat', 'hol', 'pre_hol'],
+    月火水木金祝前: ['mon', 'tue', 'wed', 'thu', 'fri', 'pre_hol'],
+    土: ['sat'],
+    土日祝前: ['sat', 'sun', 'pre_hol'],
+    月火水木祝前: ['mon', 'tue', 'wed', 'thu', 'pre_hol'],
+    月火水木金: ['mon', 'tue', 'wed', 'thu', 'fri'],
+    金土日祝: ['fri', 'sat', 'sun', 'hol'],
+    金日祝: ['fri', 'sun', 'hol'],
+  };
+  assert.equal(Object.keys(expected).length, 21);
+  for (const [label, days] of Object.entries(expected)) {
+    assert.deepEqual(L.labelToDays(label, { paired: true }), days, label);
+  }
+});
+
+test('「平日」は 1 行だけなら月〜金、ほかの行と並べば rest', () => {
+  assert.deepEqual(L.labelToDays('平日'), ['mon', 'tue', 'wed', 'thu', 'fri']);
+  assert.deepEqual(L.labelToDays('平日', { paired: true }), ['rest']);
+});
+
+test('ROUND1 の表記は一般の読み方になる（「土」の 3 連休の中日は変換が足す）', () => {
+  assert.deepEqual(L.labelToDays('月火水木', { paired: true }), ['mon', 'tue', 'wed', 'thu']);
+  assert.deepEqual(L.labelToDays('金祝前', { paired: true }), ['fri', 'pre_hol']);
+  assert.deepEqual(L.labelToDays('土', { paired: true }), ['sat']);
+  assert.deepEqual(L.labelToDays('日祝', { paired: true }), ['sun', 'hol']);
+});
+
+test('公式の表記の揺れを読む', () => {
+  const cases = {
+    '月～木': ['mon', 'tue', 'wed', 'thu'],
+    '月〜金': ['mon', 'tue', 'wed', 'thu', 'fri'],
+    '月曜～木曜': ['mon', 'tue', 'wed', 'thu'],
+    '金～月': ['mon', 'fri', 'sat', 'sun'],
+    '土・日・祝': ['sat', 'sun', 'hol'],
+    '土日祝日': ['sat', 'sun', 'hol'],
+    '（土日祝）': ['sat', 'sun', 'hol'],
+    '金曜日': ['fri'],
+    '祝前日': ['pre_hol'],
+    '祝日前日': ['pre_hol'],
+    '金・土・祝前日': ['fri', 'sat', 'pre_hol'],
+    '祝祭日': ['hol'],
+    '三連休中日': ['mid3'],
+    '3連休中日': ['mid3'],
+    '毎日': WEEK,
+    ' 土 日 ': ['sat', 'sun'],
+  };
+  for (const [label, days] of Object.entries(cases)) assert.deepEqual(L.labelToDays(label, { paired: true }), days, label);
+});
+
+test('読めない曜日の表記は null', () => {
+  for (const label of ['', '平日（月～金）', '週末', '特定日', '月火X', '土日祝※', null]) {
+    assert.equal(L.labelToDays(label, { paired: true }), null, String(label));
+  }
+});
+
+// ---- 時刻 ----
+
+test('時刻の表記を分にする', () => {
+  assert.equal(L.parseClock('19時'), 1140);
+  assert.equal(L.parseClock('19:00'), 1140);
+  assert.equal(L.parseClock('翌5:00'), 1740);
+  assert.equal(L.parseClock('翌朝5時'), 1740);
+  assert.equal(L.parseClock('5時30分'), 330);
+  assert.equal(L.parseClock('9時半'), 570);
+  assert.equal(L.parseClock('２４：００'), 1440);
+  assert.equal(L.parseClock('27:00'), 1620);
+  assert.equal(L.parseClock('48:00'), 2880);
+  for (const text of ['', '49:00', '19:60', 'abc', '19時頃', '-1:00']) assert.equal(L.parseClock(text), null, text);
+  assert.equal(L.clockToMinutes('29:00'), 1740);
+  assert.equal(L.minutesToClock(1740), '29:00');
+  assert.equal(L.minutesToClock(5), '00:05');
+  assert.throws(() => L.clockToMinutes('5:00'));
+  assert.throws(() => L.clockToMinutes('48:01'));
+  assert.throws(() => L.minutesToClock(2881));
+});
+
+test('窓の表記を 24 時を超える時計にする', () => {
+  const cases = {
+    '開店～19時': ['OPEN', '19:00'],
+    '19時～閉店': ['19:00', 'CLOSE'],
+    '18時～5時': ['18:00', '29:00'],
+    '24:00～5:00': ['24:00', '29:00'],
+    '0:30～8:00': ['00:30', '08:00'],
+    '2:30～8:00': ['02:30', '08:00'],
+    '22時～10時': ['22:00', '34:00'],
+    '18:00～0:00': ['18:00', '24:00'],
+    '18:00～24:00': ['18:00', '24:00'],
+    '18:00～29:00': ['18:00', '29:00'],
+    '18:00～05:00': ['18:00', '29:00'],
+    '10:00～翌5:00': ['10:00', '29:00'],
+    '開店～2時': ['OPEN', '26:00'],
+    '開店～10時': ['OPEN', '10:00'],
+    '2:30～閉店': ['26:30', 'CLOSE'],
+    'OPEN~19:00': ['OPEN', '19:00'],
+    '19:00〜翌朝5時': ['19:00', '29:00'],
+    '開店～閉店': ['OPEN', 'CLOSE'],
+    '10時～5時': ['10:00', '29:00'],
+  };
+  for (const [text, [from, to]] of Object.entries(cases)) assert.deepEqual(L.parseWindow(text), { from, to }, text);
+  for (const text of ['', '※土日祝は10時～22時', '19時', '開店～閉店～', '10時～翌12時']) assert.equal(L.parseWindow(text), null, text);
+});
+
+test('最終受付の表記を窓の中の時刻にする', () => {
+  const night = { from: '23:00', to: '29:00' };
+  const evening = { from: '18:00', to: '29:00' };
+  const day = { from: 'OPEN', to: '19:00' };
+  assert.equal(L.parseLastEntry('', night), null);
+  assert.equal(L.parseLastEntry('16:30', { from: '11:00', to: '19:00' }), '16:30');
+  assert.equal(L.parseLastEntry('3時', night), '27:00');
+  assert.equal(L.parseLastEntry('27:00', { from: '18:00', to: 'CLOSE' }), '27:00');
+  assert.deepEqual(L.parseLastEntry('3時※金土祝前 2:30', night), [
+    { days: ['rest'], at: '27:00' }, { days: ['fri', 'sat', 'pre_hol'], at: '26:30' }]);
+  assert.deepEqual(L.parseLastEntry('3時※金土祝前2:30', night), L.parseLastEntry('3時※金土祝前 2:30', night));
+  assert.deepEqual(L.parseLastEntry('2:30※金土祝前 21:45', evening), [
+    { days: ['rest'], at: '26:30' }, { days: ['fri', 'sat', 'pre_hol'], at: '21:45' }]);
+  assert.deepEqual(L.parseLastEntry('16時※土日祝 16:30', day), [
+    { days: ['rest'], at: '16:00' }, { days: ['sat', 'sun', 'hol'], at: '16:30' }]);
+  assert.deepEqual(L.parseLastEntry('2時※金土日祝祝前 22:45', evening), [
+    { days: ['rest'], at: '26:00' }, { days: ['fri', 'sat', 'sun', 'hol', 'pre_hol'], at: '22:45' }]);
+  assert.equal(L.parseLastEntry('10時', { from: '11:00', to: '19:00' }), undefined, '窓の外');
+  assert.equal(L.parseLastEntry('3時※平日 2時', night), undefined, '例外に rest は書けない');
+  assert.equal(L.parseLastEntry('閉店の1時間前', night), undefined);
+});
+
+// ---- 行の組み立て ----
+
+test('v2 の行を区分の順の配列にする（キーの無い区分と、既定では null も "?"）', () => {
+  const v2 = [
+    { day: '平日', prices: { 会員: 300, 一般: null } },
+    { day: '土日祝', prices: { 会員: 400 } },
+  ];
+  const customers = L.presentCustomers(v2);
+  assert.deepEqual(customers, ['会員', '一般']);
+  assert.deepEqual(L.rowsFromV2(v2, customers), [
+    { label: '平日', days: ['rest'], prices: [300, '?'] },
+    { label: '土日祝', days: ['sat', 'sun', 'hol'], prices: [400, '?'] },
+  ]);
+  assert.deepEqual(L.rowsFromV2(v2, customers, { nullAs: null })[0].prices, [300, null]);
+  assert.throws(() => L.pricesArray({}, customers, { nullAs: 0 }));
+  assert.equal(L.rowsFromV2([{ day: '週末', prices: {} }], customers), null);
+});
+
+test('覆っていない曜日の行を足す', () => {
+  const rows = [{ label: '平日', days: ['mon', 'tue', 'wed', 'thu', 'fri'], prices: [300, 400] }];
+  assert.deepEqual(L.completeRows(rows, null)[1], { label: '（表に記載なし）', days: ['sat', 'sun', 'hol'], prices: [null, null] });
+  assert.deepEqual(L.completeRows([{ label: '土日', days: ['sat', 'sun'], prices: [1] }], '?')[1].days, ['mon', 'tue', 'wed', 'thu', 'fri']);
+  const withRest = [{ label: '平日', days: ['rest'], prices: [1] }, { label: '土日祝', days: ['sat', 'sun', 'hol'], prices: [2] }];
+  assert.equal(L.completeRows(withRest, null), withRest);
+  assert.throws(() => L.completeRows(rows, 0));
+});
+
+test('プランの種類を v2 と同じに分ける', () => {
+  assert.equal(L.categoryOf('30分', 'unit'), 'slot');
+  assert.equal(L.categoryOf('エンドレスフリータイム', 'free'), 'endless');
+  assert.equal(L.categoryOf('ナイトパック', 'free'), 'night');
+  assert.equal(L.categoryOf('3時間パック', 'pack'), 'pack');
+  assert.equal(L.categoryOf('昼フリータイム', 'free'), 'free');
+});
+
+test('同じ中身の表を 1 つにまとめる（キーの順は問わない）', () => {
+  const a = { customers: ['一般'], bands: [], plans: [{ kind: 'free', name: 'x' }] };
+  const b = { customers: ['会員'], bands: [], plans: [] };
+  const a2 = { plans: [{ name: 'x', kind: 'free' }], bands: [], customers: ['一般'] };
+  const { tables, index } = L.dedupeTables([a, b, a2, b]);
+  assert.equal(tables.length, 2);
+  assert.deepEqual(index, [0, 1, 0, 1]);
+});
+
+test('日ごとの対応を期間にまとめる', () => {
+  const days = [
+    { date: '2026-12-02', table: 0, label: '通常' },
+    { date: '2026-12-01', table: 0, label: '通常' },
+    { date: '2026-12-03', table: '?', label: '特別', reason: 'period_unknown' },
+    { date: '2026-12-05', table: '?', label: '特別', reason: 'period_unknown' },
+    { date: '2026-12-06', table: [1, 2], label: '日付' },
+    { date: '2026-12-07', table: [1, 2], label: '日付' },
+  ];
+  assert.deepEqual(L.periodsFromDays(days), [
+    { from: '2026-12-01', to: '2026-12-02', table: 0, label: '通常' },
+    { from: '2026-12-03', to: '2026-12-03', table: '?', label: '特別', reason: 'period_unknown' },
+    { from: '2026-12-05', to: '2026-12-05', table: '?', label: '特別', reason: 'period_unknown' },
+    { from: '2026-12-06', to: '2026-12-07', table: [1, 2], label: '日付' },
+  ]);
+  assert.throws(() => L.periodsFromDays([{ date: '2026-12-01', table: 0, label: 'a' }, { date: '2026-12-01', table: 0, label: 'a' }]));
+  assert.throws(() => L.periodsFromDays([{ date: '2026-02-30', table: 0, label: 'a' }]));
+  assert.deepEqual(L.mergePeriods([
+    { from: null, to: '2026-12-03', table: 0, label: 'a' },
+    { from: '2026-12-04', to: '2026-12-10', table: 0, label: 'a' },
+    { from: '2026-12-11', to: null, table: 1, label: 'b' },
+  ]), [{ from: null, to: '2026-12-10', table: 0, label: 'a' }, { from: '2026-12-11', to: null, table: 1, label: 'b' }]);
+});
+
+// ---- 日付と行の選び方 ----
+
+test('日付の属性（祝日・祝前日・3 連休の中日）', () => {
+  assert.deepEqual(L.dateAttrs('2026-12-31', holidays), ['thu', 'pre_hol']);
+  assert.deepEqual(L.dateAttrs('2027-01-01', holidays), ['fri', 'hol']);
+  assert.deepEqual(L.dateAttrs('2027-01-02', holidays), ['sat', 'mid3']);
+  assert.deepEqual(L.dateAttrs('2027-01-03', holidays), ['sun']);
+  assert.deepEqual(L.dateAttrs('2026-05-04', holidays), ['mon', 'hol', 'pre_hol', 'mid3']);
+  assert.deepEqual(L.dateAttrs('2026-09-22', holidays), ['tue', 'hol', 'pre_hol', 'mid3']);
+  assert.deepEqual(L.dateAttrs('2026-11-22', holidays), ['sun', 'pre_hol', 'mid3']);
+  assert.equal(L.weekdayOf('2026-11-30'), 'mon');
+  assert.equal(L.addDays('2026-12-31', 1), '2027-01-01');
+  assert.equal(L.addDays('2028-03-01', -1), '2028-02-29');
+  assert.equal(L.jstDate(1796001566), '2026-11-30');
+  assert.ok(L.isDate('2028-02-29'));
+  assert.ok(!L.isDate('2026-02-29'));
+  assert.ok(!L.isDate('2026-13-01'));
+  assert.ok(L.isMonthDay('02-29'));
+  assert.ok(!L.isMonthDay('02-30'));
+});
+
+const R = (label, days) => ({ label, days, prices: [0] });
+
+test('行の選び方（既定の優先: 祝日 > 曜日。祝前・中日は決めない）', () => {
+  const weekday = R('平日', ['rest']);
+  const weekend = R('土日祝', ['sat', 'sun', 'hol']);
+  const pick = (rows, date) => L.pickRows(rows, L.dateAttrs(date, holidays));
+  // 祝日の月曜（11/23）: 土日祝
+  assert.deepEqual(pick([weekday, weekend], '2026-11-23'), { chosen: [weekend], extra: [], level: 0 });
+  const sunHol = R('日祝', ['sun', 'hol']);
+  const friSatPre = R('金土祝前', ['fri', 'sat', 'pre_hol']);
+  // 祝日の月曜の前の日曜（11/22）: 日祝。金土祝前（祝前で当たる）は外せない
+  assert.deepEqual(pick([sunHol, friSatPre], '2026-11-22'), { chosen: [sunHol], extra: [friSatPre], level: 1 });
+  // 5/4（祝日で翌日も祝日）: 日祝。金土祝前は外せない
+  assert.deepEqual(pick([sunHol, friSatPre], '2026-05-04'), { chosen: [sunHol], extra: [friSatPre], level: 0 });
+  // 祝日の水曜（2027-08-11）: 平日（rest）
+  assert.deepEqual(pick([weekday, friSatPre], '2027-08-11'), { chosen: [weekday], extra: [], level: null });
+  // 12/31（木）は 1/1 の前日なので祝前日: 金土日祝祝前の行
+  const weekendPre = R('金土日祝祝前', ['fri', 'sat', 'sun', 'hol', 'pre_hol']);
+  assert.deepEqual(pick([weekday, weekendPre], '2026-12-31'), { chosen: [weekendPre], extra: [], level: null });
+  // 祝日の金曜（2027-01-01）: 日祝。金土祝前は曜日（優先に宣言した属性）で当たるので外す
+  assert.deepEqual(pick([sunHol, friSatPre], '2027-01-01'), { chosen: [sunHol], extra: [], level: 0 });
+  // 表に無い曜日: 空（day_not_listed）
+  assert.deepEqual(pick([R('土日', ['sat', 'sun'])], '2026-12-02'), { chosen: [], extra: [], level: null });
+});
+
+test('行の選び方（チェーンの優先を渡す）', () => {
+  const round1 = [['sat', 'mid3'], ['sun', 'hol'], ['fri', 'pre_hol'], ['mon', 'tue', 'wed', 'thu']];
+  const sat = R('土', ['sat', 'mid3']);
+  const sunHol = R('日祝', ['sun', 'hol']);
+  const friPre = R('金祝前', ['fri', 'pre_hol']);
+  const weekday = R('月火水木', ['mon', 'tue', 'wed', 'thu']);
+  const rows = [weekday, friPre, sat, sunHol];
+  // 11/22（日、祝前日、3 連休の中日）: 土（中日）
+  assert.deepEqual(L.pickRows(rows, L.dateAttrs('2026-11-22', holidays), round1), { chosen: [sat], extra: [], level: 0 });
+  // 12/31（木、祝前日）: 金祝前
+  assert.deepEqual(L.pickRows(rows, L.dateAttrs('2026-12-31', holidays), round1), { chosen: [friPre], extra: [], level: 2 });
+  const bigecho = [['pre_hol'], ['hol'], WEEK];
+  const be = [R('日祝', ['sun', 'hol']), R('金土祝前', ['fri', 'sat', 'pre_hol'])];
+  assert.deepEqual(L.pickRows(be, L.dateAttrs('2026-11-22', holidays), bigecho).chosen, [be[1]]);
+});
+
+test('理由コードの一覧が schema と同じ', () => {
+  const defs = JSON.parse(readFileSync(join(ROOT, 'schema', 'v3', 'defs.schema.json'), 'utf8')).$defs;
+  assert.deepEqual([...L.SHOP_REASONS].sort(), [...defs.shop_reason.enum].sort());
+  assert.deepEqual([...L.PERIOD_REASONS].sort(), [...defs.period_reason.enum].sort());
+  for (const [code, reason] of Object.entries(L.REASONS)) {
+    assert.match(code, /^[a-z][a-z0-9_]*$/);
+    assert.ok(['unknown', 'range', 'note'].includes(reason.certainty), code);
+    assert.ok(['shop', 'period', 'quote'].includes(reason.scope), code);
+    assert.ok(reason.text.length > 0, code);
+  }
+  assert.deepEqual(defs.attr_token.enum, L.ATTRS);
+  assert.deepEqual(defs.customer.enum, L.CUSTOMERS);
+});
+
+// ---- 並びとバイト列 ----
+
+test('id の並び（整数は数の順、文字列は UTF-8 のバイト順）', () => {
+  assert.deepEqual([10, 2, 213, 4].sort(L.compareIds), [2, 4, 10, 213]);
+  const ids = ['kan-1', 'be-0077', 'dam-Resort Do Music Café 松江駅前通り店', 'cd-10101', 'Z', 'dam-Resort Do Music Cafe'];
+  assert.deepEqual([...ids].sort(L.compareIds), ['Z', 'be-0077', 'cd-10101', 'dam-Resort Do Music Cafe', 'dam-Resort Do Music Café 松江駅前通り店', 'kan-1']);
+  // UTF-16 の順（JS の既定の sort）と UTF-8 の順が違う例: U+FF5E と U+1F600
+  assert.ok(L.compareIds('a～', 'a😀') < 0);
+  assert.ok('a～' > 'a😀');
+  assert.throws(() => L.compareIds(1, '1'));
+});
+
+test('決まった並びの JSON（Python の sort_keys・ensure_ascii=False と同じ）', () => {
+  assert.equal(L.canonicalJson({ b: 1, a: [1, 'é', null, '?'], '～': true, z: undefined, 'A': { y: 2, x: 'ジャンカラ' } }),
+    '{"A":{"x":"ジャンカラ","y":2},"a":[1,"é",null,"?"],"b":1,"～":true}');
+  assert.equal(L.canonicalJson('改行\n"引用"\u0001'), '"改行\\n\\"引用\\"\\u0001"');
+  assert.equal(L.canonicalJson(35.0439), '35.0439');
+  assert.throws(() => L.canonicalJson(NaN));
+  assert.throws(() => L.canonicalJson('\ud800'));
+  assert.throws(() => L.canonicalJson(() => 1));
+});
+
+// ---- 検査（例がすべて通る） ----
+
+test('例のファイルがすべて検査を通る', () => {
+  for (const name of ['jankara', 'bigecho', 'cotedazur', 'maneki', 'kan', 'chains', 'common']) {
+    const { errors, header, rows } = L.checkLines(readExample(name), { name });
+    assert.deepEqual(errors, [], name);
+    assert.deepEqual(header, L.headerFor(name));
+    assert.ok(rows.length >= 1);
+  }
+  const manifest = JSON.parse(readFileSync(join(EXAMPLES, 'manifest.json'), 'utf8'));
+  assert.deepEqual(L.validateManifest(manifest), []);
+  for (const [name, entry] of Object.entries(manifest.files)) {
+    const text = readExample(name);
+    assert.equal(entry.size, Buffer.byteLength(text), name);
+    assert.equal(entry.count, text.split('\n').length - 2, name);
+  }
+});
+
+test('ジャンカラ 4 番の例: 注記の日は不明、1 名様は期間のタブに表が無ければ不明', () => {
+  const row = rowOf('jankara', 4);
+  const periods = row.schedule.regular.periods;
+  assert.equal(row.schedule.regular.base, '?');
+  assert.deepEqual(periods.map((p) => [p.from, p.to, p.table]), [
+    [null, '2026-12-03', 0], ['2026-12-04', '2026-12-06', '?'], ['2026-12-07', '2026-12-10', 0],
+    ['2026-12-11', '2026-12-13', '?'], ['2026-12-14', '2026-12-17', 0], ['2026-12-18', '2027-01-03', '?']]);
+  assert.deepEqual(row.schedule.solo.periods.map((p) => p.table), [1, '?', '?']);
+  const night = row.tables[0].plans.find((plan) => plan.name === '深夜フリータイム');
+  assert.deepEqual(night.window, { from: '23:00', to: '29:00' });
+  assert.deepEqual(night.last_entry, [{ days: ['rest'], at: '27:00' }, { days: ['fri', 'sat', 'pre_hol'], at: '26:30' }]);
+});
+
+const priced = () => rowOf('bigecho', 'be-example');
+const errorsOf = (row, options = { name: 'bigecho', idType: 'str' }) => L.validateRow(row, options);
+
+test('誤った行を見つける: 期間・日付', () => {
+  let row = priced();
+  row.schedule.regular.periods.push({ from: '2027-01-02', to: '2027-01-10', table: 0, label: 'x' });
+  assert.ok(hasError(errorsOf(row), /期間が重なって/));
+  row = priced();
+  row.schedule.regular.periods[0].from = '2026-02-30';
+  assert.ok(hasError(errorsOf(row), /実在しない日付/));
+  row = priced();
+  row.schedule.regular.periods[0].from = '2027-02-01';
+  assert.ok(hasError(errorsOf(row), /from が to より後/));
+  row = priced();
+  row.schedule.regular.periods.unshift({ from: '2026-11-01', to: null, table: 0, label: 'x' });
+  assert.ok(hasError(errorsOf(row), /to が null の期間は最後/));
+  row = priced();
+  row.schedule.regular.periods[0].table = 0;
+  assert.ok(hasError(errorsOf(row), /reason は table が "\?" の期間/));
+  row = priced();
+  row.schedule.regular.periods[0].table = 3;
+  assert.ok(hasError(errorsOf(row), /tables に無い番号/));
+  row = priced();
+  row.schedule.regular.periods[0].reason = 'stale';
+  assert.ok(hasError(errorsOf(row), /書ける値ではありません/));
+  row = priced();
+  row.notices[0].to = '2026-11-31';
+  assert.ok(hasError(errorsOf(row), /実在しない日付/));
+});
+
+test('誤った行を見つける: セル・行・曜日', () => {
+  let row = priced();
+  row.tables[0].plans[0].rows[0].prices = [300];
+  assert.ok(hasError(errorsOf(row), /長さが区分の数/));
+  row = priced();
+  row.tables[0].plans[0].rows[0].prices = [300, -1];
+  assert.ok(errorsOf(row).length > 0);
+  row = priced();
+  row.tables[0].plans[0].rows[0].prices = [300, '-'];
+  assert.ok(errorsOf(row).length > 0);
+  row = priced();
+  row.tables[0].plans[0].rows[0].prices = [300, 1.5];
+  assert.ok(errorsOf(row).length > 0);
+  // 誤ったデータでも検査は投げずに誤りを返す
+  row = priced();
+  row.tables[0].plans[0].unit = NaN;
+  row.tables[0].plans[0].rows[0].prices = [undefined, NaN];
+  assert.ok(errorsOf(row).length > 0);
+  row = priced();
+  row.tables[0].plans[0].rows = [R('土日', ['sat', 'sun'])].map((r) => ({ ...r, prices: [1, 2] }));
+  assert.ok(hasError(errorsOf(row), /mon,tue,wed,thu,fri に当たる行がありません/));
+  row = priced();
+  row.tables[0].plans[0].rows.push({ label: '土', days: ['sat'], prices: [999, 999] });
+  assert.ok(hasError(errorsOf(row), /同じ優先の行が 2 つ以上当たり/));
+  row = priced();
+  row.tables[0].plans[0].rows.push({ label: '平日', days: ['rest'], prices: [1, 1] });
+  assert.ok(hasError(errorsOf(row), /rest の行は 1 つまで/));
+  row = priced();
+  row.tables[0].plans[0].rows[0].days = ['rest', 'mon'];
+  assert.ok(hasError(errorsOf(row), /rest は単独/));
+  row = priced();
+  row.tables[0].plans[0].first_minutes = 60;
+  assert.ok(hasError(errorsOf(row), /first が要ります/));
+  row = priced();
+  row.tables[0].plans[0].rows[0].first = [1, 2];
+  assert.ok(hasError(errorsOf(row), /first_minutes の無いプラン/));
+});
+
+test('誤った行を見つける: 表・時間帯・窓・最終受付', () => {
+  let row = priced();
+  row.tables.push(structuredClone(row.tables[0]));
+  assert.ok(hasError(errorsOf(row), /どの schedule からも指されていません/));
+  row = priced();
+  row.tables[0].plans[0].band = 5;
+  assert.ok(hasError(errorsOf(row), /bands に無い番号/));
+  row = priced();
+  row.tables[0].plans[1].band = 0;
+  assert.ok(hasError(errorsOf(row), /同じ時間帯・同じコースの単位料金/));
+  row = priced();
+  row.tables[0].plans[1].band = 0;
+  row.tables[0].plans[1].course = 'ドリンクバー';
+  assert.ok(hasError(errorsOf(row), /コースの区別のある単位料金と無い単位料金/));
+  row = priced();
+  row.tables[0].bands = [{ from: '18:00', to: 'CLOSE' }, { from: 'OPEN', to: '18:00' }];
+  assert.ok(hasError(errorsOf(row), /OPEN は最初の時間帯/));
+  row = priced();
+  row.tables[0].bands = [{ from: '10:00', to: '19:00' }, { from: '18:00', to: '29:00' }];
+  assert.ok(hasError(errorsOf(row), /時間帯が重なって/));
+  row = priced();
+  row.tables[0].bands = [{ from: '06:00', to: '19:00' }, { from: '19:00', to: '31:00' }];
+  assert.ok(hasError(errorsOf(row), /翌日の最初の時間帯に重なって/));
+  row = priced();
+  row.tables[0].plans[2].window = { from: '19:00', to: '18:00' };
+  assert.ok(hasError(errorsOf(row), /終わりが始まりより後/));
+  row = priced();
+  row.tables[0].plans[2].window = { from: '05:00', to: '30:00' };
+  assert.ok(hasError(errorsOf(row), /24 時間より長い/));
+  row = priced();
+  row.tables[0].plans[2].window = { from: 'CLOSE', to: '18:00' };
+  assert.ok(errorsOf(row).length > 0);
+  row = priced();
+  row.tables[0].plans[2].window = { from: '11:00', to: '18:00' };
+  row.tables[0].plans[2].last_entry = '10:00';
+  assert.ok(hasError(errorsOf(row), /窓の始まりより前/));
+  row = priced();
+  row.tables[0].plans[3].minutes = 720;
+  row.tables[0].plans[3].window = { from: '18:00', to: '29:00' };
+  assert.ok(hasError(errorsOf(row), /窓より長いパック/));
+  row = priced();
+  row.tables[0].bands[0].to = '25:00';
+  assert.ok(errorsOf(row).length > 0);
+  row = priced();
+  row.tables[0].bands[0].to = '7:00';
+  assert.deepEqual(errorsOf(row), ['tables[0].bands[0].to: 書ける形のどれにも合いません（"7:00"）']);
+  row = priced();
+  row.tables[0].plans[2].window = { from: 'CLOSE', to: '18:00' };
+  assert.ok(hasError(errorsOf(row), /OPEN は from に、CLOSE は to にだけ/));
+});
+
+test('誤った行を見つける: 店の情報・id・欄・料金', () => {
+  let row = priced();
+  row.name = '駅前店';
+  assert.ok(hasError(errorsOf(row), /ジャンカラ以外の行には店の情報を書きません/));
+  const jankara = rowOf('jankara', 4);
+  delete jankara.lat;
+  assert.ok(hasError(L.validateRow(jankara, { name: 'jankara', idType: 'int' }), /ジャンカラの行には店の情報が要ります/));
+  assert.ok(hasError(errorsOf(priced(), { name: 'bigecho', idType: 'int' }), /整数の id/));
+  row = priced();
+  row.price = 300;
+  assert.ok(hasError(errorsOf(row), /知らない欄/));
+  row = priced();
+  row.fees = [{ code: 'solo_extra', text: '+50', per: 'person_unit', amount: 50 }];
+  assert.ok(hasError(errorsOf(row), /applies_to: \["unit"\]/));
+  row = priced();
+  row.hours.week.mon = ['11:00', '10:00'];
+  assert.ok(hasError(errorsOf(row), /閉店は開店より後/));
+  const unknown = rowOf('bigecho', 'be-example2');
+  unknown.reason = 'guessed';
+  assert.ok(errorsOf(unknown).length > 0);
+  delete unknown.reason;
+  assert.ok(errorsOf(unknown).length > 0);
+  assert.deepEqual(errorsOf(rowOf('bigecho', 'be-example2')), []);
+});
+
+test('本体の検査: 並び・改行・見出し', () => {
+  const text = readExample('bigecho');
+  const lines = text.trimEnd().split('\n');
+  assert.ok(hasError(L.checkLines([lines[0], lines[2], lines[1]].join('\n') + '\n').errors, /id の順/));
+  assert.ok(hasError(L.checkLines([lines[0], lines[1], lines[1]].join('\n') + '\n').errors, /同じ id/));
+  assert.ok(hasError(L.checkLines(text.trimEnd()).errors, /改行で終わります/));
+  assert.ok(hasError(L.checkLines(text.replace(/\n/g, '\r\n')).errors, /LF/));
+  assert.ok(hasError(L.checkLines(`﻿${text}`).errors, /BOM/));
+  assert.ok(hasError(L.checkLines(text, { name: 'kan' }).errors, /kan のファイルの見出しではありません/));
+  assert.ok(hasError(L.checkLines(`${lines[0]}\n`).errors, /店の行がありません/));
+  assert.ok(hasError(L.checkLines(`${lines[0]}\n{"id":\n`).errors, /JSON として読めません/));
+  const wrongKind = JSON.stringify({ ...JSON.parse(lines[0]), kind: 'common' });
+  assert.ok(hasError(L.checkLines(`${wrongKind}\n${lines[1]}\n`).errors, /kind: bigecho は prices/));
+  const wrongType = JSON.stringify({ ...JSON.parse(lines[0]), id_type: 'int' });
+  assert.ok(hasError(L.checkLines(`${wrongType}\n${lines[1]}\n`).errors, /id_type: bigecho は str/));
+});
+
+test('common の検査', () => {
+  const rows = rowsOf('common');
+  const holidays2026 = structuredClone(rows.find((row) => row.id === 'holidays/2026'));
+  holidays2026.dates = ['2026-01-12', '2026-01-01'];
+  assert.ok(hasError(L.validateCommonLine(holidays2026), /昇順/));
+  holidays2026.dates = ['2027-01-01'];
+  assert.ok(hasError(L.validateCommonLine(holidays2026), /2026 年の実在する日付/));
+  holidays2026.id = 'holidays/2027';
+  assert.ok(hasError(L.validateCommonLine(holidays2026), /holidays\/2026 です/));
+  const maneki = structuredClone(rows.find((row) => row.id === 'chain/maneki'));
+  maneki.rules.customers.v.map = { 会員: '一般' };
+  assert.ok(hasError(L.validateCommonLine(maneki), /チェーンにある区分なので置き換えません/));
+  maneki.rules.customers.v.map = { 学生: '学生会員' };
+  assert.ok(hasError(L.validateCommonLine(maneki), /チェーンに無い区分です/));
+  const bigecho = structuredClone(rows.find((row) => row.id === 'chain/bigecho'));
+  bigecho.rules.day_precedence.v = [['hol'], ['hol', 'sun']];
+  assert.ok(hasError(L.validateCommonLine(bigecho), /同じ属性を 2 つの段/));
+  bigecho.rules.day_precedence = { v: [['hol']] };
+  assert.ok(L.validateCommonLine(bigecho).length > 0, '根拠の無い規則は書けない');
+  bigecho.rules.day_precedence = 'unknown';
+  delete bigecho.rules.solo;
+  assert.ok(hasError(L.validateCommonLine(bigecho), /solo: 欠けています/));
+  const seasons = structuredClone(rows.find((row) => row.id === 'seasons'));
+  seasons.seasons[0].to = '02-30';
+  assert.ok(hasError(L.validateCommonLine(seasons), /実在しない月日/));
+  const header = readExample('common').split('\n')[0];
+  const withoutSettings = readExample('common').split('\n').filter((line) => !line.includes('"id":"settings"')).join('\n');
+  assert.ok(hasError(L.checkLines(withoutSettings).errors, /settings: 行が要ります/));
+  const gap = rows.filter((row) => row.id !== 'holidays/2027').map((row) => JSON.stringify(row));
+  gap.push(JSON.stringify({ ...rows.find((row) => row.id === 'holidays/2027'), id: 'holidays/2028', year: 2028, dates: ['2028-01-01'] }));
+  assert.ok(hasError(L.checkLines(`${header}\n${gap.join('\n')}\n`).errors, /年が続いていません/));
+});
+
+test('manifest の検査', () => {
+  const manifest = JSON.parse(readFileSync(join(EXAMPLES, 'manifest.json'), 'utf8'));
+  let m = structuredClone(manifest);
+  m.rev = m.published_at - 1;
+  assert.ok(hasError(L.validateManifest(m), /published_at 以上/));
+  m = structuredClone(manifest);
+  m.files.kan.seq = m.rev + 1;
+  assert.ok(hasError(L.validateManifest(m), /rev 以下/));
+  m = structuredClone(manifest);
+  m.files.kan.d = {};
+  assert.ok(hasError(L.validateManifest(m), /差分の一覧を書きません/));
+  m = structuredClone(manifest);
+  delete m.files.jankara;
+  assert.ok(hasError(L.validateManifest(m), /jankara: 欠けています/));
+  m = structuredClone(manifest);
+  m.files.bigecho.fresh['be-example'] = 0;
+  assert.ok(L.validateManifest(m).length > 0, '0 秒は書かない');
+  m = structuredClone(manifest);
+  m.files.bigecho.fresh['be-example'] = m.files.bigecho.checked_at + 1;
+  assert.ok(hasError(L.validateManifest(m), /checked_at より大きい/));
+  m = structuredClone(manifest);
+  m.files['Bad-Name'] = m.files.kan;
+  assert.ok(L.validateManifest(m).length > 0);
+  m = structuredClone(manifest);
+  m.files.kan.sha256 = 'ABC';
+  assert.ok(L.validateManifest(m).length > 0);
+  m = structuredClone(manifest);
+  m.format = 2;
+  assert.ok(L.validateManifest(m).length > 0);
+});
+
+// ---- 書き出しとコマンド ----
+
+test('行を id の順に書き、誤りがあれば書かない', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'v3lib-'));
+  try {
+    const path = join(dir, 'v3', 'bigecho.jsonl');
+    const rows = rowsOf('bigecho').reverse();
+    assert.deepEqual(L.writeLines(path, 'bigecho', rows), { count: 2, bytes: Buffer.byteLength(readExample('bigecho')) });
+    assert.equal(readFileSync(path, 'utf8'), readExample('bigecho'));
+    assert.deepEqual(L.readLines(path).rows.map((row) => row.id), ['be-example', 'be-example2']);
+    const bad = join(dir, 'v3', 'kan.jsonl');
+    const broken = rowOf('kan', 'kan-example');
+    broken.tables[0].plans[0].rows[0].prices = [1];
+    assert.throws(() => L.writeLines(bad, 'kan', [broken]), /本体に誤りがあるので書きません/);
+    assert.ok(!existsSync(bad));
+    assert.throws(() => L.writeLines(bad, 'kan', [rowOf('kan', 'kan-example'), rowOf('kan', 'kan-example')]), /同じ id/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('コマンド check: 例は 0、誤りがあれば 1 で終わる', () => {
+  const ok = spawnSync(process.execPath, [LIB, 'check', join(EXAMPLES, 'manifest.json'), join(EXAMPLES, 'jankara.jsonl'), join(EXAMPLES, 'common.jsonl')], { encoding: 'utf8' });
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  const dir = mkdtempSync(join(tmpdir(), 'v3lib-'));
+  try {
+    const bad = join(dir, 'kan.jsonl');
+    writeFileSync(bad, readExample('kan').replace('"base":0', '"base":7'));
+    const ng = spawnSync(process.execPath, [LIB, 'check', bad], { encoding: 'utf8' });
+    assert.equal(ng.status, 1);
+    assert.match(ng.stdout, /tables に無い番号/);
+    const usage = spawnSync(process.execPath, [LIB], { encoding: 'utf8' });
+    assert.equal(usage.status, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

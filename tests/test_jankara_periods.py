@@ -123,5 +123,33 @@ class PeriodTabsTest(unittest.TestCase):
         self.assertEqual(issues, [])
 
 
+    def test_alert_texts_keep_the_notice_sentences(self):
+        # v3 の変換が年末年始の日付を読めるよう、告知の原文を残す（alerts は語だけ）
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        self.assertEqual(shop["alerts"], ["年末年始"])
+        self.assertEqual(shop["alert_texts"], [
+            "12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。",
+            "※1月4日以降は通常料金です。",
+        ])
+        other = (ROOT / "tests" / "fixtures" / "jankara_shop226_two_ldjson_20261130.html").read_text(encoding="utf-8")
+        self.assertEqual(u.parse_shop(226, other, date(2026, 11, 30))["alert_texts"], shop["alert_texts"])
+        # 告知のない店は空。表の中の注記（※金・土・祝前日の…）や料金表の見出しは入れない
+        plain = u.parse_shop(4, self.html.replace("年末年始", "").replace("通常料金です", ""), date(2026, 11, 30))
+        self.assertEqual(plain["alerts"], [])
+        self.assertEqual(plain["alert_texts"], [])
+
+    def test_alert_texts_do_not_change_the_v2_output(self):
+        # 配信 v2 の出力（dist/jankara.json.xz の元）は、alert_texts があってもなくてもバイト単位で同じ
+        shop = u.parse_shop(4, self.html, date(2026, 11, 30))
+        shop.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+        without = {key: value for key, value in shop.items() if key != "alert_texts"}
+        self.assertIn("alert_texts", shop)
+        self.assertNotIn("alert_texts", publish.compact_shop(shop, 0))
+        self.assertEqual(publish.json_bytes(publish.compact({"updated_at": 0, "shops": [shop]})),
+                         publish.json_bytes(publish.compact({"updated_at": 0, "shops": [without]})))
+        self.assertEqual(publish.encode(publish.compact({"updated_at": 0, "shops": [shop]})),
+                         publish.encode(publish.compact({"updated_at": 0, "shops": [without]})))
+
+
 if __name__ == "__main__":
     unittest.main()

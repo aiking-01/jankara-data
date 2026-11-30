@@ -1,0 +1,462 @@
+// scripts/v3/cotedazur.mjs の試験。通信しない。今日の日付は引数で渡す。
+// 実行: node --test tests/v3_cotedazur.test.mjs
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import * as L from '../scripts/v3/lib.mjs';
+import { convertCotedazur, convertShop, parseLabel, parseTitle } from '../scripts/v3/cotedazur.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const SOURCE = join(ROOT, 'source', 'cotedazur_prices.json');
+const TODAY = '2026-11-30';
+const REF = '2026-11-28'; // データを取った日（label の年を決める）
+const NOTE = '・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。';
+const SOLO_NOTE = `${NOTE}\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。`;
+
+// ---- 見本のデータ（公式の JSON の形） ----
+
+const blankGroup = () => ({
+  student_30: '', normal_30: '', ordinary_30: '',
+  freetime1_title: '', freetime1_normal: '', freetime1_student: '', freetime1_ordinary: '',
+  freetime2_title: '', freetime2_normal: '', freetime2_student: '', freetime2_ordinary: '',
+  ftfd_premium: '', ftfd_casual: '', ftfd_soft: '', ftfd_light: '',
+  asakara_text: '', asakara_tax: '', asakara_annotation_note: '',
+  student_only_freetime1_text: '', student_only_freetime1_tax: '',
+});
+const group = (slot, extra = {}) => [{
+  ...blankGroup(),
+  ...(slot ? { student_30: slot[0], normal_30: slot[1], ordinary_30: slot[2] } : {}),
+  ...extra,
+}];
+const noonFree = (prices, title = 'フリータイム\n OPEN〜20:00\n (18:00まで受付)') => ({
+  freetime1_title: title, freetime1_student: prices[0], freetime1_normal: prices[1], freetime1_ordinary: prices[2],
+});
+const nightFree = (prices, title = 'フリータイム\n 18:00〜CLOSE') => noonFree(prices, title);
+const DRINK = [{ drink_type: '1ドリンクオーダー', drink_type_text: 'ソフトクリーム付ドリンクバー', drink_type_tax: '590' }];
+const FREE_DRINK = [{ drink_type: 'ソフトクリーム付ドリンクバー無料', drink_type_text: '', drink_type_tax: '' }];
+
+// split: true なら昼夜の平日側・週末側、そうでなければ平日側だけに入れる
+function item(label, { split = false, noon = [250, 350, 450], noonWe = [300, 400, 500], night = [330, 430, 530],
+  nightWe = [400, 500, 600], solo = null, free = true, switching = '18:00:00', drink = DRINK, note = NOTE } = {}) {
+  const soloOf = solo ?? { noon: noon.map((n) => n + 100), noonWe: noonWe.map((n) => n + 100), night: night.map((n) => n + 100), nightWe: nightWe.map((n) => n + 100) };
+  const fr = (prices, f) => (free ? f(prices.map((n) => n * 5)) : {});
+  const make = (prefix, p) => ({
+    [`${prefix}noon_weekday`]: group(p.noon, fr(p.noon, noonFree)),
+    [`${prefix}noon_weekend`]: split ? group(p.noonWe, fr(p.noonWe, noonFree)) : group(null),
+    [`${prefix}night_weekday`]: group(p.night, fr(p.night, nightFree)),
+    [`${prefix}night_weekend`]: split ? group(p.nightWe, fr(p.nightWe, nightFree)) : group(null),
+  });
+  return {
+    label_name: label,
+    start_date_time: '2026-10-01 10:00',
+    end_date_time: '',
+    switching_noon: 'OPEN',
+    switching_night: 'CLOSE',
+    switching_time: switching,
+    day_of_week_select: split ? true : '',
+    noon_drink: drink,
+    night_drink: drink,
+    price_under_annotation_note: '',
+    all_annotation_note: note,
+    ...make('', { noon, noonWe, night, nightWe }),
+    ...make('solo_', soloOf),
+    solo_price_under_annotation_note: '',
+    solo_all_annotation_note: SOLO_NOTE,
+  };
+}
+
+const shopOf = (plans, extra = {}) => ({ shop_code: 10101, shop_name: '見本店', price_plan: plans, checked_at: Date.UTC(2026, 10, 28, 3) / 1000, ...extra });
+const convert = (shop, today = TODAY) => convertShop('cd-10101', shop, { today, ref: REF });
+const rowOf = (shop, today) => convert(shop, today).row;
+
+// 日付 → 表の番号（期間から。lib の pickRows と同じく日付の属性は使わない）
+function tableOn(part, date) {
+  for (const period of part.periods) {
+    if ((period.from === null || period.from <= date) && (period.to === null || date <= period.to)) return period.table;
+  }
+  return part.base;
+}
+
+const CALENDAR = () => [
+  item('本日～12月3日までの料金', { split: true }),
+  item('12月4日', { noon: [260, 360, 460], night: [350, 500, 600] }),
+  item('12月5日～6日', { noon: [270, 370, 470], night: [360, 510, 610] }),
+  item('12月11日、14日～17日', { noon: [280, 380, 480], night: [370, 520, 620] }),
+  item('1月12日以降の料金', { split: true }),
+];
+
+const holidays = new Set(['2026-12-23']); // 試験用の祝日
+
+// ---- label_name ----
+
+test('label_name を日付の集合にする（本日・一覧・年またぎ・以降）', () => {
+  const ranges = (label) => parseLabel(label, REF)?.ranges;
+  assert.deepEqual(ranges('本日～11月29日までの料金'), [{ from: 'TODAY', to: '2026-11-29' }]);
+  assert.deepEqual(ranges('12月4日'), [{ from: '2026-12-04', to: '2026-12-04' }]);
+  assert.deepEqual(ranges('12月5日～6日'), [{ from: '2026-12-05', to: '2026-12-06' }]);
+  assert.deepEqual(ranges('12月11日、14日～17日'), [
+    { from: '2026-12-11', to: '2026-12-11' }, { from: '2026-12-14', to: '2026-12-17' }]);
+  assert.deepEqual(ranges('12月12日～13日、19日～20日'), [
+    { from: '2026-12-12', to: '2026-12-13' }, { from: '2026-12-19', to: '2026-12-20' }]);
+  assert.deepEqual(ranges('12月26日～1月3日'), [{ from: '2026-12-26', to: '2027-01-03' }]);
+  assert.deepEqual(ranges('12月31日～1月3日'), [{ from: '2026-12-31', to: '2027-01-03' }]);
+  assert.deepEqual(ranges('1月8日'), [{ from: '2027-01-08', to: '2027-01-08' }]);
+  assert.deepEqual(ranges('1月12日以降の料金'), [{ from: '2027-01-12', to: null }]);
+  assert.deepEqual(ranges('本日～11月23日、29日の料金'), [
+    { from: 'TODAY', to: '2026-11-23' }, { from: '2026-11-29', to: '2026-11-29' }]);
+  assert.deepEqual(ranges('本日～11月23日、11/25～28日の料金'), [
+    { from: 'TODAY', to: '2026-11-23' }, { from: '2026-11-25', to: '2026-11-28' }]);
+  assert.deepEqual(parseLabel('通常料金', REF), { regular: true });
+});
+
+test('label_name が読めなければ null（日付の無い言葉・月の分からない日・終わりだけ）', () => {
+  for (const label of ['特別料金', '14日～17日', '11月29日まで', '本日', '2月30日', '']) {
+    assert.equal(parseLabel(label, REF), null, label);
+  }
+});
+
+test('データを取った日を基準に年を決める（1 月は翌年）', () => {
+  assert.deepEqual(parseLabel('1月8日', '2026-11-28').ranges, [{ from: '2027-01-08', to: '2027-01-08' }]);
+  assert.deepEqual(parseLabel('11月27日', '2026-11-28').ranges, [{ from: '2026-11-27', to: '2026-11-27' }]);
+});
+
+// ---- カレンダー ----
+
+test('カレンダーを日付で効く期間にする（本日は変換した日から、以降は終わりなし）', () => {
+  const row = rowOf(shopOf(CALENDAR()));
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
+  const { base, periods } = row.schedule.regular;
+  assert.equal(base, '?');
+  assert.deepEqual(periods.map((p) => [p.from, p.to, p.label]), [
+    [TODAY, '2026-12-03', '本日～12月3日までの料金'],
+    ['2026-12-04', '2026-12-04', '12月4日'],
+    ['2026-12-05', '2026-12-06', '12月5日～6日'],
+    ['2026-12-11', '2026-12-11', '12月11日、14日～17日'],
+    ['2026-12-14', '2026-12-17', '12月11日、14日～17日'],
+    ['2027-01-12', null, '1月12日以降の料金'],
+  ]);
+  // カレンダーに無い日（12/7〜12/10、12/18〜1/11）は期間の外 = 不明（base が "?"）
+  assert.equal(tableOn(row.schedule.regular, '2026-12-08'), '?');
+  assert.equal(tableOn(row.schedule.regular, '2026-12-20'), '?');
+  // 以降の項目の表は、本日の項目（split の通常の表）と同じなので 1 つにまとめる
+  assert.equal(periods[0].table, periods.at(-1).table);
+  assert.equal(L.dayNumber('2027-01-12') > L.dayNumber(periods.at(-2).to), true);
+});
+
+test('終わりのない項目が無ければ、最後の日の翌日から calendar_end（不明）', () => {
+  const plans = CALENDAR().slice(0, 4);
+  const { schedule } = rowOf(shopOf(plans));
+  assert.deepEqual(schedule.regular.periods.at(-1), {
+    from: '2026-12-18', to: null, table: '?', label: '公式の料金カレンダーの外', reason: 'calendar_end',
+  });
+  assert.equal(tableOn(schedule.regular, '2027-02-01'), '?');
+});
+
+test('昨日までの項目は捨て、昨日の営業日の続き（前日の夜）に使う 1 日だけ残す', () => {
+  const plans = [
+    item('本日～11月29日までの料金', { split: true }), // 昨日（11/29）に終わる → 11/29 だけ残る
+    item('11月27日'), // 一昨日 → 捨てる
+    item('11月30日～12月3日'),
+  ];
+  const { schedule } = rowOf(shopOf(plans));
+  assert.deepEqual(schedule.regular.periods.map((p) => [p.from, p.to]), [
+    ['2026-11-29', '2026-11-29'], ['2026-11-30', '2026-12-03'], ['2026-12-04', null]]);
+  // 同じ変換を 1 日前に行うと、本日は 11/29 から
+  const earlier = rowOf(shopOf(plans), '2026-11-29');
+  assert.equal(earlier.schedule.regular.periods[0].from, '2026-11-29');
+});
+
+test('今日以降の項目が 1 つも無い店は period_no_table', () => {
+  const row = rowOf(shopOf([item('11月20日～22日'), item('本日～11月24日')]));
+  assert.deepEqual(row, { id: 'cd-10101', status: 'unknown', reason: 'period_no_table', detail: 'カレンダーに今日以降の料金が無い' });
+});
+
+test('同じ日が 2 つの項目に入っていて表が違えば、期間の table は配列（幅）', () => {
+  const plans = [item('12月4日～5日', { noon: [260, 360, 460] }), item('12月5日～6日', { noon: [270, 370, 470] })];
+  const { schedule } = rowOf(shopOf(plans));
+  assert.deepEqual(schedule.regular.periods.map((p) => [p.from, p.to, Array.isArray(p.table)]), [
+    ['2026-12-04', '2026-12-04', false], ['2026-12-05', '2026-12-05', true], ['2026-12-06', '2026-12-06', false],
+    ['2026-12-07', null, false]]);
+});
+
+// ---- 曜日の区分 ----
+
+test('曜日で分ける項目: 昼は土日祝／ほか、夜は金土日祝祝前／ほか。同じ日に 2 つ当たらない', () => {
+  const row = rowOf(shopOf(CALENDAR()));
+  const table = row.tables[row.schedule.regular.periods[0].table];
+  const [noon, , night] = [table.plans[0], null, table.plans.find((plan) => plan.group === '夜' && plan.kind === 'unit')];
+  assert.deepEqual(noon.rows.map((r) => [r.label, r.days, r.prices]), [
+    ['土日祝', ['sat', 'sun', 'hol'], [300, 400, 500]], ['月火水木金祝前', ['rest'], [250, 350, 450]]]);
+  assert.deepEqual(night.rows.map((r) => [r.label, r.days, r.prices]), [
+    ['金土日祝祝前', ['fri', 'sat', 'sun', 'hol', 'pre_hol'], [400, 500, 600]], ['月火水木', ['rest'], [330, 430, 530]]]);
+  const hol = L.dateAttrs;
+  const pick = (plan, date) => L.pickRows(plan.rows, hol(date, holidays)).chosen.map((r) => r.label);
+  assert.deepEqual(pick(noon, '2026-12-05'), ['土日祝']); // 土
+  assert.deepEqual(pick(noon, '2026-12-23'), ['土日祝']); // 祝日（水）
+  assert.deepEqual(pick(noon, '2026-12-22'), ['月火水木金祝前']); // 祝前日の火
+  assert.deepEqual(pick(night, '2026-12-22'), ['金土日祝祝前']); // 夜は祝前日が週末側
+  assert.deepEqual(pick(night, '2026-12-03'), ['月火水木']); // 木
+  assert.deepEqual(pick(night, '2026-12-04'), ['金土日祝祝前']); // 金
+  // 土曜が祝前日（日曜が祝日）でも、昼の候補は土日祝の 1 行だけ
+  const sat = L.pickRows(noon.rows, L.dateAttrs('2026-12-05', new Set(['2026-12-06'])));
+  assert.equal(sat.chosen.length, 1);
+  assert.deepEqual(sat.extra, []);
+});
+
+test('曜日で分けない項目（空文字・false）: 週末側が空なら、平日側の金額を全日に使う', () => {
+  const row = rowOf(shopOf(CALENDAR()));
+  const table = row.tables[row.schedule.regular.periods[1].table]; // 12月4日
+  const unit = table.plans.filter((plan) => plan.kind === 'unit');
+  assert.deepEqual(unit.map((plan) => plan.rows), [
+    [{ label: '全日', days: L.WEEK, prices: [260, 360, 460] }],
+    [{ label: '全日', days: L.WEEK, prices: [350, 500, 600] }],
+  ]);
+  assert.equal(Array.isArray(row.schedule.regular.periods[1].table), false);
+  // false も ''（空）と同じ
+  const withFalse = shopOf([{ ...item('12月4日'), day_of_week_select: false }]);
+  assert.equal(rowOf(withFalse).schedule.regular.periods[0].table, 0);
+});
+
+test('曜日で分けない項目の週末側にも違う金額があれば、平日側の表と週末側の表の幅（表は 2 つ）', () => {
+  const plan = item('12月4日');
+  plan.solo_noon_weekend = group([440, 490, 590], noonFree([1800, 2200, 2700]));
+  const row = rowOf(shopOf([plan]));
+  assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
+  assert.equal(Array.isArray(row.schedule.solo.periods[0].table), true);
+  assert.equal(row.schedule.solo.periods[0].table.length, 2);
+  assert.equal(typeof row.schedule.regular.periods[0].table, 'number');
+  const [a, b] = row.schedule.solo.periods[0].table.map((n) => row.tables[n]);
+  assert.deepEqual(a.plans[0].rows[0].prices, [350, 450, 550]); // 平日側
+  assert.deepEqual(b.plans[0].rows[0].prices, [440, 490, 590]); // 週末側
+  assert.match(a.notes.at(-1), /どちらを使うか公式で決まらない/);
+  // 週末側が平日側と同じなら幅にしない
+  const same = item('12月4日');
+  same.noon_weekend = structuredClone(same.noon_weekday);
+  assert.equal(typeof rowOf(shopOf([same])).schedule.regular.periods[0].table, 'number');
+});
+
+// ---- 通常料金 1 項目 ----
+
+test('通常料金 1 項目の店は base に表を置く（期間なし。年末年始は season_unconfirmed になる）', () => {
+  const row = rowOf(shopOf([item('通常料金', { split: true })]));
+  assert.equal(L.validateRow(row, { name: 'cotedazur', idType: 'str' }).length, 0);
+  assert.deepEqual(row.schedule.regular, { base: 0, periods: [] });
+  assert.equal(row.schedule.regular.seasons, undefined);
+  assert.equal(row.schedule.solo.base, 1);
+});
+
+test('通常料金でも、終わりが決まっていれば期間にして base は不明', () => {
+  const plan = { ...item('通常料金', { split: true }), end_date_time: '2026-12-10 05:00' };
+  const row = rowOf(shopOf([plan]));
+  assert.equal(row.schedule.regular.base, '?');
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [[null, '2026-12-10', 0]]);
+});
+
+// ---- 店ごとの不明 ----
+
+test('金額を出せない店は unknown と理由', () => {
+  const reasonOf = (shop) => convert(shop).row.reason;
+  assert.equal(reasonOf({ shop_code: 1, no_price: '公式の料金JSONなし', price_plan: [] }), 'not_collected');
+  assert.equal(reasonOf(shopOf([])), 'not_collected');
+  assert.equal(reasonOf(shopOf([item('12月4日', { note: '・価格は税抜です。' })])), 'tax_excluded');
+  assert.equal(reasonOf(shopOf([item('12月4日', { note: '・カード会員ご入会の際は385円。' })])), 'notice_unclear');
+  assert.equal(reasonOf(shopOf([item('特別料金のご案内')])), 'period_undatable');
+  assert.equal(reasonOf(shopOf([item('通常料金'), item('12月4日')])), 'period_undatable');
+  const notice = item('12月4日');
+  notice.price_under_annotation_note = '・12月24日・25日は特別料金となります。';
+  assert.equal(reasonOf(shopOf([notice])), 'notice_unclear');
+  assert.equal(reasonOf(shopOf([item('12月4日', { switching: '12:00:00' })])), 'unreadable');
+  const blank = item('12月4日');
+  for (const key of ['noon_weekday', 'night_weekday', 'solo_noon_weekday', 'solo_night_weekday']) blank[key] = group(null);
+  assert.equal(reasonOf(shopOf([blank])), 'unreadable');
+});
+
+test('1 名様の金額が無い項目は、その期間の solo だけ不明', () => {
+  const plans = CALENDAR();
+  plans[1] = { ...plans[1], solo_noon_weekday: group(null), solo_night_weekday: group(null) };
+  const { schedule } = rowOf(shopOf(plans));
+  const period = schedule.solo.periods.find((p) => p.label === '12月4日');
+  assert.equal(period.table, '?');
+  assert.equal(period.reason, 'period_unknown');
+  assert.equal(typeof schedule.regular.periods.find((p) => p.label === '12月4日').table, 'number');
+});
+
+// ---- フリータイム・パック・朝カラ・飲み物 ----
+
+test('フリータイムの題名を窓・最終受付・条件に読む', () => {
+  assert.deepEqual(parseTitle('フリータイム\n OPEN〜20:00\n (18:00まで受付)').ident, {
+    kind: 'free', name: 'フリータイム', window: { from: 'OPEN', to: '20:00' }, last_entry: '18:00' });
+  assert.deepEqual(parseTitle('夕方フリータイム 14:00〜21:00 (18:00まで受付)').ident.window, { from: '14:00', to: '21:00' });
+  assert.deepEqual(parseTitle('フリータイム 22:00～翌5:00').ident.window, { from: '22:00', to: '29:00' });
+  assert.deepEqual(parseTitle('深夜フリータイム 23:00～翌7:00').ident.window, { from: '23:00', to: '31:00' });
+  assert.deepEqual(parseTitle('フリータイム 18:00～CLOSE').ident.window, { from: '18:00', to: 'CLOSE' });
+  assert.deepEqual(parseTitle('フリータイム 23:00～CLOSE (27日は18:00～COSE)').ident.qualifier, '(27日は18:00～CLOSE)');
+  assert.equal(parseTitle('3時間パック OPEN〜20:00 (17:00まで受付)').ident.minutes, 180);
+  assert.ok(parseTitle('フリータイム 最大3時間').error);
+});
+
+test('フリータイムは窓と最終受付を持つ free のプランになり、昼夜の金額が曜日の行に入る', () => {
+  const row = rowOf(shopOf(CALENDAR()));
+  const table = row.tables[row.schedule.regular.periods[0].table];
+  const free = table.plans.filter((plan) => plan.kind === 'free');
+  assert.deepEqual(free.map((plan) => [plan.group, plan.window, plan.last_entry ?? null]), [
+    ['昼', { from: 'OPEN', to: '20:00' }, '18:00'], ['夜', { from: '18:00', to: 'CLOSE' }, null]]);
+  assert.deepEqual(free[0].rows.map((r) => r.prices), [[1500, 2000, 2500], [1250, 1750, 2250]]);
+  assert.equal(free.every((plan) => plan.category === 'free'), true);
+});
+
+test('題名に例外の日がある（「9日は 23:00～」）プランは条件付き（見積りに使わない）', () => {
+  const plan = item('12月4日');
+  plan.night_weekday = group([330, 430, 530], nightFree([1800, 2100, 2600], 'フリータイム\n 23:00～CLOSE\n (9日は18:00～COSE)'));
+  const row = rowOf(shopOf([plan]));
+  const night = row.tables[0].plans.find((p) => p.kind === 'free' && p.group === '夜');
+  assert.deepEqual(night.conditions, [{ code: 'other', text: '(9日は18:00～CLOSE)' }]);
+  assert.deepEqual(night.window, { from: '23:00', to: 'CLOSE' });
+});
+
+test('読めない題名のフリータイムは持たず、report に数える', () => {
+  const plan = item('12月4日');
+  plan.night_weekday = group([330, 430, 530], nightFree([1800, 2100, 2600], 'フリータイム 最大3時間'));
+  const { row, tally } = convert(shopOf([plan]));
+  assert.equal(row.tables[0].plans.some((p) => p.kind === 'free' && p.group === '夜'), false);
+  assert.deepEqual(tally.freeUnreadable, ['夜/フリータイム 最大3時間']);
+});
+
+test('3時間パックは、受付の終わり＋3 時間が窓の終わりに合うときだけ金額を出す（合わなければ "?"）', () => {
+  const make = (accept) => {
+    const plan = item('12月4日');
+    plan.noon_weekday = group([250, 350, 450], noonFree([1500, 1700, 2000], `3時間パック OPEN〜20:00 (${accept}まで受付)`));
+    return rowOf(shopOf([plan])).tables[0].plans.find((p) => p.kind === 'pack');
+  };
+  const fit = make('17:00');
+  assert.equal(fit.minutes, 180);
+  assert.deepEqual(fit.rows[0].prices, [1500, 1700, 2000]);
+  assert.equal(fit.category, 'pack');
+  assert.deepEqual(make('18:00').rows[0].prices, ['?', '?', '?']);
+});
+
+test('朝カラ（3時間＋ドリンク）は、窓 = 受付の終わり＋3 時間のパック。会員以外 +500 円は 一般 だけ', () => {
+  const plan = item('12月4日');
+  plan.noon_weekday = group([250, 350, 450], {
+    ...noonFree([1500, 1700, 2000]),
+    asakara_text: '受付：OPEN～10:00\n カラオケ3時間＋ドリンクバー付き', asakara_tax: 800,
+    asakara_annotation_note: '・会員以外のお客様は＋500円が加算されます。\n・お時間の延長は承っておりません。',
+  });
+  const pack = rowOf(shopOf([plan])).tables[0].plans.find((p) => p.name === '朝カラ（3時間）');
+  assert.deepEqual(pack.window, { from: 'OPEN', to: '13:00' });
+  assert.equal(pack.last_entry, '10:00');
+  assert.deepEqual(pack.rows[0].prices, [800, 800, 1300]);
+  // 注記が違えば 一般 は不明
+  plan.noon_weekday[0].asakara_annotation_note = '・お時間の延長は承っておりません。';
+  const other = rowOf(shopOf([plan])).tables[0].plans.find((p) => p.name === '朝カラ（3時間）');
+  assert.deepEqual(other.rows[0].prices, [800, 800, '?']);
+});
+
+test('3時間＋ドリンクの形でない朝の料金は、金額が "?" の朝のプラン（最安を誤って言わない）', () => {
+  const plan = item('12月4日');
+  plan.noon_weekday = group([250, 350, 450], {
+    ...noonFree([1500, 1700, 2000]),
+    asakara_text: '受付：AM9:00～11:29\n 30分130円+1ドリンクオーダー制\n (ソフトクリーム付ドリンクバー+600円)', asakara_tax: '',
+  });
+  const { row, tally } = convert(shopOf([plan]));
+  const morning = row.tables[0].plans.find((p) => p.name.startsWith('朝の料金'));
+  assert.deepEqual(morning.window, { from: '09:00', to: '11:29' });
+  assert.deepEqual(morning.rows[0].prices, ['?', '?', '?']);
+  assert.equal(tally.asakaraUnread.length, 1);
+});
+
+test('飲み物: 1 ドリンクオーダーは order_requirements（金額に足さない）、ドリンクバー無料は書かない', () => {
+  const one = rowOf(shopOf([item('12月4日')])).tables[0];
+  assert.deepEqual(one.plans[0].order_requirements, [{ code: 'one_drink', text: '1ドリンクオーダー（ソフトクリーム付ドリンクバー）' }]);
+  const free = rowOf(shopOf([item('12月4日', { drink: FREE_DRINK })])).tables[0];
+  assert.equal(free.plans[0].order_requirements, undefined);
+  const odd = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: 'ソフトクリーム付ドリンクバー無料', drink_type_text: 'ドリンクバー＋590円\n学生会員は無料', drink_type_tax: '' }] })])).tables[0];
+  assert.equal(odd.plans[0].order_requirements[0].code, 'other');
+  // 金額は足さない: 30 分の金額は公式のまま
+  assert.deepEqual(one.plans[0].rows[0].prices, [250, 350, 450]);
+});
+
+test('金額が空・数でないセルは "?"（null にしない）。題名の無い側の金額は "?"', () => {
+  const plan = item('12月4日');
+  plan.noon_weekday = group([250, '', 'ask'], noonFree([1500, '', 2000]));
+  const unit = rowOf(shopOf([plan])).tables[0].plans[0];
+  assert.deepEqual(unit.rows[0].prices, [250, '?', '?']);
+  const free = rowOf(shopOf([plan])).tables[0].plans.find((p) => p.kind === 'free');
+  assert.deepEqual(free.rows[0].prices, [1500, '?', 2000]);
+  // カンマ付きの文字列は数にする
+  plan.noon_weekday = group(['1,250', '300', '400']);
+  assert.deepEqual(rowOf(shopOf([plan])).tables[0].plans[0].rows[0].prices, [1250, 300, 400]);
+});
+
+// ---- 書き出しと全店 ----
+
+test('convertCotedazur: 全店の行を書き出せる（unknown の店と source に無い店を含む）', () => {
+  const source = {
+    shops: {
+      'cd-10101': shopOf(CALENDAR()),
+      'cd-10102': { shop_code: 10102, price_plan: [], no_price: '公式の料金JSONなし' },
+    },
+  };
+  const { rows, report } = convertCotedazur(source, { today: TODAY, chainIds: ['cd-10101', 'cd-10102', 'cd-10103'] });
+  assert.deepEqual(rows.map((r) => [r.id, r.status, r.reason ?? null]), [
+    ['cd-10101', 'priced', null], ['cd-10102', 'unknown', 'not_collected'], ['cd-10103', 'unknown', 'not_collected']]);
+  assert.equal(report.priced, 1);
+  assert.deepEqual(report.unknown, { not_collected: 2 });
+  const dir = mkdtempSync(join(tmpdir(), 'cd-v3-'));
+  try {
+    const out = join(dir, 'cotedazur.jsonl');
+    L.writeLines(out, 'cotedazur', rows);
+    assert.deepEqual(L.checkLines(readFileSync(out, 'utf8')).errors, []);
+    assert.equal(L.readLines(out).rows.length, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('同じ内容の表は 1 つにまとめ、どの表も期間から指される', () => {
+  const row = rowOf(shopOf(CALENDAR()));
+  const used = new Set();
+  for (const part of Object.values(row.schedule)) {
+    for (const ref of [part.base, ...part.periods.map((p) => p.table)]) if (ref !== '?') [].concat(ref).forEach((n) => used.add(n));
+  }
+  assert.equal(used.size, row.tables.length);
+  assert.equal(new Set(row.tables.map((t) => L.canonicalJson(t))).size, row.tables.length);
+});
+
+test('today は YYYY-MM-DD で渡す', () => {
+  assert.throws(() => convertShop('cd-1', shopOf(CALENDAR()), { today: '11/30' }), /today/);
+});
+
+// ---- 今の元データ（あれば） ----
+
+test('今の元データ: 78 店すべてが検査に通り、カレンダーの店は期間の最後が終わりなし', { skip: !existsSync(SOURCE) }, () => {
+  const source = JSON.parse(readFileSync(SOURCE, 'utf8'));
+  const chainIds = Object.keys(source.shops);
+  const { rows, report } = convertCotedazur(source, { today: TODAY, chainIds });
+  assert.equal(rows.length, chainIds.length);
+  const dir = mkdtempSync(join(tmpdir(), 'cd-v3-'));
+  try {
+    L.writeLines(join(dir, 'cotedazur.jsonl'), 'cotedazur', rows); // 検査に通らなければ例外
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const priced = rows.filter((row) => row.status === 'priced');
+  assert.equal(priced.length, report.priced);
+  assert.ok(priced.length >= 70, `配る店が少なすぎる: ${priced.length}`);
+  for (const row of priced) {
+    assert.ok(row.tables.length <= 64);
+    for (const [name, part] of Object.entries(row.schedule)) {
+      const last = part.periods.at(-1);
+      if (!part.periods.length) continue; // 通常料金 1 項目の店
+      assert.equal(last.to, null, `${row.id} ${name}`);
+      // 終わりのない項目が無い店は、最後が calendar_end
+      if (last.table === '?') assert.equal(last.reason, 'calendar_end', `${row.id} ${name}`);
+    }
+  }
+  // 公式の JSON が読めない店は 1 店（高砂店）だけで、理由は not_collected
+  assert.deepEqual(report.unknown, { not_collected: 1 });
+});

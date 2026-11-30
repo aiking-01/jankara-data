@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "manifest.schema.json",
+  "title": "dist/v3/manifest.json（SPEC.md 2 章）",
+  "description": "配信側が書く形。読む側は知らない欄を無視する（requires に知らない名前があるときだけ v3 を使わない）",
+  "type": "object",
+  "required": ["format", "rev", "published_at", "requires", "files"],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "const": 3 },
+    "rev": {
+      "description": "max(前の rev + 1, published_at)。下がらない",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "published_at": { "$ref": "defs.schema.json#/$defs/seconds" },
+    "requires": {
+      "description": "読む側が知っていなければならない機能の名前。第 1 段は空",
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": { "$ref": "defs.schema.json#/$defs/code" }
+    },
+    "files": {
+      "type": "object",
+      "required": ["common", "chains", "jankara"],
+      "minProperties": 3,
+      "maxProperties": 64,
+      "propertyNames": { "$ref": "defs.schema.json#/$defs/name" },
+      "additionalProperties": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "required": ["seq", "schema", "sha256", "size", "xz", "count", "checked_at", "fresh"],
+      "additionalProperties": false,
+      "properties": {
+        "seq": {
+          "description": "本体が最後に変わった公開の rev。パス f/<name>.<seq>.jsonl.xz に使う。rev 以下",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "schema": {
+          "description": "本体の形の版（見出し行の schema と同じ）。第 1 段は 1",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "sha256": {
+          "description": "本体（xz を解いた JSON Lines のバイト列）の sha256",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size": {
+          "description": "本体のバイト数",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 33554432
+        },
+        "xz": {
+          "description": "f/<name>.<seq>.jsonl.xz のバイト数",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        },
+        "count": {
+          "description": "本体の行数 − 1（見出しを除く）",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "checked_at": { "$ref": "defs.schema.json#/$defs/seconds" },
+        "fresh": {
+          "description": "店の最後の確認日時が checked_at より何秒前か。0 秒の店は書かない。id は文字列にした店の id",
+          "type": "object",
+          "maxProperties": 100000,
+          "propertyNames": { "$ref": "defs.schema.json#/$defs/str_id" },
+          "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 4102444800 }
+        },
+        "d": {
+          "description": "予約（第 2 段の差分の一覧）。第 1 段の配信は書かない。読む側は無視する",
+          "type": "object"
+        }
+      }
+    }
+  }
+}
