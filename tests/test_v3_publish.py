@@ -836,6 +836,91 @@ class CollapseTest(PublishTestCase):
         self.assertEqual({row["id"]: row.get("reason") for row in self.published_rows(manifest, "maneki")}["mn-example"],
                          "notice_unclear")
 
+    # ---- 日を続けて検査と公開を流す（状態のファイル dist/v3/price_watch.json を使う。data-3・data-4。SPEC 2.4） ----
+
+    def run_day(self, day: int):
+        """day 日目の検査（状態のファイルを読み書きする）と公開。前回の公開は今の dist/v3。(report, manifest) を返す。"""
+        import validate_data  # noqa: E402
+        path = self.fx.out / "manifest.json"
+        previous = None
+        if path.exists():
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+
+            def body(name):
+                entry = manifest["files"][name]
+                return v3.load((self.fx.out / publish_v3.file_path(name, entry["seq"])).read_bytes(), name,
+                               sha256=entry["sha256"], size=entry["size"])
+            previous = {"manifest": manifest, "body": body}
+        report = validate_data.run_v3_validation("HEAD", datetime(2026, 11, 30).date() + timedelta(days=day), repair=True,
+                                                 root=self.fx.root, previous=previous, watch=True)
+        self.assertEqual((report.fatal, report.held, report.deferred), ([], {}, []))
+        return report, self.assertPublished(self.fx.publish(NOW + day * DAY))
+
+    def watch_state(self):
+        import validate_data  # noqa: E402
+        return json.loads((self.fx.out / validate_data.V3_WATCH_FILE).read_text(encoding="utf-8"))["names"]
+
+    def write_bigecho(self, unreadable: bool):
+        """ビッグエコー: 例の 2 店に、金額のある店 12（例の be-example の写し）と period_no_table の店 20 を足す。
+        unreadable なら金額のある店を全部 unreadable にする（変換の退行の模擬）。"""
+        header, rows = read_lines(EXAMPLES / "bigecho.jsonl")
+        priced, no_table = rows[0], rows[1]
+        made = [priced, no_table] + [{**priced, "id": f"be-p{i:02d}"} for i in range(12)] + \
+            [{**no_table, "id": f"be-n{i:02d}"} for i in range(20)]
+        if unreadable:
+            made = [{"id": row["id"], "status": "unknown", "reason": "unreadable", "detail": "試験: 読めない"}
+                    if row.get("status") == "priced" else row for row in made]
+        write_lines(self.fx.build / "bigecho.jsonl", header, sorted(made, key=lambda row: row["id"]))
+
+    def test_days_with_all_priced_bigecho_shops_unreadable_are_errors_until_fixed(self):
+        # (a) data-3: 金額のある店が全部 unreadable のビッグエコーを公開し続けた日は、1 日目も 2 日目も 3 日目も ::error::
+        # （alerts。v3=partial）。2 日目以降は前回の公開がすでに崩れているが、状態のファイルと「金額のある店が 0 なら
+        # 決まった理由の店を数えない」で知らせ続ける。直った日に止まる
+        self.write_bigecho(unreadable=False)
+        report, _ = self.run_day(0)
+        self.assertFalse(any(m.startswith("v3/bigecho:") for m in report.alerts), report.alerts)
+        self.write_bigecho(unreadable=True)
+        for day in (1, 2, 3):
+            report, manifest = self.run_day(day)
+            alert = next((m for m in report.alerts if m.startswith("v3/bigecho: 金額のある店がありません")), None)
+            self.assertIsNotNone(alert, (day, report.alerts))
+            self.assertIn("主な理由は壊れによる不明", alert)
+            self.assertIn(f"{day} 日目（2026-12-01 から", alert)
+            self.assertEqual({row.get("reason") for row in self.published_rows(manifest, "bigecho")},
+                             {"unreadable", "period_no_table"}, "新しい本体（不明の店は不明のまま）を公開する")
+        self.assertEqual(self.watch_state()["bigecho"]["collapse"]["cause"], "broken")
+        self.write_bigecho(unreadable=False)
+        report, _ = self.run_day(4)
+        self.assertEqual(report.alerts, [])
+        self.assertNotIn("collapse", self.watch_state()["bigecho"])
+        self.assertEqual(self.watch_state()["bigecho"]["good"]["priced"], 13)
+
+    def test_days_with_jankara_unknown_by_period_notices_warn_after_the_first(self):
+        # (b) data-4: ジャンカラが期間・告知で全店不明（方針どおり公開した回）。1 日目は ::error::（partial）、同じ原因で
+        # 続く 2 日目以降は ::warning:: で、知らせ（alerts）は無い＝v3=ok。何日続いているかを書く。金額が戻った日に状態が戻る
+        report, _ = self.run_day(0)
+        self.assertEqual(report.alerts, [])
+        self.assertEqual(self.watch_state()["jankara"]["good"]["priced"], 1)  # 例の 9999 番は unreadable
+        self.blank_all("jankara", "period_undatable")
+        report, _ = self.run_day(1)
+        self.assertTrue(any(m.startswith("v3/jankara: 金額のある店がありません") and "1 日目（2026-12-01 から" in m
+                            for m in report.alerts), report.alerts)
+        for day in (2, 3):
+            self.blank_all("jankara", "period_undatable")
+            report, manifest = self.run_day(day)
+            self.assertEqual(report.alerts, [], "2 回目以降は ::error:: を出さない（v3=ok）")
+            warning = next(m for m in report.warnings if m.startswith("v3/jankara: 金額のある店がありません"))
+            self.assertIn(f"{day} 日目（2026-12-01 から", warning)
+            self.assertIn("主な理由は期間・告知による不明", warning)
+            self.assertEqual({row["status"] for row in self.published_rows(manifest, "jankara")}, {"unknown"},
+                             "前回の通常料金を出さない")
+        shutil.copy(EXAMPLES / "jankara.jsonl", self.fx.build / "jankara.jsonl")
+        report, _ = self.run_day(4)
+        self.assertEqual(report.alerts, [])
+        self.assertFalse(any(m.startswith("v3/jankara: 金額のある店がありません") for m in report.warnings), report.warnings)
+        self.assertEqual(self.watch_state()["jankara"], {"good": {"day": "2026-12-04", "priced": 1,
+                                                                   "unknown": {"unreadable": 1}}})
+
     def test_first_publish_without_prices_in_a_required_name_is_not_published(self):
         # (5) 最初の公開（前回の v3 が無い）で、必須の jankara に金額のある店が 0: 検査が止め、v3 を公開しない
         self.blank_all("jankara", "period_undatable")

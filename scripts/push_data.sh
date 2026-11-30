@@ -21,7 +21,8 @@
 #   （tests/test_v3_*.py。validate・publish_v3・monitor の回帰。この関数自身を動かす遅い試験は V3_GATE で飛ばす。node にも V3_GATE を渡す）を流し、
 #   落ちたら v3 は failed。実データが無いと飛ばす試験は、そこでは飛ばされる。次に作業場で node の試験を流し直し、落ちたら
 #   知らせるだけ（::warning:: と partial）。固定データの試験は写しで通っているので、ここで落ちるのは主に実データ（作業場の
-#   source/・build/・dist/・chains.json）に左右される試験。
+#   source/・build/・dist/・chains.json）に左右される試験。関門の試験には運用の環境変数（V3_OPERATOR_ENV。V3_ACCEPT_DROP
+#   など）を渡さない（V3_ACCEPT_DROP を入れて手で動かした回に、関門が落ちて v3 が公開されないことが無いように）。
 # - 新しい本体が作れなかった・信用できない名前（変換の失敗・形の誤り・行数の急な減少）だけ、検査と publish_v3 がその名前の
 #   前回の項目を残し、ほかを公開する（partial。SPEC 2.4 の P2）。前回の項目が無い必須の名前（common・chains・jankara）に
 #   この異常があれば、検査が止め、v3 は failed。本体が作れて形の検査に通った名前は、金額なしに崩れていても、
@@ -29,7 +30,8 @@
 #   通常料金を特別期間に出し続けない）。最初の公開で必須の名前に金額のある店が 0 なら failed。
 # - partial は、公開はしたが知らせることがある回: 実データの試験に通らない、変換が一部の名前を作れない、検査か
 #   publish_v3 が ::error:: を出した（前回の項目を残した名前・金額なしへの崩れ・異常な店の多さ・金額のある店の数の
-#   大きな変化・規則の根拠の期限）。
+#   大きな変化・規則の根拠の期限）。金額なしへの崩れの主な原因が期間・告知で、前回も同じ原因で崩れていた回は、検査が
+#   ::warning:: に下げるので ok（dist/v3/price_watch.json で判定する。SPEC 2.4）。壊れが主な原因なら毎回 partial。
 # - 検査が店ごとに金額を外した（unknown にした）だけの回は ok（v2 の修復と同じく ::warning:: だけ）。
 # - skipped は v2 を公開できず、v3 の段に進まなかった回（このときスクリプトは 0 以外で終わる）。
 set -euo pipefail
@@ -44,6 +46,10 @@ V3_TIME_LIMIT=${V3_TIME_LIMIT:-900}
 v3_state=skipped
 V3_REASONS_FILE=$(mktemp)
 export V3_REASONS_FILE
+# 運用の環境変数（手で動かした refresh の入力 V3_ACCEPT_DROP、GitHub Actions の出力、この段の理由のファイル）。
+# 固定データの試験（関門）には渡さない（試験が読んで落ちたり、出力に書いたりしない。data-2）。検査には渡す
+V3_OPERATOR_ENV="V3_ACCEPT_DROP GITHUB_OUTPUT V3_REASONS_FILE"
+export V3_OPERATOR_ENV
 
 finish() {
   # 出力は最後に 1 回だけ書く（再試行のたびに書くと、どれが使われるか分からない）
@@ -92,7 +98,7 @@ build_v3() {
         return 1
       fi
     done
-    if ! (cd "$sandbox" && V3_GATE=1 node --test --test-timeout=120000 "${tests[@]}"); then
+    if ! (cd "$sandbox" && unset $V3_OPERATOR_ENV && V3_GATE=1 node --test --test-timeout=120000 "${tests[@]}"); then
       rm -rf "$sandbox"
       echo "::error::v3: 固定データの試験に通りません。今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"
       v3_reason 固定データの試験
@@ -100,7 +106,7 @@ build_v3() {
     fi
     # python の v3 の試験（validate_data.py の v3 の部分・publish_v3.py・monitor の回帰。POLICY-07）。同じ写しで流す
     local py_tests=(tests/test_v3_*.py)
-    if [ -e "${py_tests[0]}" ] && ! (cd "$sandbox" && JANKARA_TESTING=1 V3_GATE=1 \
+    if [ -e "${py_tests[0]}" ] && ! (cd "$sandbox" && unset $V3_OPERATOR_ENV && JANKARA_TESTING=1 V3_GATE=1 \
         python -m unittest discover -s tests -p "test_v3_*.py"); then
       rm -rf "$sandbox"
       echo "::error::v3: 固定データの試験（python）に通りません。今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"

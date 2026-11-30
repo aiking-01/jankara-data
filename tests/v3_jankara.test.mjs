@@ -828,3 +828,135 @@ test('SPEC 5.9・2.4: lib の検査に通らない行は、その店だけ conve
   assert.match(row.detail, /検査に通らない/);
   assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
 });
+
+// ---- 最後の確認の指摘（data-1・data-5・data-6）----
+
+const NOT_RESUME_EXAMPLES = [
+  '12月20日より通常営業時間を短縮いたします。', '12/31より通常営業時間を変更いたします。', '12月30日から通常営業を休止いたします。',
+  '12月29日以降は通常どおりの営業ができません。', '12月31日は22時閉店、1月4日以降は通常料金です。', '12月31日は通常料金と異なります。',
+  '12月24日・25日は通常料金でのフリータイムを休止いたします。', '1月4日より通常営業時間に戻ります。', '1月4日以降は通常料金を変更いたします。',
+];
+
+test('data-1: 通常に戻る文と認めるのは、文の終わりが通常に戻る意味のときだけ。短縮・変更・休止・できません・閉店・時間の文は店ごと不明（金額ありのまま捨てない）', () => {
+  for (const text of NOT_RESUME_EXAMPLES) {
+    assert.equal(J.isResumeSentence(text), false, text);
+    const row = convert(baseShop({ alerts: [], alert_texts: [text] }));
+    assert.deepEqual([row.status, row.reason], ['unknown', 'period_undatable'], text);
+  }
+  for (const text of [
+    RESUME, '※1月4日以降は通常営業となります。', '1月4日(月)より通常営業いたします。', 'なお、1/4以降は通常営業です。', '※1/4からは通常どおり営業いたします。',
+    '1月4日より通常料金に戻ります。', '1月4日以降は通常料金にて営業いたします。', '1/4から通常通り営業いたします。', '1月4日（月）以降は通常料金で営業いたします。',
+    '1月4日からは通常営業に戻ります。',
+  ]) {
+    assert.equal(J.isResumeSentence(text), true, text);
+    const row = priced(baseShop({ alerts: [], alert_texts: [text] }));
+    assert.deepEqual(row.schedule.regular.periods, [], text);
+  }
+  // 日付が読める料金以外の文は、今までどおりその日を "?"（通常に戻る文と取り違えない）
+  const rest = priced(baseShop({ alerts: [], alert_texts: ['12月30日は通常営業を休止いたします。'] }));
+  assert.deepEqual(seasonDays(rest), [['2026-12-30', '2026-12-30']]);
+});
+
+test('data-5: 料金の告知の曜日の括弧（全角・半角、「金・祝前日」）・M/D の日付・いろいろな波線とダッシュを読む', () => {
+  const span = (from, to) => {
+    const out = [];
+    for (let d = from; d <= to; d = L.addDays(d, 1)) out.push(d);
+    return out;
+  };
+  const datesOf = (text, readDate = TODAY) => {
+    const parsed = J.parseNoticeSentence(text);
+    assert.ok(parsed, text);
+    assert.equal(parsed.name, '年末年始料金', text);
+    return J.resolveNotice(parsed, readDate).dates;
+  };
+  assert.deepEqual(datesOf('12月18日(金)～1月3日(日)は年末年始料金を適用いたします。'), span('2026-12-18', '2027-01-03'));
+  assert.deepEqual(datesOf('12月18日（金）〜1月3日（日）は年末年始料金を適用いたします。'), span('2026-12-18', '2027-01-03'));
+  assert.deepEqual(datesOf('12/21～1/3は年末年始料金を適用いたします。'), span('2026-12-21', '2027-01-03'));
+  assert.deepEqual(datesOf('12/21－1/3は年末年始料金を適用いたします。'), span('2026-12-21', '2027-01-03'));
+  assert.deepEqual(datesOf('12/21-1/3は年末年始料金を適用いたします。'), span('2026-12-21', '2027-01-03'));
+  assert.deepEqual(datesOf('12月24日（金・祝前日）は年末年始料金を適用いたします。'), ['2026-12-24']);
+  const mixed = datesOf('12月の金・土・日、12/21(月)～1/3(日)は年末年始料金を適用いたします。');
+  assert.deepEqual(mixed, J.resolveNotice(J.parseNoticeSentence(NOTICE), TODAY).dates);
+  // 年は読んだ日を基準に決める
+  assert.equal(J.resolveNotice(J.parseNoticeSentence('12/21～1/3は年末年始料金を適用いたします。'), '2027-01-02').from, '2026-12-21');
+  // 読めない形は今までどおり null（店は period_undatable）
+  for (const text of [
+    '12/21～3は年末年始料金を適用いたします。', '12月21日（予約制）は年末年始料金を適用いたします。',
+    '12月21日～1月3日は年末年始料金を適用いたします（一部店舗を除く）。', '12/21～は年末年始料金を適用いたします。',
+  ]) {
+    assert.equal(J.parseNoticeSentence(text), null, text);
+    assert.equal(convert(baseShop({ alerts: ['年末年始'], alert_texts: [text] })).reason, 'period_undatable', text);
+  }
+  // 店の行（期間タブの無い店）: 読めた日が "?"
+  const row = priced(baseShop({ alerts: ['年末年始'], alert_texts: ['12月18日(金)～1月3日(日)は年末年始料金を適用いたします。', RESUME] }));
+  assert.deepEqual(seasonDays(row), [['2026-12-18', '2027-01-03']]);
+});
+
+test('data-6: 月を省いた日が前の日より小さい並び（「12月31日、1日」）は翌月。離れすぎて決まらない並びは読まない', () => {
+  const datesOf = (text) => J.resolveNotice(J.parseDatedSentence(text), TODAY).dates;
+  assert.deepEqual(datesOf('12月31日、1日はフリータイムを休止いたします。'), ['2026-12-31', '2027-01-01']);
+  assert.deepEqual(datesOf('12月31日・1日・2日は22:00閉店となります。'), ['2026-12-31', '2027-01-01', '2027-01-02']);
+  assert.deepEqual(datesOf('12/31・1はフリータイムを休止いたします。'), ['2026-12-31', '2027-01-01']);
+  assert.deepEqual(datesOf('12月30日、1日～3日はフリータイムを休止いたします。'), ['2026-12-30', '2027-01-01', '2027-01-02', '2027-01-03']);
+  // 今までどおり: 増える並びは同じ月
+  assert.deepEqual(datesOf('12月24日、25日はフリータイムのご利用を休止いたします。'), ['2026-12-24', '2026-12-25']);
+  // 前の日から 1 週間を超えて戻る並び（翌月か書き順の入れ替わりか決まらない）は読まない
+  for (const text of ['12月24日、1日はフリータイムを休止いたします。', '12/20・5は22:00閉店となります。']) {
+    assert.equal(J.parseDatedSentence(text), null, text);
+    assert.equal(convert(baseShop({ alerts: [], alert_texts: [text] })).reason, 'period_undatable', text);
+  }
+  const row = priced(baseShop({ alerts: [], alert_texts: ['12月31日、1日はフリータイムを休止いたします。'] }));
+  assert.deepEqual(seasonDays(row), [['2026-12-31', '2027-01-01']]);
+});
+
+// 守りの試験: 日付を含む告知の文は、どれも「期間として読めた」「通常に戻る文と認めた（終わりが通常に戻る意味）」「店が period_undatable」のどれか。
+// 日付があるのに黙って捨てて、店が金額ありのまま（期間なし）にはならない
+const RESUME_ENDING = /通常(?:料金|営業|どおり|通り)(?:です|となります|になります|に戻ります|へ戻ります|(?:にて|で)?営業(?:いたします|致します|します)|いたします|致します|します|を再開(?:いたします|致します|します)|の(?:営業|料金)(?:です|となります|になります|に戻ります))[。.]?$/;
+const DATED_GUARD = [
+  // 料金の告知
+  NOTICE, '12月18日(金)～1月3日(日)は年末年始料金を適用いたします。', '12/21～1/3は年末年始料金を適用いたします。',
+  '12月の金・土・日、12/21(月)～1/3(日)は年末年始料金を適用いたします。', '12月24日～12月25日はクリスマス料金を適用いたします。',
+  '※12月31日、1月1日は特別料金を適用いたします。', '12月28日～4日は年末年始料金を適用いたします。', '8月11日～8月16日はお盆料金を実施いたします。',
+  // 料金以外の告知（読める）
+  '12月24日・25日はフリータイムのご利用を休止いたします。', '12月31日（木）は22:00閉店となります。', '12/24・25はフリータイムのご利用を休止いたします。',
+  '12月31日の営業時間は22:00までとなります。', '12月20日～1月5日の期間は営業時間を短縮いたします。', '誠に勝手ながら、12月31日は22:00閉店とさせていただきます。',
+  '12月31日、1日はフリータイムを休止いたします。', '12/30～1/2は深夜フリータイムを休止いたします。', '12月30日は通常営業を休止いたします。',
+  // 通常に戻る文
+  RESUME, '※1月4日以降は通常営業となります。', '1月4日(月)より通常営業いたします。', 'なお、1/4以降は通常営業です。', '※1/4からは通常どおり営業いたします。',
+  '1月4日より通常料金に戻ります。', '1月4日以降は通常料金にて営業いたします。',
+  // 通常に戻る文に見えて違う文（data-1）
+  ...NOT_RESUME_EXAMPLES,
+  // 読めない文
+  '12月下旬から1月上旬は混雑が予想されます。', '2026年12月24日より営業時間を変更いたします。', '12月24日頃は混雑が予想されます。',
+  '12月24日より営業時間を変更いたします。', '12月31日は22:00閉店、1月1日は休業いたします。', '来年1月5日は休業いたします。',
+  '22時閉店の店舗も1月4日以降は通常営業となります。', '12月24日はクリスマス料金となります。', '12/21～3は年末年始料金を適用いたします。',
+  '12月24日、1日はフリータイムを休止いたします。', '12月21日～1月3日は年末年始料金を適用いたします（一部店舗を除く）。',
+];
+
+test('守り: 日付を含む告知の文は、期間として読めるか、通常に戻る文か、店が period_undatable のどれか（黙って捨てない）', () => {
+  assert.ok(DATED_GUARD.length >= 40, String(DATED_GUARD.length));
+  const outcome = {};
+  for (const text of DATED_GUARD) {
+    assert.match(text.normalize('NFKC'), /\d{1,2}月|\d{1,2}\/\d{1,2}/, text);
+    const row = convert(baseShop({ alerts: [], alert_texts: [text] }));
+    let kind;
+    if (row.status === 'unknown') {
+      assert.equal(row.reason, 'period_undatable', text);
+      kind = 'undatable';
+    } else if (row.schedule.regular.periods.some((p) => p.table === '?')) {
+      assert.ok(row.notices?.length, text);
+      kind = 'period';
+    } else {
+      // 期間を作らなかった文は、通常に戻る文と認めたものだけ。終わりが通常に戻る意味で、短縮・変更・休止などを含まない
+      assert.deepEqual(row.schedule.regular.periods, [], text);
+      assert.equal(J.isResumeSentence(text), true, text);
+      const t = text.normalize('NFKC').replace(/\s+/g, '').replace(/[(（][^)）]*[)）]/g, '');
+      assert.match(t, RESUME_ENDING, text);
+      assert.doesNotMatch(t, /短縮|変更|休止|休業|ません|閉店|時間|異な/, text);
+      kind = 'resume';
+    }
+    outcome[kind] = (outcome[kind] ?? 0) + 1;
+  }
+  // 各類の文が実際に入っている（試験そのものが空回りしない）
+  for (const kind of ['period', 'resume', 'undatable']) assert.ok(outcome[kind] >= 5, `${kind}: ${outcome[kind]}`);
+});

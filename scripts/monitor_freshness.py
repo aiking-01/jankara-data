@@ -6,8 +6,9 @@ OCRのkanは変更を検出したときだけ読み直すため鮮度閾値か�
 ハッシュ・サイズの完全性確認は全ファイルに行う。
 v3（dist/v3）は、manifest と本体・差分の完全性と、v2 が進んだのに v3 の rev が 24 時間以上進まないことと、
 v3 の料金の本体の確認日時が v2 より何日も遅れていない（新しい本体が作れず前回の項目を残し続けていない）ことを確かめる。
-料金の本体が金額なしに崩れている（v2 の公開の店数と比べる。conversion_error の店が多い）ことは知らせ（::warning::）に
-するだけで、失敗にしない（validate_data.py --stage v3 が意図して公開した本体。SPEC 2.4 の P2。POLICY-02）。
+料金の本体が金額なしに崩れている（v2 の公開の店数・最後に正常だった公開の金額のある店の数（dist/v3/price_watch.json）と
+比べる。conversion_error の店が多い）ことは知らせ（::warning::）にするだけで、失敗にしない（validate_data.py --stage v3 が
+意図して公開した本体。SPEC 2.4 の P2。POLICY-02）。
 """
 from __future__ import annotations
 
@@ -138,6 +139,11 @@ V3_EXPECTED_UNKNOWN = frozenset({"period_no_table", "contact_only", "price_hint_
 # 変換が conversion_error にした店の数の上限: max(この数, 行の数 × この割合)（validate_data.py の V3_REPAIR_LIMIT と同じ。
 # 期間の理由の店が多いチェーンでは、金額のある店がまとめて conversion_error に落ちても上の数え方では見つからない）
 V3_REPAIR_LIMIT = (10, 0.25)
+# 崩れの知らせの状態（validate_data.py の V3_WATCH_FILE）。最後に正常だった公開の金額のある店の数（V3_WATCH_LEAST 店以上）の
+# この割合より少なければ知らせる（validate_data.py の V3_WATCH_LEAST・V3_PRICED_SWING の減りと同じ）
+V3_WATCH_FILE = "price_watch.json"
+V3_WATCH_LEAST = 10
+V3_WATCH_RATIO = 0.5
 # 料金の本体の checked_at（店の確認日時の最大）が、同じ名前の v2 の checked_at（v2 に無ければ今）よりこの時間より遅れていたら
 # 失敗にする。publish_v3 が前回の項目を残すと checked_at・fresh は前回のまま進まない（SPEC 2.4）。前回を何日も残し続けて
 # いるのは、新しい本体が作れない状態が続いているということ（この間に出た告知は v3 に反映されない）
@@ -148,8 +154,24 @@ def _int(value) -> bool:
     return type(value) is int
 
 
-def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count) -> str | None:
-    """料金の本体で、金額のある店（と決まった理由で金額の無い店）が 0、または v2 の公開の店数より大きく少ないとき。
+def _v3_watch_good(folder: Path) -> dict:
+    """崩れの知らせの状態（dist/v3/price_watch.json。validate_data.py が書く。SPEC 2.4）の、名前 → 最後に正常だった公開
+    （day・priced）。無い・読めない・形が違えば比べない（空）。"""
+    try:
+        names = json.loads((folder / V3_WATCH_FILE).read_text(encoding="utf-8")).get("names")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    good = {}
+    for name, entry in (names.items() if isinstance(names, dict) else ()):
+        value = entry.get("good") if isinstance(entry, dict) else None
+        if isinstance(value, dict) and _int(value.get("priced")) and isinstance(value.get("day"), str):
+            good[name] = value
+    return good
+
+
+def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count, good: dict | None = None) -> str | None:
+    """料金の本体で、金額のある店（と決まった理由で金額の無い店。金額のある店が 1 店以上あるときだけ数える）が 0、
+    v2 の公開の店数より大きく少ない、または最後に正常だった公開（good）の金額のある店の数の半分未満のとき。
     返した文は知らせ（notices）にする。本体の行を読めないときだけは異常（呼ぶ側で分ける）。"""
     if header.get("kind") != "prices":
         return None
@@ -170,13 +192,17 @@ def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count) -> st
         return (f"v3/{name}: 変換が conversion_error にした店が多すぎます（{converted} / {len(rows)} 店、上限 {limit}）。"
                 "変換の崩れを疑ってください")
     priced = sum(1 for row in rows if row.get("status") == "priced")
-    usable = priced + sum(1 for row in rows
-                          if row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN)
+    # data-3: 決まった理由の店は、金額のある店が 1 店以上あるときだけ使える店に数える（validate_data.py と同じ）
+    usable = priced + (sum(1 for row in rows if row.get("status") == "unknown"
+                           and row.get("reason") in V3_EXPECTED_UNKNOWN) if priced else 0)
     if usable == 0:
         return f"v3/{name}: 金額のある店がありません（{len(rows)} 店すべて不明）"
     ratio, least = V3_PRICED_FLOOR
     if _int(v2_count) and v2_count >= least and usable < v2_count * ratio:
         return f"v3/{name}: 金額のある店が v2 の公開より大きく少ない（{usable} / v2 {v2_count} 店、金額あり {priced}）"
+    if good and good["priced"] >= V3_WATCH_LEAST and priced < good["priced"] * V3_WATCH_RATIO:
+        return (f"v3/{name}: 金額のある店が、最後に正常だった公開（{good['day']}）から大きく減ったままです"
+                f"（{good['priced']} → {priced}）")
     return None
 
 
@@ -264,6 +290,7 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS,
         v2 = {}
     if not isinstance(v2, dict):
         v2 = {}
+    watch_good = _v3_watch_good(folder)
     for name in V3_REQUIRED:
         if name not in files:
             issues.append(f"v3/{name}: 必須の項目が manifest にありません")
@@ -312,7 +339,7 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS,
             print(f"v3/{name}: seq={seq} / {count}行 / checked_at={shown}")
             v2_entry = v2.get(name)
             problem = _v3_price_issue(name, header, lines,
-                                      v2_entry.get("count") if isinstance(v2_entry, dict) else None)
+                                      v2_entry.get("count") if isinstance(v2_entry, dict) else None, watch_good.get(name))
             if problem and problem.endswith("本体の行を読めません"):
                 issues.append(problem)
             elif problem and notices is not None:

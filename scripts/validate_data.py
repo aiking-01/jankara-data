@@ -1377,11 +1377,15 @@ def save_quarantine() -> None:
 #   前回の通常料金を出し続けてしまうため（特別期間に通常料金を出さない）。崩れは知らせる（alerts。v3=partial）:
 #   - 異常な店が多い（V3_REPAIR_LIMIT 超え）。この検査が外す店と、変換が書く時点で conversion_error に置き換えた店
 #     （writeLines。M1SILENT-01）を合わせて数える。外す店は店ごとに不明にして公開する
-#   - 金額なしへの崩れ（_v3_price_alerts）: 金額のある店（と決まった理由で金額の無い店。V3_EXPECTED_UNKNOWN）が 0、
-#     または v2 の公開（dist/manifest.json の count。5 店以上のとき）の半分未満。前日の公開とは比べない
+#   - 金額なしへの崩れ（_v3_price_alerts）: 金額のある店（と決まった理由で金額の無い店。V3_EXPECTED_UNKNOWN。金額のある店が
+#     1 店以上あるときだけ数える）が 0、または v2 の公開（dist/manifest.json の count。5 店以上のとき）の半分未満。
 #   - 金額のある店の数が前回の公開から大きく変わった（V3_PRICED_SWING。前回金額のあった店の今の理由の内訳を書く）
-#   知らせの文の「主な理由」は、前回金額のあった店の今の理由（前回の本体が読めなければ、金額の無い店全体）で書く
-#   （V3_PERIOD_UNKNOWN・_v3_collapse_by_period。文のためだけに使い、前回を残すかの判断には使わない）。
+#   - 金額のある店の数が、最後に正常だった公開（dist/v3/price_watch.json）の半分未満のまま（前回の公開がすでに崩れた
+#     2 回目以降も知らせ続ける。data-3）
+#   知らせの文の「主な理由」は、前回金額のあった店の今の理由（崩れが続く回は最後に正常だった公開より増えた理由、どちらも
+#   無ければ決まった理由でない金額の無い店）で書く（V3_PERIOD_UNKNOWN・_v3_collapse_by_period。前回を残すかの判断には
+#   使わない）。崩れの知らせは ::error::（partial）。主な理由が期間・告知で、前回も同じ原因で崩れていた回だけ ::warning::
+#   （ok）に下げる（方針どおり公開した意図した不明。data-4）。壊れが主な理由なら直るまで毎回 ::error::。
 #   最初の公開（前回の項目が無い）で必須の名前に金額のある店が 0 なら、v3 を公開しない（原因を問わない）。
 # - 変換の一覧（convert_v3.mjs の CONVERTERS）から外した名前は build/v3 に無く、変換の失敗にも無い。意図して配信をやめた
 #   ものとして、上の関門に掛けず manifest から外れる（端末から消える。P3）。
@@ -1401,8 +1405,13 @@ V3_HINT_YEN = 10000
 V3_PERIOD_AHEAD_DAYS = 366
 # 行の数がこの割合より減り、かつこの行数以上減ったら止める
 V3_COUNT_DROP = (0.85, 5)
-# 金額のある店の数の変化で知らせる（前回が 10 店以上のとき）
+# 金額のある店の数の変化で知らせる（前回が V3_WATCH_LEAST 店以上のとき）。最後に正常だった公開との比べも同じ割合（減りだけ）
 V3_PRICED_SWING = (0.5, 1.5)
+V3_WATCH_LEAST = 10
+# 崩れの知らせの状態（SPEC 2.4。dist/v3 に置き、v3 の公開と同じコミットに入る。失敗した回は push_data.sh の restore_v3 が
+# 前回のまま戻す）。名前ごとに、最後に正常だった公開（good: 日・金額のある店の数・金額の無い店の理由ごとの数）と、
+# 続いている金額なしへの崩れ（collapse: 主な原因 period・broken、始まった日、検査の回数）。端末は読まない
+V3_WATCH_FILE = "price_watch.json"
 # 行の数の急な減りの関門をその回だけ外す名前（コンマ区切り。運用者が正しい減少を受け入れるとき）
 V3_ACCEPT_DROP_ENV = "V3_ACCEPT_DROP"
 # 1 つの名前で店ごとに外す数の上限: max(この数, 行の数 × この割合)
@@ -1565,8 +1574,10 @@ def _v3_price_alerts(name: str, rows: list, v2_count) -> list[str]:
     if not rows:
         return []
     priced = sum(1 for row in rows if row.get("status") == "priced")
-    usable = priced + sum(1 for row in rows
-                          if row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN)
+    # data-3: 決まった理由の店を使える店に数えるのは、その名前に金額のある店が 1 店以上あるときだけ（0 なら崩れ。
+    # period_no_table の多いビッグエコーで、金額のある店が全部 unreadable になったのを見逃さない）
+    usable = priced + (sum(1 for row in rows if row.get("status") == "unknown"
+                           and row.get("reason") in V3_EXPECTED_UNKNOWN) if priced else 0)
     if usable == 0:
         reasons = Counter(str(row.get("reason")) for row in rows)
         shown = "、".join(f"{reason} {count}" for reason, count in reasons.most_common(3))
@@ -1586,30 +1597,164 @@ def _v3_lost_rows(rows: list, before: list | None) -> list | None:
     return [row for row in rows if row.get("status") != "priced" and row.get("id") in was]
 
 
-def _v3_collapse_by_period(rows: list, before: list | None = None) -> tuple[bool, int, int]:
-    """金額なしへの崩れの主な理由が、期間・告知による不明（V3_PERIOD_UNKNOWN）か。知らせの文だけに使う（前回の項目を
-    残すかの判断には使わない。SPEC 2.4 の P2）。(主な理由が期間・告知か, 期間・告知の理由の店の数, 数えた店の数) を返す。
-    数える店は、前回の本体（before）があれば前回金額のあった店のうち今回金額の無い店（もともと不明の店を数えない）。
-    前回の本体が無いか、そういう店が無ければ、金額の無い店（status が priced でない店）全体。その半分以上が期間・告知の
-    理由なら、主な理由は期間・告知。"""
+def _v3_int(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _v3_unpriced_pool(rows: list, before: list | None = None, baseline: dict | None = None) -> tuple[list, str]:
+    """崩れの主な理由を数える店（reason だけを見る）と、その説明。次の順で最初に店のあるもの:
+    1. 前回の本体（before）で金額のあった店のうち、今回金額の無い店（もともと不明の店を数えない）
+    2. 最後に正常だった公開（状態のファイルの good。baseline）の理由ごとの店の数より増えた分（前回の公開がすでに崩れた
+       2 回目以降。呼ぶ側は崩れが続いているとき before を渡さない）
+    3. 金額の無い店のうち、決まった理由（V3_EXPECTED_UNKNOWN）でない店（data-3: もともと period_no_table の多い
+       ビッグエコーで、壊れを期間・告知と書かない）。そういう店が無ければ金額の無い店全体"""
     lost = _v3_lost_rows(rows, before)
-    unpriced = lost if lost else [row for row in rows if row.get("status") != "priced"]
-    period = sum(1 for row in unpriced if row.get("reason") in V3_PERIOD_UNKNOWN)
-    return bool(unpriced) and period * 2 >= len(unpriced), period, len(unpriced)
+    if lost:
+        return lost, f"前回金額のあった店のうち今回金額の無い {len(lost)} 店"
+    unpriced = [row for row in rows if row.get("status") != "priced"]
+    known = baseline.get("unknown") if isinstance(baseline, dict) else None
+    if isinstance(known, dict):
+        now = Counter(str(row.get("reason")) for row in unpriced)
+        grown = [{"reason": reason} for reason, count in sorted(now.items())
+                 for _ in range(count - _v3_int(known.get(reason)))]
+        if grown:
+            return grown, f"最後に正常だった公開（{baseline.get('day')}）より増えた金額の無い {len(grown)} 店"
+    notable = [row for row in unpriced if row.get("reason") not in V3_EXPECTED_UNKNOWN]
+    if notable and len(notable) < len(unpriced):
+        return notable, (f"金額の無い店のうち決まった理由（{'・'.join(sorted(V3_EXPECTED_UNKNOWN))}）でない "
+                         f"{len(notable)} 店")
+    return unpriced, f"金額の無い {len(unpriced)} 店"
 
 
-def _v3_collapse_cause(rows: list, before: list | None = None) -> str:
+def _v3_collapse_by_period(rows: list, before: list | None = None,
+                           baseline: dict | None = None) -> tuple[bool, int, int]:
+    """金額なしへの崩れの主な理由が、期間・告知による不明（V3_PERIOD_UNKNOWN）か。知らせの文と、知らせを ::error:: に
+    するか ::warning:: に下げるか（_v3_watch_name）に使う（前回の項目を残すかの判断には使わない。SPEC 2.4 の P2）。
+    (主な理由が期間・告知か, 期間・告知の理由の店の数, 数えた店の数) を返す。数える店は _v3_unpriced_pool。
+    その半分以上が期間・告知の理由なら、主な理由は期間・告知。"""
+    pool, _ = _v3_unpriced_pool(rows, before, baseline)
+    period = sum(1 for row in pool if row.get("reason") in V3_PERIOD_UNKNOWN)
+    return bool(pool) and period * 2 >= len(pool), period, len(pool)
+
+
+def _v3_collapse_cause(rows: list, before: list | None = None, baseline: dict | None = None) -> str:
     """知らせの文の「主な理由」（POLICY-04: 期間・告知のときに「壊れ」と書かない）。"""
-    by_period, period, counted = _v3_collapse_by_period(rows, before)
-    lost = _v3_lost_rows(rows, before)
-    group = (f"前回金額のあった店のうち今回金額の無い {counted} 店" if lost else f"金額の無い {counted} 店")
-    pool = lost if lost else [row for row in rows if row.get("status") != "priced"]
+    by_period, period, _ = _v3_collapse_by_period(rows, before, baseline)
+    pool, group = _v3_unpriced_pool(rows, before, baseline)
     shown = "、".join(f"{reason} {count}" for reason, count in
                      Counter(str(row.get("reason")) for row in pool).most_common(4))
     detail = f"{group}のうち期間・告知の理由（{'・'.join(sorted(V3_PERIOD_UNKNOWN))}）が {period} 店。内訳: {shown}"
     if by_period:
         return f"主な理由は期間・告知による不明（{detail}）。特別期間の告知で料金を決められない店です"
     return f"主な理由は壊れによる不明（{detail}）。変換か元データの崩れを疑ってください"
+
+
+def _v3_read_watch(path: Path, report: V3Report) -> dict:
+    """崩れの知らせの状態（SPEC 2.4）の names。無ければ空。読めなければ空にして ::warning:: で知らせる（崩れていれば
+    1 回目として ::error:: になる。安全側）。"""
+    if not path.exists():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        names = doc.get("names")
+        if doc.get("format") != 1 or not isinstance(names, dict):
+            raise ValueError("format が 1 でないか、names が表ではありません")
+    except (OSError, ValueError, AttributeError) as error:
+        report.warnings.append(f"v3: {V3_DIST}/{V3_WATCH_FILE} を読めないので、前回までの金額の無い状態を知らないものとして"
+                               f"数えます（{error}）。金額なしへの崩れがあれば 1 回目として ::error:: で知らせます")
+        return {}
+    return {name: entry for name, entry in names.items() if isinstance(entry, dict)}
+
+
+def _v3_watch_day(text) -> date | None:
+    try:
+        return date.fromisoformat(text) if isinstance(text, str) else None
+    except ValueError:
+        return None
+
+
+def _v3_watch_good(entry) -> dict | None:
+    """最後に正常だった公開（day・priced・unknown）。形が違えば None。"""
+    good = entry.get("good") if isinstance(entry, dict) else None
+    if not (isinstance(good, dict) and _v3_watch_day(good.get("day")) and isinstance(good.get("priced"), int)
+            and not isinstance(good.get("priced"), bool) and good["priced"] >= 0 and isinstance(good.get("unknown"), dict)):
+        return None
+    return good
+
+
+def _v3_watch_collapse(entry) -> dict | None:
+    """続いている金額なしへの崩れ（cause・since・runs）。形が違えば None（1 回目として扱う）。"""
+    collapse = entry.get("collapse") if isinstance(entry, dict) else None
+    if not (isinstance(collapse, dict) and collapse.get("cause") in ("period", "broken")
+            and _v3_watch_day(collapse.get("since")) and _v3_int(collapse.get("runs"))):
+        return None
+    return collapse
+
+
+def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | None, messages: list[str],
+                   swing: tuple[str, bool] | None, old, today: date) -> dict:
+    """前回の項目を残さない料金の名前の、金額なしへの崩れの知らせ（P2。data-3・data-4）と、この名前の新しい状態。
+
+    崩れは、_v3_price_alerts の知らせ・金額のある店の数の前回の公開からの大きな減り・最後に正常だった公開（状態の good）
+    からの大きな減り（前回の公開がすでに崩れた 2 回目以降も知らせ続けるため）のどれか。崩れの無い回を「正常」として
+    good を書き直し、崩れが続く間は good を変えない。知らせは ::error::（alerts。partial）。ただし主な理由が期間・告知で、
+    前回も同じ原因で崩れていた（状態の collapse）回は ::warning::（warnings。ok）に下げる（方針どおり公開した意図した
+    不明で、特別期間の間ずっと続く）。壊れが主な理由なら、直るまで毎回 ::error::。文には何日続いているかを書く。"""
+    priced = sum(1 for row in rows if row.get("status") == "priced")
+    good = _v3_watch_good(old)
+    active = _v3_watch_collapse(old)
+    collapse = list(messages)
+    rise = None
+    if swing is not None:
+        if swing[1]:
+            collapse.insert(0, swing[0])
+        else:
+            rise = swing[0]
+    if not collapse and good and good["priced"] >= V3_WATCH_LEAST and priced < good["priced"] * V3_PRICED_SWING[0]:
+        collapse.append(f"v3/{name}: 金額のある店が、最後に正常だった公開（{good['day']}）から大きく減ったままです"
+                        f"（{good['priced']} → {priced}）")
+    if not collapse:
+        if rise and active:
+            report.warnings.append(f"{rise}。{active['since']} から続いた金額の無い状態から戻りました")
+        elif rise:
+            report.alerts.append(f"{rise}。前回の項目は残さず、新しい本体をそのまま公開します")
+        elif active:
+            report.warnings.append(f"v3/{name}: {active['since']} から続いた金額の無い状態から戻りました（金額あり {priced} 店）")
+        unknown = Counter(str(row.get("reason")) for row in rows if row.get("status") != "priced")
+        counts = {"priced": priced, "unknown": dict(sorted(unknown.items()))}
+        # 数が前の正常な回と同じなら、日付を進めない（状態のファイルが毎日変わって、中身の変わらない日にもコミットができるのを避ける）。
+        # day は「この数になった最初の正常な回の日」
+        if good and not active and {"priced": good.get("priced"), "unknown": good.get("unknown")} == counts:
+            return {"good": {"day": good["day"], **counts}}
+        return {"good": {"day": today.isoformat(), **counts}}
+    # 崩れが続いている回は、前回の公開（すでに崩れた本体）と比べず、最後に正常だった公開と比べて主な理由を決める
+    before = None if active else before_rows
+    by_period = _v3_collapse_by_period(rows, before, good)[0]
+    cause = _v3_collapse_cause(rows, before, good)
+    kind = "period" if by_period else "broken"
+    since = active["since"] if active else today.isoformat()
+    runs = active["runs"] + 1 if active else 1
+    days = max(1, (today - date.fromisoformat(since)).days + 1)
+    span = f"金額の無い状態は {days} 日目（{since} から。{runs} 回目の検査）"
+    repeat = active is not None and active["cause"] == "period" and kind == "period"
+    for message in collapse:
+        text = f"{message}。{cause}。{span}。前回の項目は残さず、新しい本体（不明の店は不明のまま）をそのまま公開します"
+        if repeat:
+            report.warnings.append(f"{text}。前回も同じ原因（期間・告知）だったので、2 回目からは ::warning:: で知らせます")
+        else:
+            report.alerts.append(text)
+    state = {"collapse": {"cause": kind, "since": since, "runs": runs, "last": today.isoformat()}}
+    if good:
+        state["good"] = good
+    return state
+
+
+def _v3_write_watch(path: Path, names: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps({"format": 1, "names": names}, ensure_ascii=False, sort_keys=True, indent=1) + "\n",
+                    encoding="utf-8", newline="\n")
+    temp.replace(path)
 
 
 def _v3_kept_note(entry, today: date) -> str:
@@ -1694,11 +1839,12 @@ def _v3_convert_failed(build: Path) -> dict:
 
 def run_v3_validation(reference: str, today: date, *, repair: bool = False, root: Path | None = None,
                       previous: dict | None | bool = False, node: str = "node",
-                      accept_drop: frozenset = frozenset()) -> V3Report:
+                      accept_drop: frozenset = frozenset(), watch: bool | None = None) -> V3Report:
     """build/v3 の本体を確かめる。repair なら店ごとの異常をその店だけ unknown にして build/v3 を書き直す。
 
     previous は試験用（False なら reference の dist/v3 を読む）。accept_drop は、行の数の急な減りの関門をこの回だけ
-    外す名前（運用者が正しい減少を受け入れる。V3_ACCEPT_DROP）。
+    外す名前（運用者が正しい減少を受け入れる。V3_ACCEPT_DROP）。watch は崩れの知らせの状態（root の
+    dist/v3/price_watch.json）を読み、repair なら書くか。None なら previous が False（本番の呼び方）のときだけ。
     """
     import tempfile
 
@@ -1706,6 +1852,7 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
     root = root or ROOT
     build = root / V3_BUILD
     report = V3Report()
+    track = (previous is False) if watch is None else watch
     if previous is False:
         previous = _v3_previous(reference)
     prev_files = (previous or {}).get("manifest", {}).get("files", {}) if previous else {}
@@ -1809,17 +1956,19 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
                        for i in converted]
             limit = max(V3_REPAIR_LIMIT[0], int(body.count * V3_REPAIR_LIMIT[1]))
             broken = len(row_level) + len(converted)
+            too_many = ""
             if broken > limit:
-                text = (f"v3/{name}: 異常のある店が多すぎます（{broken} / {body.count} 店、上限 {limit}。"
-                        f"うち変換が conversion_error にした店 {len(converted)}）。変換の誤りを疑ってください。"
-                        f"例: {' / '.join(listed[:3])}")
+                too_many = (f"v3/{name}: 異常のある店が多すぎます（{broken} / {body.count} 店、上限 {limit}。"
+                            f"うち変換が conversion_error にした店 {len(converted)}）。変換の誤りを疑ってください。"
+                            f"例: {' / '.join(listed[:3])}")
                 if not repair:
-                    report.fatal.append(f"{text}。v3 を公開しません（前回の v3 が残ります）")
+                    report.fatal.append(f"{too_many}。v3 を公開しません（前回の v3 が残ります）")
                     continue
-                # P2 (a): 本体は作れて形の検査に通るので、前回の項目に差し替えない（新しい告知の書き方で店ごとに
-                # conversion_error になった店に、前回の通常料金を出し続けないため）。異常のある店を不明にして公開し、知らせる
-                report.alerts.append(f"{text}。前回の項目は残さず、異常のある店を不明にした新しい本体を公開します")
             if not row_level:
+                if too_many:
+                    # P2 (a): 本体は作れて形の検査に通るので、前回の項目に差し替えない（新しい告知の書き方で店ごとに
+                    # conversion_error になった店に、前回の通常料金を出し続けないため）。不明の店のまま公開し、知らせる
+                    report.alerts.append(f"{too_many}。前回の項目は残さず、異常のある店を不明にした新しい本体を公開します")
                 continue
             if not repair:
                 report.fatal.extend(listed[:len(row_level)])
@@ -1831,15 +1980,22 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
                 rows[index] = _v3_unknown_row(name, rows[index], reason, message)
                 fixed[rows[index]["id"]] = (reason, message)
             payload = "".join(v3format.canonical_line(value) for value in [body.header, *rows]).encode("utf-8")
+            # data-7: 組み直せないときは前回の項目を残す（name_problem）。上限を超えた知らせはその文に入れ、「前回の項目は
+            # 残さず公開します」の知らせは出さない（同じ回で食い違わない）
+            over = f"。{too_many[len(f'v3/{name}: '):]}" if too_many else ""
             try:
                 repaired = v3format.rebuild(payload, name)
             except v3format.FormatError as error:
-                name_problem(name, f"v3/{name}: 店を外した本体を組み直せません（{error}）")
+                name_problem(name, f"v3/{name}: 店を外した本体を組み直せません（{error}）{over}")
                 continue
             again = lib_errors({name: repaired}, precedence).get(name, [])
             if again:
-                name_problem(name, f"v3/{name}: 店を外した後も検査に通りません: {' / '.join(again[:5])}")
+                name_problem(name, f"v3/{name}: 店を外した後も検査に通りません: {' / '.join(again[:5])}{over}")
                 continue
+            if too_many:
+                # P2 (a): 本体は作れて形の検査に通るので、前回の項目に差し替えない（新しい告知の書き方で店ごとに
+                # conversion_error になった店に、前回の通常料金を出し続けないため）。異常のある店を不明にして公開し、知らせる
+                report.alerts.append(f"{too_many}。前回の項目は残さず、異常のある店を不明にした新しい本体を公開します")
             path = build / f"{name}.jsonl"
             temp = path.with_name(path.name + ".tmp")
             temp.write_bytes(repaired.payload)
@@ -1859,9 +2015,14 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
             report.warnings.append(f"v3/{name}: build/v3 に無いので（変換の一覧から外した名前）、manifest から外れて"
                                    "端末から消えます")
     v2_counts = _v3_v2_counts(root)
+    watch_path = root / V3_DIST / V3_WATCH_FILE
+    watch_old = _v3_read_watch(watch_path, report) if track else {}
+    watch_new: dict = {}
     for name, body in sorted(bodies.items()):
         priced = sum(1 for row in body.rows if row.get("status") == "priced") if body.header.get("kind") == "prices" else None
         line = f"v3/{name}: {body.count} 行" + (f"（金額あり {priced}）" if priced is not None else "")
+        before_rows = None
+        swing = None  # (文, 減ったか)。前回の項目を残さない名前の知らせは _v3_watch_name が出す
         entry = prev_files.get(name)
         if isinstance(entry, dict) and isinstance(entry.get("count"), int):
             old = entry["count"]
@@ -1890,14 +2051,15 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
                 old_priced = sum(1 for row in before_rows if row.get("status") == "priced")
                 line += f"（金額あり {old_priced}）"
                 low, high = V3_PRICED_SWING
-                if old_priced >= 10 and (priced < old_priced * low or priced > old_priced * high + 10):
+                if old_priced >= V3_WATCH_LEAST and (priced < old_priced * low or priced > old_priced * high + 10):
                     # M1SILENT-01・IREPLAY-02: 変換の退行で unreadable などに落ちたときも（決まった理由の店が多いチェーンでは
                     # 金額なしへの崩れに当たらない）、ここで知らせる。前回金額のあった店の今の理由を書く
-                    swing = (f"v3/{name}: 金額のある店の数が前回の公開から大きく変わりました（{old_priced} → {priced}）")
-                    if priced < old_priced:
-                        swing += f"。{_v3_collapse_cause(body.rows, before_rows)}"
-                    report.alerts.append(f"{swing}。前回の項目は残さず、新しい本体をそのまま公開します"
-                                         if name not in report.held else swing)
+                    text = f"v3/{name}: 金額のある店の数が前回の公開から大きく変わりました（{old_priced} → {priced}）"
+                    if name in report.held:
+                        report.alerts.append(f"{text}。{_v3_collapse_cause(body.rows, before_rows)}"
+                                             if priced < old_priced else text)
+                    else:
+                        swing = (text, priced < old_priced)
         if priced is not None and name not in report.held:
             # 金額なしへの崩れ（P2）。知らせるだけで、前回の項目は残さない（不明の店は不明のまま配る）。
             # 文の「主な理由」は _v3_collapse_cause（期間・告知か壊れか）。最初の公開で必須の名前に金額のある店が 0 なら止める
@@ -1907,12 +2069,12 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
                 text = messages[0] if messages else (f"v3/{name}: 金額のある店がありません（{body.count} 店すべて不明）")
                 report.fatal.append(f"{text}。必須の名前で、前回の公開もありません。金額のある店が 0 の本体を最初の公開に"
                                     "しないので、v3 を公開しません（前回の v3 が残ります）")
-            elif messages:
-                before = previous["body"](name) if previous and name in prev_files else None
-                cause = _v3_collapse_cause(body.rows, list(before.rows) if before is not None else None)
-                for message in messages:
-                    report.alerts.append(f"{message}。{cause}。前回の項目は残さず、新しい本体（不明の店は不明のまま）を"
-                                         "そのまま公開します")
+            else:
+                if before_rows is None and previous and name in prev_files:
+                    before = previous["body"](name)
+                    before_rows = list(before.rows) if before is not None else None
+                watch_new[name] = _v3_watch_name(report, name, body.rows, before_rows, messages, swing,
+                                                 watch_old.get(name), today)
         report.summary.append(line)
     report.alerts.extend(_v3_policy_alerts(root, today))
     if repair and build.is_dir():
@@ -1921,6 +2083,12 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
         temp = path.with_name(path.name + ".tmp")
         temp.write_text(json.dumps(report.held, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
         temp.replace(path)
+    if track and repair and not report.fatal:
+        # 前回の項目を残す名前・本体の無い名前（変換の失敗・形の誤り）は、前回の状態を引き継ぐ。変換の一覧から外した名前は消す
+        for name, value in watch_old.items():
+            if name not in watch_new and (name in names or name in convert_failed):
+                watch_new[name] = value
+        _v3_write_watch(watch_path, watch_new)
     return report
 
 

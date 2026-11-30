@@ -42,9 +42,12 @@ const KANJI_WEEK = { 月: 'mon', 火: 'tue', 水: 'wed', 木: 'thu', 金: 'fri',
 
 // 「12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。」→ {name, items}。読めなければ null。
 // 読める型: 「<項目>(、<項目>)*は<…料金>を適用(いたします)」。項目は「N月の<曜日>」「M月D日」「M月D日～(N月)E日」。
+// 「M/D」は「M月D日」と同じに読む（「12/21～1/3」）。日付のすぐ後の曜日の括弧（「(金)」「（金・祝前日）」）は読み飛ばす。
 // 推測しない: 型に当たらない文は null（呼び出し側が店を unknown にする）
 export function parseNoticeSentence(sentence) {
-  const text = compact(sentence).replace(/^※+/, '').replace(/[。.]+$/, '');
+  const text = compact(sentence).replace(/^※+/, '').replace(/[。.]+$/, '')
+    .replace(/(?<=\d日|\d)\([月火水木金土日祝休前・曜]+\)/g, '')
+    .replace(/(?<!\d)(\d{1,2})\/(\d{1,2})(?![\d/])/g, '$1月$2日');
   const match = /^(.+)は([^は]+?料金)を(?:適用|実施)(?:いたします|致します|します)?$/.exec(text);
   if (!match) return null;
   const items = [];
@@ -116,31 +119,38 @@ export function resolveNotice(parsed, readDate) {
   return { dates, from: dates[0], to: dates.at(-1) };
 }
 
-// update_prices.py の RESUME_SENTENCE と同じ（「※1月4日以降は通常料金です。」。期間を作らない）
-const RESUME_SENTENCE = /\d{1,2}月\d{1,2}日.*通常料金/;
-
 // 日付を含む文（「12月24日」「12/24」「12月の金土日」）。料金・告知の語が無くても捨てない（CONV2-01）
 const DATED = /\d{1,2}月|\d{1,2}\/\d{1,2}/;
 // 料金・告知の語の無い日付つきの文で、その日の料金・プランが通常と同じか決まらない日の名前（期間の label になる）。
 // この名前の日は、期間タブの表にかかわらず "?"（休止中のプラン・短い営業時間は表から読めない。STABLE-01）
 const DATED_NAME = '告知のある日';
-// 曜日の括弧（「(木)」「（土・日）」）
-const WEEKDAY_PAREN = /[(（][月火水木金土日祝・]+[)）]/g;
-// 「※1月4日以降は通常営業となります。」「1/4より通常営業」: 日付はあるが、通常に戻る日を言うだけで特別な日を作らない。
-// 前置きに数字が無く、日付がその 1 つだけの文に限る（「12月31日は22時閉店、1月4日以降は通常営業」を読み捨てない。STABLE-04）
-const RESUME_PLAIN = /^[^\d]*(?:\d{1,2}月\d{1,2}日|\d{1,2}\/\d{1,2})(?:以降|から|より)は?通常(?:営業|どおり|通り|料金)[^\d]*$/;
+// 曜日の括弧（「(木)」「（土・日）」「（金・祝前日）」）
+const WEEKDAY_PAREN = /[(（][月火水木金土日祝休前・曜]+[)）]/g;
+// 「※1月4日以降は通常料金です。」「※1月4日以降は通常営業となります。」「1/4より通常営業いたします」: 日付はあるが、通常に戻る日を
+// 言うだけで特別な日を作らない。文の全体が「<前置き><日付>(以降|から|より)は?<通常に戻る終わり>」の文に限る。前置きは数字を含まない語で、
+// 日付はその 1 つだけ（「12月31日は22時閉店、1月4日以降は通常営業」を読み捨てない。STABLE-04）。終わりは通常に戻る意味の言い方だけ
+// （「通常料金です」「通常営業となります」「通常料金に戻ります」「通常どおり営業いたします」「通常料金にて営業いたします」など）。
+// 「通常営業時間を短縮」「通常営業を休止」「通常どおりの営業ができません」「通常料金と異なります」は当たらない（data-1）
+const RESUME_TAIL = String.raw`(?:通常料金(?:です|となります|になります|に戻ります|へ戻ります|(?:にて|で)営業(?:いたします|致します|します))`
+  + String.raw`|通常営業(?:です|となります|になります|に戻ります|へ戻ります|いたします|致します|します|を再開(?:いたします|致します|します))`
+  + String.raw`|通常(?:どおり|通り)(?:です|となります|になります|に戻ります|営業(?:いたします|致します|します)|の(?:営業|料金)(?:です|となります|になります|に戻ります)))`;
+const RESUME_PLAIN = new RegExp(String.raw`^[^\d]*(?:\d{1,2}月\d{1,2}日|\d{1,2}\/\d{1,2})(?:以降|から|より)は?${RESUME_TAIL}$`);
+// 通常に戻る文にしない語（営業の変更・休み・時間の告知）。文の終わりの決まりと重ねて守る
+const NOT_RESUME = /短縮|変更|休止|休業|ません|閉店|時間|異な/;
 const dateTokens = (text) => (text.match(/\d{1,2}月|\d{1,2}\/\d{1,2}/g) ?? []).length;
 
 // 通常に戻る日だけを言う文（期間を作らない）。告知の語のある文は除く
-function isResumeSentence(text) {
-  const t = text.replace(/^※+/, '').replace(WEEKDAY_PAREN, '');
-  if (ALERT_WORDS.test(t) || dateTokens(t) !== 1) return false;
-  return RESUME_SENTENCE.test(t) || RESUME_PLAIN.test(t);
+export function isResumeSentence(sentence) {
+  const t = compact(sentence).replace(/^※+/, '').replace(WEEKDAY_PAREN, '').replace(/[。.]+$/, '');
+  if (ALERT_WORDS.test(t) || NOT_RESUME.test(t) || dateTokens(t) !== 1) return false;
+  return RESUME_PLAIN.test(t);
 }
 
 // 日付の並び（文の頭か、数字も「年」も無い前置きの後）。項目は「M月D日」「D日」（前の月）「M月D日～(N月)E日」「M/D」「M/D～(N/)E」
 // 「D」（前が M/D のとき）「N月の<曜日>」。区切りは「・」「、」「および」
 const DATE_ITEM = String.raw`(?:\d{1,2}月の(?:[月火水木金土日]・?)+(?:曜日)?|(?:\d{1,2}月)?\d{1,2}日(?:[~〜～ー−-](?:\d{1,2}月)?\d{1,2}日)?|\d{1,2}\/\d{1,2}(?:[~〜～ー−-](?:\d{1,2}\/)?\d{1,2})?|\d{1,2}(?![\d月日/]))`;
+// 月の日数（日の並びの翌月の判定だけに使う。2 月は 29 日）
+const MONTH_DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const DATE_LIST = new RegExp(String.raw`^${DATE_ITEM}(?:(?:[、,，・]|および|及び)${DATE_ITEM})*`);
 
 // 料金・告知の語の無い日付つきの文（「12月24日・25日はフリータイムのご利用を休止いたします。」「12月31日（木）は22:00閉店となります。」
@@ -161,6 +171,7 @@ export function parseDatedSentence(sentence) {
   const head = listMatch[0];
   const items = [];
   let month = null;
+  let lastDay = null; // 前の項目の（終わりの）日。月を省いた日が戻れば翌月（data-6）
   let slash = false; // 前の項目が M/D の書き方か（「12/24・25」の 25 は前の月）
   const dateRe = /^(?:(\d{1,2})月)?(\d{1,2})日(?:[~〜～ー−-](?:(\d{1,2})月)?(\d{1,2})日)?$/;
   const slashRe = /^(\d{1,2})\/(\d{1,2})(?:[~〜～ー−-](?:(\d{1,2})\/)?(\d{1,2}))?$/;
@@ -169,6 +180,7 @@ export function parseDatedSentence(sentence) {
     const week = /^(\d{1,2})月の((?:[月火水木金土日]・?)+)(?:曜日)?$/.exec(piece);
     if (week) {
       month = Number(week[1]);
+      lastDay = null;
       slash = false;
       items.push({ type: 'weekdays', month, days: new Set([...week[2].replace(/・/g, '')].map((k) => KANJI_WEEK[k])) });
       continue;
@@ -182,10 +194,17 @@ export function parseDatedSentence(sentence) {
       if (m[1] === '') m[1] = undefined;
       if (m[1] !== undefined) month = Number(m[1]);
       if (month === null) return null;
-      const m1 = month;
       const d1 = Number(m[2]);
+      // 月を省いた日が前の日より小さい（「12月31日、1日」）: 前の日から 7 日以内なら翌月（範囲の「12月28日～4日」と同じ決まり）。
+      // それより離れて戻る並び（「12月24日、1日」。翌月か書き順の入れ替わりか決まらない）は読まない
+      if (m[1] === undefined && lastDay !== null && d1 < lastDay) {
+        if (month < 1 || month > 12 || MONTH_DAYS[month - 1] - lastDay + d1 > 7) return null;
+        month = (month % 12) + 1;
+      }
+      const m1 = month;
       if (m[4] === undefined) {
         items.push({ type: 'range', m1, d1, m2: m1, d2: d1 });
+        lastDay = d1;
         continue;
       }
       const d2 = Number(m[4]);
@@ -193,6 +212,7 @@ export function parseDatedSentence(sentence) {
       if (m[3] !== undefined) m2 = Number(m[3]);
       else if (d2 < d1) m2 = (m1 % 12) + 1;
       month = m2;
+      lastDay = d2;
       items.push({ type: 'range', m1, d1, m2, d2 });
     }
   }
