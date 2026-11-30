@@ -6,9 +6,15 @@
 //
 // 決まり（SPEC.md 5 章・06 §2）:
 // - 料金を推測しない。読めないものは "?"、読めない店は unknown。
+// - 出力は元データ（公式の JSON と、店を読んだ日 checked_at）だけで決まり、変換する日（today）に依らない。同じ元データなら
+//   毎日の本体がバイト単位で同じ（06 §1。行単位の差分配信が効くように）。today を使うのは、店に checked_at も元データの
+//   updated_at も無いときの「読んだ日」の代わりだけ。
 // - 本日～X は、公式を読んだ日（ref。checked_at の日）から X まで。期間の最初に来るときは始まりを null（始まりなし）にする。
-//   変換する日（today）に依らないので、同じ元データなら毎日の本体が変わらない（06 §1）。X が昨日より前なら捨てる
-//   （昨日に終わる項目は、昨日の営業日の続き＝前日の夜に使うので残す）。
+// - 終わった項目も捨てない（公式の JSON に残っている間は期間に残す）。エンジンは日付で期間を選ぶので、過去の期間は
+//   先の日の金額を変えない。捨てるのは公式の JSON から項目が消えたときだけ（元データに従う）。
+//   ただし、読んだ日の前日（読んだ日の営業日の前夜）より後に使える項目が 1 つも無い店は period_no_table にする。
+// - 通常料金の start_date_time（例 2026-10-01 10:00）は、始まる前の日を不明の期間にする（変換する日で base と期間を
+//   切り替えない）。終わりが無ければ表は base（期間の外。注意する時期の扱いはエンジン）。
 // - end_date_time（例 2026-12-02 5:00）は、最後の営業日の翌日の閉店時刻。12 時より前の時刻なら前日を最後の日にする。
 //   通常料金・日付つきの項目・「以降」の項目のどれも、最後の日より後には使わない（CONVC-06）。
 // - カレンダーの最後の日より後は、終わりのない項目（「1月12日以降」）があればその表、無ければ "?"（calendar_end。R7）。
@@ -617,11 +623,13 @@ function noteUnrepresented(plan, tally) {
 }
 
 /**
- * 1 店を v3 の行にする。{row, tally, items}。today は変換する日（日本時間 YYYY-MM-DD）。
- * ref は label の年を決める基準の日（データを取った日。無ければ today）。
+ * 1 店を v3 の行にする。{row, tally, items}。
+ * ref は公式を読んだ日（日本時間 YYYY-MM-DD。label の年・「本日」・period_no_table の基準）。出力は ref と元データだけで決まる。
+ * today（変換する日）は ref が無いときの代わりにだけ使う。
  */
 export function convertShop(id, shop, { today, ref } = {}) {
-  if (!isDate(today)) throw new TypeError('today は YYYY-MM-DD で渡します');
+  const refDate = isDate(ref) ? ref : today;
+  if (!isDate(refDate)) throw new TypeError('ref（公式を読んだ日）か today は YYYY-MM-DD で渡します');
   const tally = newTally();
   const result = (row) => ({ row, tally, items: 0 });
   if (!shop || shop.no_price) return result(unknownRow(id, 'not_collected', shop?.no_price || '公式の料金 JSON が無い'));
@@ -643,7 +651,6 @@ export function convertShop(id, shop, { today, ref } = {}) {
     }
   }
 
-  const refDate = isDate(ref) ? ref : today;
   const items = [];
   for (const plan of plans) {
     const parsed = parseLabel(plan.label_name, refDate);
@@ -673,28 +680,21 @@ export function convertShop(id, shop, { today, ref } = {}) {
     labels.push(item.label);
   };
 
-  let base = '?';
-  let basePeriods = null;
+  let regular = null; // 通常料金 1 項目の店: {from, to, label}（公式の始まりの日・最後の営業日。無ければ null）
   if (regularItems.length) {
     const item = regularItems[0];
-    const startDay = officialDay(item.plan.start_date_time);
-    const endDay = officialLastDay(item.plan.end_date_time);
-    const startsLater = startDay !== null && startDay > today;
     keep(item, []);
-    const ref0 = kept[0];
-    if (!startsLater && endDay === null) {
-      base = 'TABLE';
-    } else {
-      basePeriods = { from: startsLater ? startDay : null, to: endDay, label: item.label, ref0 };
-    }
+    regular = { from: officialDay(item.plan.start_date_time), to: officialLastDay(item.plan.end_date_time), label: item.label };
   } else {
+    let current = false; // 読んだ日の前日より後に使える項目があるか
     for (const item of items) {
       const ranges = [];
       const lastDay = officialLastDay(item.plan.end_date_time); // 公式の終わり（あれば、それより後には使わない）
       for (const range of item.parsed.ranges) {
         let { from, to } = range;
         if (lastDay !== null && (to === null || to > lastDay)) to = lastDay;
-        if (to !== null && to < addDays(today, -1)) continue; // 昨日より前に終わった項目は使わない（昨日の営業日の続きだけ残す）
+        // 終わった項目も捨てない（変換する日で本体を変えない）。読んだ日の前日（前夜の続き）以降に使えるかだけ見る
+        if (to === null || to >= addDays(refDate, -1)) current = true;
         const fromToday = from === 'TODAY';
         if (fromToday) {
           // 本日 = 公式を読んだ日（refDate）。変換する日に依らない。期間の最初なら始まりなしにする（calendarPart）
@@ -705,7 +705,7 @@ export function convertShop(id, shop, { today, ref } = {}) {
       }
       if (ranges.length) keep(item, ranges);
     }
-    if (!kept.length) return result(unknownRow(id, 'period_no_table', 'カレンダーに今日以降の料金が無い'));
+    if (!kept.length || !current) return result(unknownRow(id, 'period_no_table', 'カレンダーに公式を読んだ日以降の料金が無い'));
   }
 
   if (!tables.length) return result(unknownRow(id, 'unreadable', '昼夜の切り替え・30 分の金額を読めない'));
@@ -719,23 +719,21 @@ export function convertShop(id, shop, { today, ref } = {}) {
   for (const part of ['regular', 'solo']) {
     if (part === 'solo' && !soloUsable) continue;
     const partRefs = kept.map((entry) => ({ ...entry, ref: simplify(remap(entry[part])) }));
-    if (base === 'TABLE') {
+    if (regular) {
       const ref0 = partRefs[0].ref;
-      // 読み方が 2 つある項目（表の配列）は base に置けない。始まりも終わりもない期間の幅にする
-      schedule[part] = Array.isArray(ref0)
-        ? { base: '?', periods: [{ from: null, to: null, table: ref0, label: partRefs[0].item.label }] }
-        : { base: ref0, periods: [] };
-      continue;
-    }
-    if (basePeriods) {
-      const entry = partRefs[0];
-      schedule[part] = {
-        base: '?',
-        periods: [{
-          from: basePeriods.from, to: basePeriods.to, table: entry.ref, label: basePeriods.label,
-          ...(entry.ref === '?' ? { reason: 'period_unknown' } : {}),
-        }],
-      };
+      // 公式の始まりより前は不明の期間（変換する日で base と期間を切り替えない）
+      const periods = regular.from === null ? [] : [{
+        from: null, to: addDays(regular.from, -1), table: '?', label: '公式の通常料金が始まる前', reason: 'period_unknown',
+      }];
+      if (regular.to === null && !Array.isArray(ref0)) {
+        schedule[part] = { base: ref0, periods };
+        continue;
+      }
+      // 終わりがある、または読み方が 2 つある項目（表の配列。base に置けない）は期間にする
+      periods.push({
+        from: regular.from, to: regular.to, table: ref0, label: regular.label, ...(ref0 === '?' ? { reason: 'period_unknown' } : {}),
+      });
+      schedule[part] = { base: '?', periods };
       continue;
     }
     schedule[part] = calendarPart(partRefs);
@@ -842,7 +840,9 @@ export function convertCotedazur(source, { today = process.env.CONVERT_TODAY || 
       report.unknown.not_collected = (report.unknown.not_collected ?? 0) + 1;
       continue;
     }
-    const ref = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : undefined;
+    // 公式を読んだ日: 店の checked_at、無ければ元データの updated_at（どちらも UNIX 秒）。どちらも無ければ convertShop が today を使う
+    const seconds = Number.isInteger(shop?.checked_at) ? shop.checked_at : Number.isInteger(source.updated_at) ? source.updated_at : null;
+    const ref = seconds === null ? undefined : jstDate(seconds);
     let converted;
     try {
       converted = convertShop(id, shop, { today, ref });

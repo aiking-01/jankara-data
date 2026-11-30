@@ -156,65 +156,73 @@ test('終わりのない項目が無ければ、最後の日の翌日から cale
   assert.equal(tableOn(schedule.regular, '2027-02-01'), '?');
 });
 
-test('昨日までの項目は捨て、昨日の営業日の続き（前日の夜）に使う 1 日だけ残す', () => {
+test('終わった項目も捨てない（公式の JSON に残っている間は期間に残す。変換する日で本体を変えない）', () => {
   const plans = [
-    item('本日～11月29日までの料金', { split: true }), // 昨日（11/29）に終わる → 11/29 だけ残る
-    item('11月27日'), // 一昨日 → 捨てる
+    item('本日～11月29日までの料金', { split: true }), // 読んだ日（11/28）から 11/29
+    item('11月27日'), // 読んだ日より前に終わった項目も残す
     item('11月30日～12月3日'),
   ];
   const { schedule } = rowOf(shopOf(plans));
   assert.deepEqual(schedule.regular.periods.map((p) => [p.from, p.to]), [
-    [null, '2026-11-29'], ['2026-11-30', '2026-12-03'], ['2026-12-04', null]]);
-  // 同じ変換を 1 日前に行うと、11/27 の項目も昨日の続きとして残る。本日の項目は読んだ日（11/28）から
-  const earlier = rowOf(shopOf(plans), '2026-11-28');
-  assert.deepEqual(earlier.schedule.regular.periods.map((p) => [p.from, p.to]), [
     ['2026-11-27', '2026-11-27'], ['2026-11-28', '2026-11-29'], ['2026-11-30', '2026-12-03'], ['2026-12-04', null]]);
+  // 変換する日を変えても同じ（項目が終わった後も）
+  for (const today of ['2026-11-28', '2026-12-05', '2027-02-01']) {
+    assert.equal(L.canonicalJson(rowOf(shopOf(plans), today)), L.canonicalJson(rowOf(shopOf(plans))), today);
+  }
 });
 
-test('本日～ の期間は変換する日に依らない: 同じ元データなら、期間が終わった日を除いて本体が毎日同じ', () => {
+test('本日～ の期間は変換する日に依らない: 同じ元データなら、項目が終わった後も本体がバイト単位で同じ', () => {
   const shop = shopOf(CALENDAR()); // 本日～12月3日・12月4日・…・1月12日以降
-  const rows = ['2026-11-28', '2026-11-29', '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04']
-    .map((today) => L.canonicalJson(rowOf(shop, today)));
-  assert.equal(new Set(rows).size, 1, '12/4 まではどの項目も終わっていない（12/3 に終わる本日の項目は 12/4 に昨日の続きとして残る）');
-  const after = rowOf(shop, '2026-12-05'); // 12/3 に終わった本日の項目は、12/5 に捨てる
-  assert.notEqual(L.canonicalJson(after), rows[0]);
-  assert.equal(after.schedule.regular.periods[0].from, '2026-12-04');
+  const rows = Array.from({ length: 60 }, (_, i) => L.canonicalJson(rowOf(shop, L.addDays('2026-11-28', i))));
+  assert.equal(new Set(rows).size, 1);
   // 本日の期間は最初の期間で、始まりなし（SPEC 5.8: from null は最初の期間だけ）
-  const first = rowOf(shop, '2026-12-01').schedule.regular.periods;
+  const first = rowOf(shop, '2026-12-05').schedule.regular.periods;
   assert.deepEqual([first[0].from, first[0].to], [null, '2026-12-03']);
   assert.ok(first.slice(1).every((p) => p.from !== null));
+  // 「本日」は読んだ日（ref）。最初の期間なので始まりなしになり、読んだ日が違っても同じ
+  const later = convertShop('cd-10101', shop, { today: TODAY, ref: '2026-11-30' }).row;
+  assert.equal(L.canonicalJson(later), rows[0]);
 });
 
 test('本日～ の項目より前に始まる日付の項目があれば、本日の期間は読んだ日から（始まりなしにしない）', () => {
   const plans = [item('本日～12月3日までの料金'), item('11月27日', { noon: [260, 360, 460] })];
-  const row = rowOf(shopOf(plans), '2026-11-28'); // 11/27 は昨日の続きとして残る
+  const row = rowOf(shopOf(plans)); // 11/27 は終わった項目でも残る
   assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to]), [
     ['2026-11-27', '2026-11-27'], ['2026-11-28', '2026-12-03'], ['2026-12-04', null]]);
   assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
 });
 
-test('今の元データ: 変換する日を 1 日ずつ進めても、本体が変わるのは期間が終わった店だけ', { skip: !existsSync(SOURCE) }, () => {
+test('今の元データ: 変換する日を進めても本体がバイト単位で同じ（以前は 12/1・12/3・12/5 に期間の終わった店の行が変わった）', { skip: !existsSync(SOURCE) }, () => {
   const source = JSON.parse(readFileSync(SOURCE, 'utf8'));
   const chainIds = Object.keys(source.shops);
-  let previous = null;
-  for (let i = 0; i < 8; i += 1) {
-    const today = L.addDays(TODAY, i);
-    const rows = Object.fromEntries(convertCotedazur(source, { today, chainIds }).rows.map((row) => [row.id, row]));
-    if (previous) {
-      for (const [id, row] of Object.entries(rows)) {
-        if (L.canonicalJson(row) === L.canonicalJson(previous[id])) continue;
-        const ended = Object.values(previous[id].schedule ?? {})
-          .some((part) => part.periods.some((p) => p.to !== null && p.to < L.addDays(today, -1)));
-        assert.ok(ended, `${id}: ${today} に、終わった期間が無いのに本体が変わった`);
-      }
-    }
-    previous = rows;
+  const body = (today) => convertCotedazur(source, { today, chainIds }).rows.map((row) => L.canonicalJson(row)).join('\n');
+  const first = body(TODAY);
+  // 1 日ずつの全部（11/30〜12/31）は時間が掛かるので、以前に変わった日と月末・年明けを見る
+  for (const today of ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-05', '2026-12-15', '2026-12-31', '2027-01-15']) {
+    assert.ok(body(today) === first, `${today} に本体が変わった`);
   }
 });
 
-test('今日以降の項目が 1 つも無い店は period_no_table', () => {
-  const row = rowOf(shopOf([item('11月20日～22日'), item('本日～11月24日')]));
-  assert.deepEqual(row, { id: 'cd-10101', status: 'unknown', reason: 'period_no_table', detail: 'カレンダーに今日以降の料金が無い' });
+test('読んだ日の前日より後に使える項目が 1 つも無い店は period_no_table（変換する日に依らない）', () => {
+  const shop = shopOf([item('11月20日～22日'), item('本日～11月24日')]); // 読んだ日 11/28
+  for (const today of [TODAY, '2026-11-21']) {
+    assert.deepEqual(rowOf(shop, today), {
+      id: 'cd-10101', status: 'unknown', reason: 'period_no_table', detail: 'カレンダーに公式を読んだ日以降の料金が無い',
+    });
+  }
+  // 読んだ日の前日（11/27。前夜の続き）に終わる項目があれば配る
+  assert.equal(rowOf(shopOf([item('11月20日～27日')])).status, 'priced');
+});
+
+test('読んだ日: 店の checked_at、無ければ元データの updated_at、どちらも無いときだけ変換する日', () => {
+  const plans = () => [item('本日～12月3日までの料金'), item('11月20日', { noon: [260, 360, 460] })];
+  const todayPeriod = (source, today) => convertCotedazur(source, { today, chainIds: [] }).rows[0].schedule.regular.periods[1];
+  const noChecked = shopOf(plans(), { checked_at: undefined });
+  const updated = Date.UTC(2026, 10, 25, 3) / 1000; // 2026-11-25 12:00（日本時間）
+  assert.equal(todayPeriod({ shops: { 'cd-1': shopOf(plans()) } }, TODAY).from, '2026-11-28');
+  assert.equal(todayPeriod({ updated_at: updated, shops: { 'cd-1': noChecked } }, TODAY).from, '2026-11-25');
+  assert.equal(todayPeriod({ updated_at: updated, shops: { 'cd-1': noChecked } }, '2026-12-20').from, '2026-11-25');
+  assert.equal(todayPeriod({ shops: { 'cd-1': noChecked } }, TODAY).from, TODAY); // どちらも無いときだけ変換する日
 });
 
 test('同じ日が 2 つの項目に入っていて表が違えば、期間の table は配列（幅）', () => {
@@ -287,19 +295,33 @@ test('曜日で分けない項目の週末側にも違う金額があれば、�
 
 // ---- 通常料金 1 項目 ----
 
-test('通常料金 1 項目の店は base に表を置く（期間なし。年末年始は season_unconfirmed になる）', () => {
-  const row = rowOf(shopOf([item('通常料金', { split: true })]));
+test('通常料金 1 項目の店は base に表を置く（年末年始は season_unconfirmed になる）。公式の始まり（start_date_time）より前は不明の期間', () => {
+  const row = rowOf(shopOf([item('通常料金', { split: true })])); // start_date_time 2026-10-01 10:00
   assert.equal(L.validateRow(row, { name: 'cotedazur', idType: 'str' }).length, 0);
-  assert.deepEqual(row.schedule.regular, { base: 0, periods: [] });
+  const before = { from: null, to: '2026-09-30', table: '?', label: '公式の通常料金が始まる前', reason: 'period_unknown' };
+  assert.deepEqual(row.schedule.regular, { base: 0, periods: [before] });
   assert.equal(row.schedule.regular.seasons, undefined);
-  assert.equal(row.schedule.solo.base, 1);
+  assert.deepEqual(row.schedule.solo, { base: 1, periods: [before] });
+  // 始まりが無ければ期間なし
+  assert.deepEqual(rowOf(shopOf([{ ...item('通常料金', { split: true }), start_date_time: '' }])).schedule.regular, { base: 0, periods: [] });
+});
+
+test('通常料金の始まりが先の日でも、変換する日で base と期間を切り替えない（始まる前は不明の期間、始まった後は base）', () => {
+  const plan = { ...item('通常料金', { split: true }), start_date_time: '2026-12-10 10:00' };
+  const rows = ['2026-11-30', '2026-12-09', '2026-12-10', '2026-12-31'].map((today) => rowOf(shopOf([plan]), today));
+  assert.equal(new Set(rows.map((row) => L.canonicalJson(row))).size, 1);
+  assert.deepEqual(rows[0].schedule.regular, {
+    base: 0, periods: [{ from: null, to: '2026-12-09', table: '?', label: '公式の通常料金が始まる前', reason: 'period_unknown' }],
+  });
+  assert.equal(tableOn(rows[0].schedule.regular, '2026-12-05'), '?');
+  assert.equal(tableOn(rows[0].schedule.regular, '2026-12-10'), 0);
 });
 
 test('通常料金でも、終わりが決まっていれば期間にして base は不明。終わりは end_date_time の前日（翌日の閉店時刻なので）', () => {
   const plan = { ...item('通常料金', { split: true }), end_date_time: '2026-12-10 05:00' };
   const row = rowOf(shopOf([plan]));
   assert.equal(row.schedule.regular.base, '?');
-  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [[null, '2026-12-09', 0]]);
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [[null, '2026-09-30', '?'], ['2026-10-01', '2026-12-09', 0]]);
 });
 
 test('CONVC-06: end_date_time は最後の営業日の翌日の閉店時刻。12 時より前なら前日を最後の日にする', () => {
@@ -328,13 +350,13 @@ test('CONVC-06: 日付つきの項目・「以降」の項目も、end_date_time
     [null, '2026-11-29'], ['2026-11-30', '2026-12-03'], ['2026-12-04', null]]);
 });
 
-test('CONVC-05: 通常料金 1 項目で読み方が 2 つある（週末側に違う金額）店は、base でなく始まりも終わりもない期間の幅にする', () => {
+test('CONVC-05: 通常料金 1 項目で読み方が 2 つある（週末側に違う金額）店は、base でなく公式の始まりから終わりのない期間の幅にする', () => {
   const plan = item('通常料金'); // day_of_week_select が ''
   plan.solo_noon_weekend = group([440, 490, 590], noonFree([1800, 2200, 2700]));
   const row = rowOf(shopOf([plan]));
   assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
   assert.equal(row.schedule.solo.base, '?');
-  assert.deepEqual(row.schedule.solo.periods.map((p) => [p.from, p.to, Array.isArray(p.table) && p.table.length]), [[null, null, 2]]);
+  assert.deepEqual(row.schedule.solo.periods.map((p) => [p.from, p.to, Array.isArray(p.table) && p.table.length]), [[null, '2026-09-30', false], ['2026-10-01', null, 2]]);
   assert.equal(typeof row.schedule.regular.base, 'number');
 });
 
@@ -639,8 +661,9 @@ test('同じ内容の表は 1 つにまとめ、どの表も期間から指さ�
   assert.equal(new Set(row.tables.map((t) => L.canonicalJson(t))).size, row.tables.length);
 });
 
-test('today は YYYY-MM-DD で渡す', () => {
+test('ref（読んだ日）か today は YYYY-MM-DD で渡す', () => {
   assert.throws(() => convertShop('cd-1', shopOf(CALENDAR()), { today: '11/30' }), /today/);
+  assert.equal(convertShop('cd-1', shopOf(CALENDAR()), { ref: REF }).row.status, 'priced'); // ref があれば today は要らない
 });
 
 // ---- 今の元データ（あれば） ----
@@ -663,7 +686,7 @@ test('今の元データ: 78 店すべてが検査に通り、カレンダーの
     assert.ok(row.tables.length <= 64);
     for (const [name, part] of Object.entries(row.schedule)) {
       const last = part.periods.at(-1);
-      if (!part.periods.length) continue; // 通常料金 1 項目の店
+      if (!part.periods.length || part.base !== '?') continue; // 通常料金 1 項目の店（base に表。始まる前の不明の期間だけ）
       assert.equal(last.to, null, `${row.id} ${name}`);
       // 終わりのない項目が無い店は、最後が calendar_end
       if (last.table === '?') assert.equal(last.reason, 'calendar_end', `${row.id} ${name}`);
