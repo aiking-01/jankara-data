@@ -4,7 +4,8 @@
 金額が不変でも正常Refreshでmanifest.checked_atを更新する。
 OCRのkanは変更を検出したときだけ読み直すため鮮度閾値からは除外するが、
 ハッシュ・サイズの完全性確認は全ファイルに行う。
-v3（dist/v3）は、manifest と本体の完全性と、v2 が進んだのに v3 の rev が 24 時間以上進まないことを確かめる。
+v3（dist/v3）は、manifest と本体の完全性と、v2 が進んだのに v3 の rev が 24 時間以上進まないことと、
+料金の本体が金額なしに崩れていない（v2 の公開の店数と比べる）ことを確かめる。
 """
 from __future__ import annotations
 
@@ -123,10 +124,39 @@ V3_REQUIRED = ("common", "chains", "jankara")
 V3_NAME = re.compile(r"^[a-z0-9_]{1,32}$")
 V3_MAX_SIZE = 32 << 20
 V3_MAX_XZ = 8 << 20
+# 配っている料金の本体が金額なしに崩れていないか（M1SILENT-01。validate_data.py の V3_PRICED_FLOOR・V3_EXPECTED_UNKNOWN と同じ）。
+# 前日の公開とは比べない（崩れた翌日から知らせが消えるため）。比べる元は v2 の公開の店数
+V3_PRICED_FLOOR = (0.5, 5)
+V3_EXPECTED_UNKNOWN = frozenset({"period_no_table", "contact_only", "price_hint_only", "closed", "tax_excluded"})
 
 
 def _int(value) -> bool:
     return type(value) is int
+
+
+def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count) -> str | None:
+    """料金の本体で、金額のある店（と決まった理由で金額の無い店）が 0、または v2 の公開の店数より大きく少ないとき。"""
+    if header.get("kind") != "prices":
+        return None
+    rows = []
+    for line in lines[1:-1]:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return f"v3/{name}: 本体の行を読めません"
+        if isinstance(row, dict):
+            rows.append(row)
+    if not rows:
+        return None
+    priced = sum(1 for row in rows if row.get("status") == "priced")
+    usable = priced + sum(1 for row in rows
+                          if row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN)
+    if usable == 0:
+        return f"v3/{name}: 金額のある店がありません（{len(rows)} 店すべて不明）。変換か元データが崩れています"
+    ratio, least = V3_PRICED_FLOOR
+    if _int(v2_count) and v2_count >= least and usable < v2_count * ratio:
+        return f"v3/{name}: 金額のある店が v2 の公開より大きく少ない（{usable} / v2 {v2_count} 店、金額あり {priced}）"
+    return None
 
 
 def _v3_payload(compressed: bytes, size: int) -> bytes:
@@ -157,6 +187,12 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> lis
     if manifest.get("requires") != [] or not isinstance(files, dict):
         return ["v3: manifest.json の requires・files が不正"]
     issues: list[str] = []
+    try:
+        v2 = json.loads((dist / "manifest.json").read_text(encoding="utf-8")).get("files", {})
+    except (OSError, ValueError, AttributeError):
+        v2 = {}
+    if not isinstance(v2, dict):
+        v2 = {}
     for name in V3_REQUIRED:
         if name not in files:
             issues.append(f"v3/{name}: 必須の項目が manifest にありません")
@@ -199,11 +235,12 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> lis
         else:
             shown = _utc(checked_at) if _int(checked_at) and checked_at > 0 else "-"
             print(f"v3/{name}: seq={seq} / {count}行 / checked_at={shown}")
+            v2_entry = v2.get(name)
+            problem = _v3_price_issue(name, header, lines,
+                                      v2_entry.get("count") if isinstance(v2_entry, dict) else None)
+            if problem:
+                issues.append(problem)
     # v2 が進んだのに v3 が止まっていないか（v2 の料金の最新の確認日時と、v3 を最後に公開した時刻を比べる）
-    try:
-        v2 = json.loads((dist / "manifest.json").read_text(encoding="utf-8")).get("files", {})
-    except (OSError, ValueError, AttributeError):
-        v2 = {}
     v2_latest = max((entry.get("checked_at") for name, entry in v2.items()
                      if name in REFRESHED and isinstance(entry, dict) and _int(entry.get("checked_at"))
                      and entry["checked_at"] <= now + 3600), default=0)

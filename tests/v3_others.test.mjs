@@ -35,7 +35,7 @@ function written(name, rows) {
   const dir = mkdtempSync(join(tmpdir(), 'v3others-'));
   try {
     const path = join(dir, `${name}.jsonl`);
-    L.writeLines(path, name, rows);
+    L.writeLines(path, name, rows, { strict: true }); // 置き換えずに、検査に通らなければ例外
     return L.readLines(path, { name }).rows;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -147,6 +147,58 @@ test('告知: 営業時間の変更は料金の期間にせず hours に分け�
   assert.deepEqual(a.periods.map(({ from, to }) => [from, to]), [['2026-12-01', '2027-01-08']], '重なる 2 つは 1 つ');
   assert.deepEqual(a.hours.map(({ from, to }) => [from, to]), [['2026-12-19', '2027-01-03']]);
   assert.equal(a.notices.length, 3);
+});
+
+test('CONVC-07: 料金・営業時間の語の無い日付つきの文も、その期間を "?" にする。日付の無い「休止」「対象外」は notice_unclear', () => {
+  const ctx = { today: TODAY, captured: '2026-11-29' };
+  const cases = [
+    ['2026年12月24日(木)はフリータイムのご利用はできません。', [['2026-12-24', '2026-12-24']]],
+    ['2026年12月24日(木)～2026年12月25日(金)はウタ学割引の対象外となります。', [['2026-12-24', '2026-12-25']]],
+  ];
+  for (const [text, periods] of cases) {
+    const a = MB.analyzeNotices([text], ctx);
+    assert.equal(a.reason, null, text);
+    assert.deepEqual(a.periods.map(({ from, to }) => [from, to]), periods, text);
+    assert.ok(a.covered.has(text.normalize('NFKC').replace(/。$/, '')), '読み取った文は v2 に渡さない');
+  }
+  for (const text of ['当面の間フリータイムを休止いたします。', 'ウタ学割引は対象外となります。']) {
+    const a = MB.analyzeNotices([text], ctx);
+    assert.equal(a.reason, 'notice_unclear', text);
+  }
+  // 期間の中で取った表は、料金の告知と同じく period_no_table
+  assert.equal(MB.analyzeNotices(['2026年11月28日(土)～2026年12月5日(土)はフリータイムを休止します'], ctx).reason, 'period_no_table');
+  // 日付の無い、プランを止めない注意書きは今までどおり注記
+  assert.equal(MB.analyzeNotices(['※混雑時、フリータイムのご利用は制限させていただく場合がございます。'], ctx).reason, null);
+});
+
+test('CONVC-11: 昨日に終わった期間は残す（最後の日の夜の続き）。一昨日より前に終わった期間は捨てる', () => {
+  const text = ['2026年11月20日(金)～2026年11月29日(日)まで、一部料金を変更させていただきます。'];
+  const a = MB.analyzeNotices(text, { today: TODAY, captured: '2026-11-15' });
+  assert.deepEqual(a.periods.map(({ from, to }) => [from, to]), [['2026-11-20', '2026-11-29']]);
+  assert.deepEqual(MB.analyzeNotices(text, { today: '2026-12-01', captured: '2026-11-15' }).periods, []);
+  // JOYSOUND の日付つきの告知も同じ
+  const base = copy(jsShops['js-joysound-kanayama']);
+  base.checked_at = jst('2026-11-15T12:00');
+  const shop = { ...base, notices: [{ from: jst('2026-11-20T00:00'), until: jst('2026-11-30T06:00'), text: '特別料金を実施します' }] };
+  assert.deepEqual(JS.joysoundRow('a', shop, { today: TODAY }).schedule.regular.periods.map((p) => [p.from, p.to, p.table]),
+    [['2026-11-20', '2026-11-29', '?']]);
+  assert.deepEqual(JS.joysoundRow('a', shop, { today: '2026-12-01' }).schedule.regular.periods, []);
+});
+
+test('CONVC-12: 「X まで」だけの営業時間の変更は、取った日から X まで hours.overrides（時間は "?"）。変換する日に依らない', () => {
+  const sentence = '2026年12月31日(木)まで営業時間を短縮いたします。';
+  const a = MB.analyzeNotices([sentence], { today: TODAY, captured: '2026-11-29' });
+  assert.equal(a.reason, null);
+  assert.deepEqual(a.hours.map(({ from, to }) => [from, to]), [['2026-11-29', '2026-12-31']]);
+  assert.deepEqual(a.notes, []);
+  const shop = copy(uhShops['uh-1']); // 取った日は 2026-11-26
+  shop.notices = [sentence];
+  const row = UH.utahiroRow('uh-1', shop, { today: TODAY });
+  assert.deepEqual(row.hours.overrides.map(({ from, to, hours }) => [from, to, hours]), [['2026-11-26', '2026-12-31', '?']]);
+  assert.deepEqual(row.schedule.regular.periods, [], '営業時間の変更は料金の期間ではない');
+  assert.deepEqual(UH.utahiroRow('uh-1', shop, { today: '2026-12-02' }).hours.overrides, row.hours.overrides);
+  // X が昨日より前なら、もう効かない
+  assert.equal(UH.utahiroRow('uh-1', shop, { today: '2027-01-02' }).hours.overrides, undefined);
 });
 
 // ---- v2 を変えない ----
@@ -322,7 +374,7 @@ test('メガビッグ: 1 名様の文があれば、1 名様の表を別に作�
   assert.deepEqual(regular.rows.find((r) => r.label === '土日祝').prices, [240, 330, 330, 330, 400]);
   assert.deepEqual(solo.rows.find((r) => r.label === '土日祝').prices, [340, 430, 430, 430, 500]);
   assert.deepEqual(solo.rows.find((r) => r.label === '平日').prices, regular.rows.find((r) => r.label === '平日').prices);
-  L.writeLines(join(mkdtempSync(join(tmpdir(), 'v3others-')), 'megabig.jsonl'), 'megabig', [row]);
+  L.writeLines(join(mkdtempSync(join(tmpdir(), 'v3others-')), 'megabig.jsonl'), 'megabig', [row], { strict: true });
 });
 
 // ---- 歌広場 ----
@@ -432,6 +484,55 @@ test('歌広場: 今日・12/15・1/10 に金額を出せる店（見本）', ()
   assert.equal(count('2026-11-30'), priced);
   assert.equal(count('2026-12-15'), 0, '見本はどの店も 12/15 が料金変更の期間の中');
   assert.equal(count('2027-01-10'), priced);
+});
+
+test('CONVC-01: 歌広場: ほかの店の料金の告知の期間を、その告知を見る前に確かめた店にも "?" で当てる（v2 の notice-other-shop）', () => {
+  const a = copy(uhShops['uh-1']); // 告知あり（2026-12-04～2027-01-08）
+  a.checked_at = jst('2026-11-29T12:00');
+  const b = copy(uhShops['uh-1']); // 告知の出る前に取った記録（3 日に 1 回の取得）
+  b.notices = [];
+  b.checked_at = jst('2026-11-27T12:00');
+  const c = copy(b); // 告知を見た後に確かめて、告知が無い店
+  c.checked_at = jst('2026-11-30T09:00');
+  const rows = byId(written('utahiro', UH.utahiroRows({ a, b, c }, { today: TODAY })));
+  assert.deepEqual(rows.b.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]),
+    [['2026-12-04', '2027-01-08', '?', 'period_unknown']]);
+  assert.ok(rows.b.notes.some((note) => note.includes('ほかの店に料金の変更の告知')));
+  assert.equal(quotable(rows.b, '2026-12-15', { today: TODAY, lastSeen: '2026-11-27' }), false, '特別期間に通常の表を出さない');
+  assert.ok(quotable(rows.b, '2026-11-30', { today: TODAY, lastSeen: '2026-11-27' }), '期間の外は通常の表');
+  assert.deepEqual(rows.c.schedule.regular.periods, []);
+  assert.deepEqual(rows.a.schedule.regular.periods.map((p) => [p.from, p.to]), [['2026-12-04', '2027-01-08']]);
+  // source/seen.json で告知の後に確かめていれば当てない
+  const seen = byId(UH.utahiroRows({ a, b }, { today: TODAY, seen: { b: jst('2026-11-30T09:00') } }));
+  assert.deepEqual(seen.b.schedule.regular.periods, []);
+  // 期間の中で取った、告知の無い記録は period_no_table
+  const late = copy(a);
+  late.checked_at = jst('2026-12-06T09:00');
+  const inside = copy(b);
+  inside.checked_at = jst('2026-12-05T09:00');
+  assert.equal(byId(UH.utahiroRows({ late, inside }, { today: '2026-12-07' })).inside.reason, 'period_no_table');
+  // 終わった期間（最後の日の翌日より前）は当てない
+  assert.deepEqual(byId(UH.utahiroRows({ a, b }, { today: '2027-01-10' })).b.schedule.regular.periods, []);
+});
+
+test('CONVC-07: 歌広場は知らない形の告知の文があれば notice_unclear（v2 の noticePeriods と同じ守り）。日付つきのプランの告知は期間 "?"', () => {
+  const shop = copy(uhShops['uh-1']);
+  shop.notices = ['新しいサービスを始めました。'];
+  assert.equal(UH.utahiroRow('uh-1', shop, { today: TODAY }).reason, 'notice_unclear');
+  // メガビッグ（strict でない）は読み飛ばす
+  assert.equal(MB.analyzeNotices(shop.notices, { today: TODAY, captured: '2026-11-26' }).reason, null);
+  // 案内の文（詳しくは店舗まで…）は知らない形に数えない
+  shop.notices = ['・2026年12月4日(金)～2027年1月8日(金)まで、一部料金を変更させていただきます。詳しくは店舗まで直接お問い合わせをお願いいたします。'];
+  assert.equal(UH.utahiroRow('uh-1', shop, { today: TODAY }).status, 'priced');
+  for (const text of ['2026年12月24日(木)はフリータイムのご利用はできません。', '2026年12月24日(木)～2026年12月25日(金)はウタ学割引の対象外となります。']) {
+    shop.notices = [text];
+    const row = UH.utahiroRow('uh-1', shop, { today: TODAY });
+    assert.equal(row.status, 'priced', text);
+    assert.equal(row.schedule.regular.periods[0].from, '2026-12-24', text);
+    assert.equal(row.schedule.regular.periods[0].table, '?', text);
+  }
+  shop.notices = ['当面の間フリータイムを休止いたします。'];
+  assert.equal(UH.utahiroRow('uh-1', shop, { today: TODAY }).reason, 'notice_unclear');
 });
 
 // ---- JOYSOUND ----

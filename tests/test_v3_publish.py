@@ -235,6 +235,57 @@ class NamesTest(PublishTestCase):
         result = self.fx.publish(NOW + 60 + DAY)
         self.assertEqual(result.deleted, [f"f/kan.{NOW}.jsonl.xz"])
 
+    def test_converter_failure_keeps_previous_entry(self):
+        # IINTENT-03: 変換が落ちた名前（convert.json の failed）は、検査に落ちたときと同じく前回の項目を残す
+        self.fx.publish()
+        old = self.fx.manifest()["files"]["kan"]
+        (self.fx.build / "kan.jsonl").unlink()
+        self.fx.write_json("build/v3/convert.json", {"today": "2026-12-03", "ok": True, "built": {},
+                                                    "failed": {"kan": "変換が終了コード 1 で止まりました"}})
+        result = self.fx.publish(NOW + 3 * DAY)
+        manifest = self.assertPublished(result)
+        self.assertEqual(manifest["files"]["kan"], old)
+        self.assertEqual((result.kept, result.dropped), (["kan"], []))
+        self.assertTrue(any(m.startswith("kan: 変換に失敗しました") for m in result.errors), result.errors)
+        # 残し続けている日数も知らせる（前回の確認日時から）
+        self.assertTrue(any("前回の項目" in m and "日前に確かめた" in m for m in result.errors), result.errors)
+        result = self.fx.publish(NOW + 3 * DAY + 60 + DAY)
+        self.assertEqual(result.deleted, [], "残した項目のファイルは片付けない")
+
+    def test_converter_failure_without_previous_is_not_listed(self):
+        (self.fx.build / "kan.jsonl").unlink()
+        self.fx.write_json("build/v3/convert.json", {"failed": {"kan": "x"}})
+        result = self.fx.publish()
+        manifest = self.assertPublished(result)
+        self.assertNotIn("kan", manifest["files"])
+        self.assertTrue(any(m.startswith("kan: 変換に失敗しました") for m in result.errors), result.errors)
+
+    def test_held_name_keeps_previous_entry(self):
+        # PIPE-04: validate_data --stage v3 --repair が hold.json に書いた名前は、本体が検査に通っても前回の項目を残す
+        self.fx.publish()
+        old = self.fx.manifest()["files"]["maneki"]
+        header, rows = read_lines(self.fx.build / "maneki.jsonl")
+        rows[0]["fees"][0]["text"] = "一律価格（変更）"
+        write_lines(self.fx.build / "maneki.jsonl", header, rows)
+        self.fx.write_json("build/v3/hold.json", {"maneki": "行の数が急に減りました（40 → 1）"})
+        result = self.fx.publish(NOW + 60)
+        manifest = self.assertPublished(result)
+        self.assertEqual(manifest["files"]["maneki"], old)
+        self.assertEqual(result.kept, ["maneki"])
+        self.assertTrue(any("maneki: 行の数が急に減りました" in m for m in result.errors), result.errors)
+        # hold.json が無ければ（validate が残すと決めていなければ）新しい本体を配る
+        (self.fx.build / "hold.json").unlink()
+        result = self.fx.publish(NOW + 120)
+        self.assertNotEqual(self.assertPublished(result)["files"]["maneki"]["sha256"], old["sha256"])
+
+    def test_unreadable_hold_file_stops_without_writing(self):
+        self.fx.publish()
+        before = self.fx.snapshot()
+        (self.fx.build / "hold.json").write_text("{", encoding="utf-8")
+        result = self.fx.publish(NOW + 60)
+        self.assertEqual(result.code, 1)
+        self.assertEqual(self.fx.snapshot(), before)
+
     def test_empty_body_is_not_listed(self):
         write_lines(self.fx.build / "maneki.jsonl", v3.header_for("maneki"), [])
         result = self.fx.publish()

@@ -57,7 +57,7 @@ function readNotices(notices, { today, captured }) {
     out.notices.push({ text: cut(text || '期間の告知', 2000), from, to });
     if (capNum === null || (capNum >= fromNum && capNum <= toNum)) set('period_no_table', text); // 告知が出ているときに取った表
     else if (capNum > toNum) continue; // 告知の期間が終わった後に取った表
-    else if (toNum >= todayNum) out.periods.push({ from, to, label: cut(text || '期間の告知', 80) });
+    else if (toNum >= todayNum - 1) out.periods.push({ from, to, label: cut(text || '期間の告知', 80) }); // 最後の日の翌日（前日の夜の続き）まで残す
   }
   const analysis = analyzeNotices(undated, { today, captured });
   out.notes.push(...analysis.notes);

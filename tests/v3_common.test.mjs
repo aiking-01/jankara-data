@@ -1,4 +1,7 @@
 // scripts/v3/common.mjs と data/v3/policies.json の試験。通信しない。今日の日付は引数で渡す（今日に頼らない）。
+// 動きの試験は固定の写し tests/fixtures/v3/policies_fixed.json（2026-11-30 の policies.json）で行う。
+// 実ファイル data/v3/policies.json は「自分の検査に通る」「作った common が schema・lib の検査に通る」「POLICIES.md と食い違わない」だけを確かめ、
+// 年・期限・規則の値には縛らない（POLICIES.md の保守で毎日の公開の前の試験が落ちないように。SPEC-03）。
 // 実行: node --test tests/v3_common.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -14,10 +17,12 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const COMMON = join(ROOT, 'scripts', 'v3', 'common.mjs');
 const LIB = join(ROOT, 'scripts', 'v3', 'lib.mjs');
 const POLICIES_MD = join(ROOT, 'scripts', 'v3', 'POLICIES.md');
+const FIXED = join(ROOT, 'tests', 'fixtures', 'v3', 'policies_fixed.json');
 const WEEK = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 const TODAY = '2026-11-30';
 
-const policies = () => structuredClone(C.loadPolicies());
+const policies = () => structuredClone(C.loadPolicies(FIXED)); // 固定の写し
+const realPolicies = () => structuredClone(C.loadPolicies()); // 実ファイル
 const mmdd = (list) => list.map((date) => date.slice(5)).join(' ');
 
 // ---- 祝日: 内閣府の一覧（2024〜2028 年）との一致 ----
@@ -125,13 +130,13 @@ test('祝日の月曜は祝日・祝日の前日は祝前日として lib の da
 
 // ---- common の組み立て ----
 
-test('policies.json から作った common が lib の検査に通り、行の id が決まっている', () => {
+test('policies から作った common が lib の検査に通り、行の id が決まっている（固定の写し）', () => {
   const { rows, warnings } = C.buildCommonRows(policies(), { today: TODAY });
   assert.deepEqual(warnings, []);
   const dir = mkdtempSync(join(tmpdir(), 'v3common-'));
   try {
     const out = join(dir, 'common.jsonl');
-    const written = C.buildCommon({ out, today: TODAY });
+    const written = C.buildCommon({ policiesPath: FIXED, out, today: TODAY });
     assert.equal(written.count, rows.length);
     const { errors, header, rows: read } = L.checkLines(readFileSync(out, 'utf8'), { name: 'common' });
     assert.deepEqual(errors, []);
@@ -184,7 +189,8 @@ test('根拠の期限を過ぎた規則は unknown にして警告する。期�
   assert.ok(after.warnings.some((w) => w.includes('chain/kan') && w.includes('solo') && w.includes(rule.expires)));
   const on = C.buildCommonRows(p, { today: rule.expires }); // 期限の当日はまだ有効
   assert.equal(on.rows.find((row) => row.id === 'chain/kan').rules.solo.v, 'same');
-  assert.deepEqual(on.warnings, []);
+  assert.ok(!on.warnings.some((w) => w.includes('unknown にしました')), on.warnings.join('\n'));
+  assert.ok(on.warnings.some((w) => w.includes('chain/kan') && w.includes('solo') && w.includes('あと 0 日')), '当日は切れる前の警告');
 });
 
 test('祝日の一覧の照合期限を過ぎたら警告する。今年が一覧に無ければ作らない', () => {
@@ -203,12 +209,12 @@ test('--strict は警告があると書かない', () => {
   const dir = mkdtempSync(join(tmpdir(), 'v3common-'));
   try {
     const out = join(dir, 'common.jsonl');
-    assert.throws(() => C.buildCommon({ out, today: '2027-07-01', strict: true }), /警告があるので書きません/);
+    assert.throws(() => C.buildCommon({ policiesPath: FIXED, out, today: '2027-07-01', strict: true }), /警告があるので書きません/);
     assert.throws(() => readFileSync(out), /ENOENT/);
-    const run = spawnSync(process.execPath, [COMMON, '--today', '2027-07-01', '--out', out], { encoding: 'utf8' });
+    const run = spawnSync(process.execPath, [COMMON, '--policies', FIXED, '--today', '2027-07-01', '--out', out], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /::warning::/);
-    const bad = spawnSync(process.execPath, [COMMON, '--today', '2029-01-02', '--out', out], { encoding: 'utf8' });
+    const bad = spawnSync(process.execPath, [COMMON, '--policies', FIXED, '--today', '2029-01-02', '--out', out], { encoding: 'utf8' });
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /::error::/);
   } finally {
@@ -218,9 +224,9 @@ test('--strict は警告があると書かない', () => {
 
 // ---- policies.json の検査 ----
 
-test('policies.json が自分の検査に通る。全チェーンに 7 つの規則がある', () => {
-  assert.deepEqual(C.policyErrors(policies()), []);
-  for (const [name, chain] of Object.entries(policies().chains)) {
+test('実ファイル: policies.json が自分の検査に通る。全チェーンに 7 つの規則がある', () => {
+  assert.deepEqual(C.policyErrors(realPolicies()), []);
+  for (const [name, chain] of Object.entries(realPolicies().chains)) {
     for (const key of C.RULE_KEYS) assert.ok(Object.hasOwn(chain.rules, key), `${name}.${key}`);
   }
 });
@@ -253,7 +259,44 @@ test('規則の値が schema・lib の検査に通らなければ common を作�
   }, /置き換えません/);
 });
 
-// ---- 規則の中身（06 §2: 照合済みは根拠つきで confirmed、推測は unknown） ----
+// ---- 実ファイルから作った common（年・期限・規則の値には縛らない） ----
+
+test('実ファイル: policies.json から作った common が schema・lib の検査とコマンドの check に通る（祝日の年のどの日でも）', () => {
+  const p = realPolicies();
+  const dir = mkdtempSync(join(tmpdir(), 'v3common-'));
+  try {
+    // 年の初め・終わりの日。期限を過ぎた規則は unknown になるが、それでも検査に通る
+    for (const today of [`${p.holidays.years[0]}-01-01`, `${p.holidays.years.at(-1)}-12-31`]) {
+      const out = join(dir, 'common.jsonl');
+      const { rows } = C.buildCommonRows(p, { today });
+      for (const row of rows) assert.deepEqual(L.validateCommonLine(row), [], `${today} ${row.id}`);
+      C.buildCommon({ out, today });
+      const { errors, rows: read } = L.checkLines(readFileSync(out, 'utf8'), { name: 'common' });
+      assert.deepEqual(errors, [], today);
+      const ids = read.map((row) => row.id);
+      for (const id of ['settings', 'seasons', ...p.holidays.years.map((year) => `holidays/${year}`), ...Object.keys(p.chains).map((name) => `chain/${name}`)]) {
+        assert.ok(ids.includes(id), `${today}: ${id}`);
+      }
+      const check = spawnSync(process.execPath, [LIB, 'check', out], { encoding: 'utf8' });
+      assert.equal(check.status, 0, check.stdout + check.stderr);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('実ファイル: 確定の規則はすべて、根拠・出どころ・確かめた日・期限を持つ', () => {
+  for (const [name, chain] of Object.entries(realPolicies().chains)) {
+    for (const [key, rule] of Object.entries(chain.rules)) {
+      if (rule === 'unknown') continue;
+      assert.ok(rule.basis.length > 20 && rule.src && L.isDate(rule.checked) && L.isDate(rule.expires), `${name}.${key}`);
+      assert.ok(rule.checked < rule.expires, `${name}.${key}`);
+    }
+  }
+});
+
+// ---- 規則の中身（06 §2: 照合済みは根拠つきで confirmed、推測は unknown）。2026-11-30 の固定の写しで、
+// 決めた値と、その値でのコードの動き（pickRows・order_min_yen の形）を確かめる。実ファイルの値は縛らない ----
 
 const rulesOf = (name) => policies().chains[name].rules;
 const isConfirmed = (rule) => rule !== 'unknown';
@@ -348,24 +391,51 @@ test('優先 [["hol"], 曜日] と [["pre_hol"], ["hol"], 曜日] の宣言で�
 
 // ---- 文書との食い違い ----
 
-test('POLICIES.md が policies.json の全チェーンと全規則に触れている', () => {
+test('実ファイル: POLICIES.md が policies.json の全チェーンと全規則に触れている', () => {
   const md = readFileSync(POLICIES_MD, 'utf8');
-  for (const [name, chain] of Object.entries(policies().chains)) {
+  for (const [name, chain] of Object.entries(realPolicies().chains)) {
     assert.ok(md.includes(chain.label), `${chain.label}（${name}）が POLICIES.md に無い`);
   }
   for (const key of [...C.RULE_KEYS, 'expires', '公式で確かめること']) assert.ok(md.includes(key), `${key} が POLICIES.md に無い`);
 });
 
-test('policies.json の JSON を書き直さずに読める（BOM・コメント無し）', () => {
+test('実ファイル: policies.json の JSON を書き直さずに読める（BOM・コメント無し）', () => {
   const text = readFileSync(join(ROOT, 'data', 'v3', 'policies.json'), 'utf8');
   assert.ok(!text.startsWith('﻿'));
   assert.doesNotThrow(() => JSON.parse(text));
   const dir = mkdtempSync(join(tmpdir(), 'v3common-'));
   try {
     const bad = join(dir, 'bad.json');
-    writeFileSync(bad, text.replace('"horizon_days": 60', '"horizon_days": "60"'));
+    const broken = JSON.parse(text);
+    broken.settings.horizon_days = String(broken.settings.horizon_days); // 今の値に依らない
+    writeFileSync(bad, JSON.stringify(broken));
     assert.throws(() => C.loadPolicies(bad), /horizon_days/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- レビューの指摘（SPEC-04・IFAIL-04） ----
+
+test('horizon_days（任意の規則）も期限を過ぎたら unknown として common の検査に通る', () => {
+  const p = policies();
+  p.chains.kan.rules.horizon_days = { v: 30, basis: '公式の告知が 30 日先まで出ると確かめた（試験用）', src: 's', checked: '2026-11-30', expires: '2027-05-31' };
+  const before = C.buildCommonRows(p, { today: '2027-05-31' }).rows.find((row) => row.id === 'chain/kan');
+  assert.equal(before.rules.horizon_days.v, 30);
+  assert.deepEqual(L.validateCommonLine(before), []);
+  const after = C.buildCommonRows(p, { today: '2027-06-01' }).rows.find((row) => row.id === 'chain/kan');
+  assert.equal(after.rules.horizon_days, 'unknown');
+  assert.deepEqual(L.validateCommonLine(after), []);
+});
+
+test('IFAIL-04: 規則の根拠の期限・祝日の照合期限が 30 日以内に来るときは、切れる前に警告する（出力は変えない）', () => {
+  const p = policies();
+  const expires = p.chains.kan.rules.solo.expires;
+  const near = C.buildCommonRows(p, { today: L.addDays(expires, -30) });
+  assert.ok(near.warnings.some((w) => w.includes('chain/kan') && w.includes('solo') && w.includes(expires) && w.includes('30 日')), near.warnings.join('\n'));
+  const far = C.buildCommonRows(p, { today: L.addDays(expires, -31) });
+  assert.deepEqual(near.rows, far.rows, '出力は期限の内側で変わらない');
+  assert.ok(!far.warnings.some((w) => w.includes('chain/kan') && w.includes('solo')));
+  const holidaySoon = C.buildCommonRows(p, { today: L.addDays(p.holidays.expires, -10) });
+  assert.ok(holidaySoon.warnings.some((w) => w.includes('祝日の一覧') && w.includes(p.holidays.expires) && w.includes('10 日')), holidaySoon.warnings.join('\n'));
 });

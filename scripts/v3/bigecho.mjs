@@ -124,6 +124,35 @@ export function expandDayLists(text) {
   return out + src.slice(at);
 }
 
+// 始まりの日付・「～」・終わりの日付が別の行に分かれた告知（「2026年11月27日（金）\n～\n2027年1月3日（日）」）を 1 行にする。
+// 文は改行で分けるので、そのままでは日付が 2 つの単日になり、取った日より前の始まりが捨てられて期間が最後の 1 日だけになる（ILIFE-01）。
+// つなぐのは、前の行が日付で終わり、次の行が日付で始まるときだけ（「～ お知らせ ～」のような飾りの行はつながない）
+const SEP_ONLY = /^(?:[~〜\-‐–—ー]|から)$/;
+const ENDS_WITH_DATE = /(?:\d{1,2}日|\d{1,2}月|\d{1,2}[/.]\d{1,2})(?:\([^)]{1,6}\))?$/;
+const STARTS_WITH_DATE = /^(?:令和|20\d{2}[年/.\-]|\d{1,2}[/.月]\d)/;
+export function joinDateLines(paragraph) {
+  const lines = String(paragraph ?? '').split('\n');
+  const flat = (line) => B.norm(line ?? '');
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const prev = out.length ? flat(out.at(-1)) : '';
+    const cur = flat(lines[i]);
+    if (prev && SEP_ONLY.test(cur) && ENDS_WITH_DATE.test(prev) && STARTS_WITH_DATE.test(flat(lines[i + 1]))) {
+      out[out.length - 1] += `${cur}${lines[i + 1]}`;
+      i += 1;
+      continue;
+    }
+    const sepAtEnd = /[~〜]$/.test(prev) && ENDS_WITH_DATE.test(prev.slice(0, -1)) && STARTS_WITH_DATE.test(cur);
+    const sepAtStart = ENDS_WITH_DATE.test(prev) && /^[~〜]/.test(cur) && STARTS_WITH_DATE.test(cur.slice(1));
+    if (prev && (sepAtEnd || sepAtStart)) {
+      out[out.length - 1] += lines[i];
+      continue;
+    }
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
 // 店ページ全体から、告知の期間を集める。告知の探し方は v2 の specialPeriod と同じ（同じ語・同じ文の分け方）で、
 // 「今日から先にあるか」で選ばずにすべて集める。
 // 返す値: { items: [{ from, to, text, tense, kind }], undatable: [text] }。undatable は日付を決められなかった告知の文
@@ -145,7 +174,7 @@ export function collectAnnouncements(shop, refDay) {
     seen.add(key);
     items.push({ from: iv[0], to: iv[1], text: sentence, tense, kind: item.kind });
   };
-  const paragraphs = [notice, ...priceNotes, ...sections.map(B.sectionParagraph)];
+  const paragraphs = [notice, ...priceNotes, ...sections.map(B.sectionParagraph)].map(joinDateLines);
   const posted = 1 + priceNotes.length;
   for (const [index, paragraph] of paragraphs.entries()) {
     const sentences = B.sentencesOf(paragraph).map(expandDayLists);
@@ -252,21 +281,24 @@ const windowOf = (text) => {
 
 const edgeKey = (edge) => (edge === 'OPEN' ? -1 : edge === 'CLOSE' ? 9999 : Number(edge.slice(0, 2)) * 60 + Number(edge.slice(3)));
 
-// v2 のプランの days のうち、一部の曜日だけの表の残りを表す空の「平日」の行（v2 の buildPlans が足す。普通の行は金額を持つ）
-const fillerFlags = (days) => days.map((row) => row.day === '平日' && Object.keys(row.prices).length === 0);
+// v2 のプランの days のうち、一部の曜日だけの表の残りを表す空の「平日」の行（v2 の buildPlans が足す。普通の行は金額を持つ）。
+// 公式の列から来た行は columnDays を持つ（誤記で金額を空にした列は、提供なしではない）
+const fillerFlags = (days) => days.map((row) => row.day === '平日' && !row.columnDays && Object.keys(row.prices).length === 0);
 
 // v2 のプランの days → v3 の rows。fillerNull: 残りの行を null（提供なし）にする。それ以外の空の行（祝日の行など）は "?"
 function rowsOf(days, customers, fillerNull, fillers = fillerFlags(days)) {
   const paired = days.length > 1;
   const rows = [];
   days.forEach((row, index) => {
-    const parsed = labelToDays(row.day, { paired });
-    if (!parsed) throw new Unreadable(`day-label:${row.day}`);
+    // v2 が「平日」と名づけた列は、公式の列の曜日（祝前・祝を含む。columnDays）で書く（ILIFE-02）
+    const label = row.columnDays ?? row.day;
+    const parsed = labelToDays(label, { paired });
+    if (!parsed) throw new Unreadable(`day-label:${label}`);
     const empty = Object.keys(row.prices).length === 0;
     let prices;
     if (empty) prices = customers.map(() => (fillerNull && paired && fillers[index] ? null : '?'));
     else prices = pricesArray(row.prices, customers);
-    rows.push({ label: row.day, days: parsed, prices });
+    rows.push({ label, days: parsed, prices });
   });
   return rows;
 }
@@ -361,9 +393,10 @@ export function tableFromV2(v2tables) {
   return { customers: all, bands: windows, plans };
 }
 
-// 通常の表をもとに、1 名様の表を作る。1 名様の欄に載るプラン（名前と時間帯が同じ）だけを置き換え、ほかは通常の表を写す
-// （schema の solo: overlay。公式で確かめること）。1 名様の料金は会員の欄だけなので、置き換えたプランの区分は会員だけ
-export function soloTableFromV2(v2regular, v2solo) {
+// 通常の表をもとに、1 名様の表を作る。1 名様の欄に載るプラン（名前と時間帯が同じ）は 1 名様の金額にする。1 名様の料金は会員の欄だけなので、区分は会員だけ。
+// 1 名様の欄に載らないプランは、チェーンの solo の規則が unknown（policies.json）なので金額を "?" にする（CONVA-03）。
+// 一部の曜日だけの表の残り（提供なし）は null のまま。overlay: true（公式で solo: overlay と確かめたときだけ）なら通常の表を写す
+export function soloTableFromV2(v2regular, v2solo, { overlay = false } = {}) {
   const key = (table, plan) => `${table.band}|${plan.name}|${plan.hours}|${plan.drink ?? ''}`;
   const soloByKey = new Map();
   for (const table of v2solo) for (const plan of table.plans) soloByKey.set(key(table, plan), plan);
@@ -372,7 +405,12 @@ export function soloTableFromV2(v2regular, v2solo) {
     ...table,
     plans: table.plans.map((plan) => {
       const solo = soloByKey.get(key(table, plan));
-      if (!solo) return plan;
+      if (!solo && overlay) return plan;
+      if (!solo) {
+        const filler = fillerFlags(plan.days);
+        const days = plan.days.map((row, index) => ({ ...row, prices: filler[index] ? {} : { 会員: '?' } }));
+        return { ...plan, days, student_drink: '', senior_drink: '', filler };
+      }
       replaced += 1;
       return { ...plan, days: solo.days, student_drink: '', senior_drink: '', filler: fillerFlags(plan.days) };
     }),
@@ -406,7 +444,7 @@ function droppedFixed(shop) {
     else if (['day-hours', 'last-entry', 'table', 'solo-note', 'price-range', 'tax-excluded'].includes(read.reason)) failed += 1;
   }
   const groups = new Set(columns.map((column) => `${column.name}|${column.hours}|${column.lastEntry}|${column.drinks.drink}`));
-  const built = B.buildFixed(columns, { keepAmbiguous: true }).plans.length;
+  const built = B.buildFixed(columns, { keepAmbiguous: true, explicitDays: true }).plans.length;
   return failed + (groups.size - built);
 }
 
@@ -433,7 +471,7 @@ export function convertShop(id, shop, { today }) {
   const noticeField = notices.length ? { notices } : {};
   let base;
   try {
-    base = B.convertBigEcho(shop.sections, shop.hours, { notice: shop.notice, priceNotes: shop.price_notes, today, periodCheck: false, keepAmbiguous: true });
+    base = B.convertBigEcho(shop.sections, shop.hours, { notice: shop.notice, priceNotes: shop.price_notes, today, periodCheck: false, keepAmbiguous: true, explicitDays: true });
   } catch (error) {
     return unknownRow(id, 'conversion_error', error.message, noticeField);
   }

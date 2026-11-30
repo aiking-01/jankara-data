@@ -56,7 +56,12 @@ export function parseNoticeSentence(sentence) {
     const m1 = Number(m[1]);
     const d1 = Number(m[2]);
     const hasEnd = m[4] !== undefined;
-    items.push({ type: 'range', m1, d1, m2: hasEnd ? Number(m[3] ?? m[1]) : m1, d2: hasEnd ? Number(m[4]) : d1 });
+    const d2 = hasEnd ? Number(m[4]) : d1;
+    // 終わりの月を省いた範囲は、日が戻れば翌月（「12月28日～4日」は 1 月 4 日まで。CONVA-05）
+    let m2 = m1;
+    if (m[3] !== undefined) m2 = Number(m[3]);
+    else if (d2 < d1) m2 = (m1 % 12) + 1;
+    items.push({ type: 'range', m1, d1, m2, d2 });
   }
   if (!items.length) return null;
   return { name: match[2], items };
@@ -107,11 +112,26 @@ export function resolveNotice(parsed, today) {
   return { dates, from: dates[0], to: dates.at(-1) };
 }
 
+// update_prices.py の RESUME_SENTENCE と同じ（「※1月4日以降は通常料金です。」。期間を作らない）
+const RESUME_SENTENCE = /\d{1,2}月\d{1,2}日.*通常料金/;
+
 // 店の告知の文 → {days: Map(日付 → 料金の名前), notices: [{text, from, to}]}。告知が無ければ null。
-// 告知の語（alerts）があるのに文が無い・読めない店は period_undatable
+// 期間として読む文: 告知の語（ALERT_WORDS）か「料金」を含む文（語に無い名前の特別料金も読む。CONVA-06）。
+// period_undatable にする店: 告知を読めていない（alert_texts が配列でない。料金の欄が無いなど。M1SILENT-02）、
+// 告知の語（alerts）があるのに文が無い、期間の文を読めない、文が読点で切れた断片（タグで切れた文の後ろだけを読まない。CONVA-01）
 export function readSeasons(shop, today) {
   const alerts = shop.alerts ?? [];
-  const sentences = (shop.alert_texts ?? []).filter((sentence) => ALERT_WORDS.test(norm(sentence)));
+  if (!Array.isArray(shop.alert_texts)) {
+    throw new Problem('period_undatable', '告知の文が残っていない（料金の欄の告知を読めていない記録）');
+  }
+  const sentences = [];
+  for (const sentence of shop.alert_texts) {
+    const text = compact(sentence);
+    if (!text) continue;
+    if (/^[、，,]|[、，,]$/.test(text)) throw new Problem('period_undatable', short(`告知の文が途中で切れている: ${sentence}`));
+    if (RESUME_SENTENCE.test(text) && !ALERT_WORDS.test(text)) continue;
+    if (ALERT_WORDS.test(text) || text.includes('料金')) sentences.push(sentence);
+  }
   if (!sentences.length) {
     if (alerts.length) throw new Problem('period_undatable', short(`告知の語 ${alerts.join('・')} があるが、告知の文が残っていない`));
     return null;
@@ -179,6 +199,8 @@ const orderCustomers = (labels) => {
 // 行: v2 の「平日」「土日祝」などを days にする。全区分が null の行は公式の「－」（提供なし）、
 // 一部だけ null の行は、読めないセルを "?" にする（元データは「－」と読めないを区別していない）
 function planRows(plan, customers) {
+  // 時間の欄だけあって金額の行が無いプラン（CONVA-07）は表にできない
+  if (!Array.isArray(plan.days) || !plan.days.length) throw new Problem('unreadable', short(`金額の行が無いプラン: ${plan.name}`));
   const rows = rowsFromV2(plan.days, customers, { nullAs: '?' });
   if (!rows) throw new Problem('unreadable', short(`曜日の表記を読めない: ${plan.days.map((day) => day.day).join('・')}`));
   plan.days.forEach((day, i) => {
@@ -342,18 +364,49 @@ export function buildTable(v2tables) {
 
 // ---- 営業時間 ----
 
-// 「11:00〜5:00」→ 全曜日 [開店, 閉店]。それ以外（24 時間営業・曜日ごとの表記）は文だけ残す（開店・閉店は分からない扱い）
+// 営業時間の表記 → {text, week?}。読める型（今のアプリの web/engine.js が読む範囲）:
+// - 「11:00〜5:00」「11:00〜翌5:00」→ 全曜日 [開店, 閉店]
+// - 「24時間営業」「24時間」→ 全曜日 [05:00, 29:00]（営業日の境から次の境まで。日をまたいでつながる）
+// - 「11:00〜5:00（土日祝10:00〜）」→ 括弧の外の曜日は [11:00, 29:00]、括弧の日（土・日・祝日など）は開店だけ替えた [10:00, 29:00]
+// それ以外（「金祝前…11:00〜終日」などの曜日ごとの表記）は文だけ残す（開店・閉店は分からない扱い）
+const RANGE = /^(\d{1,2}:\d{2})[~〜～ー−-]翌?(\d{1,2}:\d{2})$/;
+const RANGE_WITH_OPEN = /^(\d{1,2}:\d{2})[~〜～ー−-]翌?(\d{1,2}:\d{2})\(([月火水木金土日祝・、]+?)(\d{1,2}:\d{2})[~〜～ー−-]\)$/;
+const ALL_DAY = ['05:00', '29:00'];
+
+// 開店・閉店（分）→ [開店, 閉店] の時計。閉店は開店より後で 24 時間以内。表せなければ null
+function openClose(open, close) {
+  if (open === null || close === null) return null;
+  let end = close;
+  if (end <= open) end += 1440;
+  if (end - open > 1440 || end > 2880) return null;
+  return [minutesToClock(open), minutesToClock(end)];
+}
+
 export function parseHours(text) {
   const raw = String(text ?? '').trim();
   if (!raw) return null;
-  const m = /^(\d{1,2}:\d{2})[~〜～ー−-](\d{1,2}:\d{2})$/.exec(norm(raw).replace(/\s+/g, ''));
-  const open = m && parseClock(m[1]);
-  let close = m && parseClock(m[2]);
-  if (m && open !== null && close !== null) {
-    if (close <= open) close += 1440;
-    if (close - open <= 1440 && close <= 2880) {
-      const pair = [minutesToClock(open), minutesToClock(close)];
-      return { text: raw, week: Object.fromEntries(WEEK.map((day) => [day, [...pair]])) };
+  const t = compact(raw);
+  const weekOf = (pair) => Object.fromEntries(WEEK.map((day) => [day, [...pair]]));
+  if (/^24時間(?:営業)?$/.test(t)) return { text: raw, week: weekOf(ALL_DAY) };
+  const m = RANGE.exec(t);
+  if (m) {
+    const pair = openClose(parseClock(m[1]), parseClock(m[2]));
+    return pair ? { text: raw, week: weekOf(pair) } : { text: raw };
+  }
+  const w = RANGE_WITH_OPEN.exec(t);
+  const days = w && noteDays(w[3]);
+  if (w && days && days.length) {
+    const pair = openClose(parseClock(w[1]), parseClock(w[2]));
+    // 括弧の日は閉店が書かれていないので、括弧の外と同じ閉店（暦の時刻）にする。
+    // 括弧の外と日のまたぎ方が違う書き方（「11:00〜5:00（土日祝5:00〜）」など）は読まない
+    const close = parseClock(w[2]);
+    const open = parseClock(w[4]);
+    const crossing = close <= parseClock(w[1]);
+    const other = pair && open !== null && (crossing ? open > close : open < close) ? openClose(open, close) : null;
+    if (other) {
+      const week = weekOf(pair);
+      for (const day of days) week[day] = [...other];
+      return { text: raw, week };
     }
   }
   return { text: raw };
@@ -479,7 +532,8 @@ export function drinkOf(shop) {
   return { drink_bar: '?', order_requirements: unknownOrder() };
 }
 
-// 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ unreadable
+// 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ unreadable。
+// 想定外の例外（元データの形の崩れなど）は、その店だけ conversion_error にする（1 店のせいで必須の jankara 全体を落とさない。CONVA-07）
 export function convertShop(shop, { today }) {
   if (!isDate(today)) throw new RangeError(`today は YYYY-MM-DD です: ${today}`);
   if (shop.closed) return unknownRow(shop, 'closed');
@@ -487,8 +541,8 @@ export function convertShop(shop, { today }) {
   try {
     row = pricedRow(shop, today);
   } catch (error) {
-    if (!(error instanceof Problem)) throw error;
-    return unknownRow(shop, error.reason, error.detail);
+    if (error instanceof Problem) return unknownRow(shop, error.reason, error.detail);
+    return unknownRow(shop, 'conversion_error', `${error?.name ?? 'Error'}: ${error?.message ?? error}`);
   }
   const errors = validateRow(row, { name: 'jankara', idType: 'int' });
   if (errors.length) return unknownRow(shop, 'unreadable', `検査に通らない: ${errors[0]}`);

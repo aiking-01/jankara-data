@@ -5,11 +5,12 @@
 //   today は日本時間の今日（省略時は CONVERT_TODAY、無ければ現在）。すべての変換に同じ日を渡す。
 //
 // 決まり:
-// - 始めに build/v3/*.jsonl（と書きかけの *.tmp）を消す。publish_v3 は build/v3/*.jsonl を全部配るので、前の回の本体が
-//   今回作ったもののように配られないようにする。
+// - 始めに build/v3/*.jsonl（と書きかけの *.tmp、前の回の validate の記録 hold.json）を消す。publish_v3 は build/v3/*.jsonl
+//   を全部配るので、前の回の本体が今回作ったもののように配られないようにする。
 // - 変換は 1 つずつ別の node で動かす。1 つが例外で止まっても（終了コードが 0 でない・時間切れ・本体が無い・見出しが違う）、
-//   その名前だけ外してほかを作る（::warning::）。外した名前は build/v3 に無いので、publish_v3 が manifest から外す
-//   （端末から消える。誤った金額は出さない側に倒れる）。
+//   その名前だけ外してほかを作る（::warning::）。外した名前は convert.json の failed に書き、publish_v3 がその名前だけ
+//   前回の項目を残す（一時的な失敗で端末から消さない。前回が無ければ載せない）。端末から消えるのは、下の CONVERTERS から
+//   外した名前だけ。
 // - 終了コード: 0 は全部作れた。1 は必須の common・chains・jankara のどれかを作れない（publish_v3 は必須がそろわないと
 //   公開しない）。2 は必須はそろったが一部の名前を外した（公開は続けてよい。push_data.sh が v3=partial で知らせる）。
 // - 結果を build/v3/convert.json に書く（publish_v3 は *.jsonl しか読まない）。
@@ -24,7 +25,10 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = join(HERE, '..', '..');
 export const REQUIRED = Object.freeze(['common', 'chains', 'jankara']);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const TIMEOUT_MS = 10 * 60 * 1000;
+// 1 本の変換の時間の上限。ふつうは数秒で終わる。v3 の段全体にも push_data.sh が時間の上限を付ける
+const TIMEOUT_MS = 5 * 60 * 1000;
+// 前の回の validate_data.py --stage v3 --repair が書いた、前回の項目を残す名前（今回の検査が書き直す）
+const HOLD_FILE = 'hold.json';
 
 // 作る名前と変換。args は変換に渡す引数（today を受け取らない変換には渡さない）
 const withToday = (today) => ['--today', today];
@@ -86,7 +90,7 @@ function cleanBuild(outDir) {
   mkdirSync(outDir, { recursive: true });
   const removed = [];
   for (const file of readdirSync(outDir)) {
-    if (file.endsWith('.jsonl') || file.endsWith('.tmp')) {
+    if (file.endsWith('.jsonl') || file.endsWith('.tmp') || file === HOLD_FILE) {
       rmSync(join(outDir, file), { force: true });
       removed.push(file);
     }
@@ -128,7 +132,7 @@ export function convertV3({ root = ROOT, today = todayJst(), converters = CONVER
       log(annotation(required ? 'error' : 'warning',
         `${name}: ${problem}。今回は ${name} を作りません（${required
           ? '必須の名前なので v3 は公開しません'
-          : 'publish_v3 が manifest から外し、端末から消えます'}）`));
+          : 'publish_v3 が前回の項目を残します（前回が無ければ載せません）'}）`));
     } else {
       const lines = readFileSync(out, 'utf8').split('\n').filter(Boolean).length - 1;
       built[name] = { count: lines, ms: Date.now() - started };

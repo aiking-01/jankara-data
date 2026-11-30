@@ -11,7 +11,8 @@
 //
 // v3 で足したもの
 // 1. 「1ドリンク制 or ドリンクバー+¥N」を 2 つのコース（1ドリンク制 / ドリンクバー付き）にする。ドリンクバーの料金 N は
-//    fees の course（1 人 1 回、コースがドリンクバー付きで、会員・一般のとき）。
+//    fees の course（1 人 1 回、コースがドリンクバー付きで、追加料金の掛かる列の区分のとき）。追加料金の掛かる区分が
+//    別の時間帯で「ドリンクバー付」（込み）なら、時間帯で分けて書けないのでコースにしない。
 // 2. 「別途ドリンクバー¥N をご注文」（朝の時間帯で必須）は、その時間帯をドリンクバー付きのコースだけにして、同じ fees を掛ける。
 // 3. 「ひとりカラオケ +¥N」: 時間帯・曜日・区分が分かる注記は、1 名様の表（schedule.solo）に足した金額で表す。
 //    全時間帯・全曜日・全区分に掛かる注記だけ fees の solo_extra（1 人のとき 1 単位ごと）。時間帯のない注記や、読めない上乗せの文は、
@@ -220,12 +221,24 @@ function attributeHeads(headTexts, columns) {
   return attrs;
 }
 
+// 1 行目に区分（2 行にまたがる見出し）がある表。区分の後ろの見出しは、2 行目の列（区分の列でない列）の上にある。
+// 見出しが 1 つのときだけ、その列に掛ける。区分の列と、2 つ以上の見出しは決められないので null（CONVB-05 の (b)）
+function leadAttrs(headTexts, columns, leadCount) {
+  const attrs = columns.map(() => null);
+  if (headTexts.length !== 1) return attrs;
+  const head = headOf(headTexts[0]);
+  if (head.kind === null) return attrs;
+  return attrs.map((_, index) => (index < leadCount ? null : head));
+}
+
 // 「別途ドリンクバー」の文を表に付ける。付けられなければ false
 function applyRequired(table, requirement) {
   if (requirement.who === 'stu') {
-    // 学生・シニアの列に、ドリンクバーの注文が別に要る。表せないので、その列は "?"
+    // 学生・シニアの列に、ドリンクバーの注文が別に要る。表せないので、その列は "?"。見出しの「ドリンクバー付」も掛けない（CONVB-05）
     table.columns.forEach((column, index) => {
-      if (isStudentColumn(column.name)) table.rows.forEach((row) => { row.cells[index] = '?'; });
+      if (!isStudentColumn(column.name)) return;
+      table.rows.forEach((row) => { row.cells[index] = '?'; });
+      table.attrs[index] = null;
     });
     return true;
   }
@@ -310,6 +323,8 @@ function readTableMain(rows) {
   if (!body.length) return { reason: 'table-shape' };
   let skip = 0;
   while (skip < headRow.length && (headRow[skip].text === '' || /ドリンク/.test(headRow[skip].text))) skip += 1;
+  // 2 行目の先頭から足した飲み物の見出しは、1 行目の見出しの後ろに並ぶが、列の並びでは前にある（CONVB-05 の (a)）
+  const appended = headRow.slice(0, skip).some((cell) => cell.text !== '');
   heads = [...heads, ...headRow.slice(0, skip)];
   let customers = headRow.slice(skip).map((cell) => cell.text);
   // 1 行目に入った区分（2 行にまたがる見出し。学生など）は、飲み物の見出しより前にあるときだけ、列の先頭に読む
@@ -387,7 +402,10 @@ function readTableMain(rows) {
     required: null,
     requirement: required[0] ?? null,
     headless: !headTexts.length && !required.length,
-    attrs: attributeHeads(headTexts, columns),
+    attrs: lead.length ? leadAttrs(headTexts, columns, lead.length) : attributeHeads(headTexts, columns),
+    // 2 行目から見出しを足した読みは、見出しの並びと列の並びが対応しない。見出しは列に掛けない（CONVB-05 の (a)）。
+    // 「別途ドリンクバー」の文との食い違いを見るまでは attrs を残し、見た後で消す（readHtml）
+    unplaced: appended,
   };
 }
 
@@ -471,6 +489,10 @@ function readHtml(html, today) {
     delete table.requirement;
     // 表の飲み物の見出しと食い違う（付いているはずの見出しと、必須の注文が合わない）ときは、その時間帯の金額を "?" にして残す
     if (requirement && !applyRequired(table, requirement)) read[at] = blankOf(table, 'required-conflict');
+  }
+  for (const table of read) {
+    if (table.unplaced) table.attrs = table.attrs.map((attr) => (attr?.kind === 'req' ? attr : null));
+    delete table.unplaced;
   }
   // 飲み物の見出しのない表は、必須のドリンクバーの見出しを落とした読み方かもしれない（ocr.js と同じ）
   if (read.some((table) => table.headless) && REQUIRED_WORD.test(text)) return { reason: 'required-bar' };
@@ -602,6 +624,10 @@ function courseMode(read) {
     && table.attrs[index]?.kind === 'incl'));
   if (attrs.some((attr) => !attr) || memberIncluded || amounts.size !== 1) return { mode: 'plain' };
   const customers = ordered([...new Set(read.tables.flatMap((table) => classesOf(table, (attr) => ['or', 'req'].includes(attr?.kind))))]);
+  // 追加料金（fees の course）は時間帯で分けられない。ある時間帯で追加料金の掛かる区分が、別の時間帯で「ドリンクバー付」（込み）なら、
+  // 込みの時間帯にも追加料金を足してしまうので、コースにしない（CONVB-03）
+  const included = read.tables.flatMap((table) => classesOf(table, (attr) => attr?.kind === 'incl'));
+  if (included.some((name) => customers.includes(name))) return { mode: 'plain' };
   return { mode: 'course', amount: [...amounts][0], customers };
 }
 

@@ -93,5 +93,29 @@ class Changed(unittest.TestCase):
         self.assertEqual(new["changed_at"], 3)
 
 
+class NoticeTexts(unittest.TestCase):
+    def test_page_without_price_section_is_not_read_as_no_notice(self):
+        # M1SILENT-02: 料金の欄（id="price"）が無いページは、告知が無いのではなく読めていない（None）
+        page = PAGE.replace('<div id="price">', '<div id="charge">')
+        shop_ = u.parse_shop(1, page)
+        self.assertIsNone(shop_["alert_texts"])
+        self.assertEqual(shop_["alerts"], [])
+        self.assertEqual(u.parse_shop(1, PAGE)["alert_texts"], ["年末年始は特別料金です"])
+
+    def test_unread_notices_are_counted_for_the_warning(self):
+        shops = {1: shop(1, alert_texts=None), 2: shop(2, alert_texts=[]), 3: shop(3),
+                 4: shop(4, alert_texts=None, closed=True)}
+        self.assertEqual(u.unread_notices(shops), [1])
+
+    def test_unread_notices_print_a_warning(self):
+        import contextlib
+        import io
+        from unittest import mock
+        out = io.StringIO()
+        with mock.patch.object(u, "sweep", return_value=({1: shop(1, alert_texts=None)}, [], [])),                 mock.patch.object(u, "numbers_today", return_value=None),                 mock.patch.object(u, "load_previous", return_value={}),                 mock.patch("sys.argv", ["update_prices.py", "--dry-run"]), contextlib.redirect_stdout(out):
+            self.assertEqual(u.main(), 0)
+        self.assertIn("::warning::特別料金の告知を読めなかった店 1 件", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

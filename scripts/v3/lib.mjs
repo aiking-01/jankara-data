@@ -200,7 +200,9 @@ function edgeOf(part, symbol) {
 }
 
 // 「開店～19時」「22時～5時」「18:00～閉店」→ {from, to}（"HH:MM" か OPEN・CLOSE）。読めなければ null。
-// 終わりが始まり以前なら 24 時間を足す。片方が OPEN・CLOSE のとき、5:00 より前の時刻は次の暦日として読む
+// 終わりが始まり以前なら 24 時間を足す。片方が OPEN・CLOSE のとき、5:00 より前の時刻は次の暦日として読む。
+// 両端が時刻で始まりが 5:00 より前（「2:30～8:00」）なら、前の営業日の深夜の窓として両端に 24 時間を足す（26:30〜32:00）。
+// 暦日の 02:30 のまま書くと、0 時以降の曜日の規則（overnight_day）が unknown でも暦日の曜日で確定してしまう（SPEC-01）
 export function parseWindow(text) {
   const parts = normalize(text).replace(DASHES, '~').split('~');
   if (parts.length !== 2) return null;
@@ -209,6 +211,10 @@ export function parseWindow(text) {
   if (from === null || to === null) return null;
   if (typeof from === 'number' && typeof to === 'number') {
     if (to <= from) to += 1440;
+    if (from < DAY_BOUNDARY) {
+      from += 1440;
+      to += 1440;
+    }
   } else if (typeof to === 'number' && to < DAY_BOUNDARY) {
     to += 1440;
   } else if (typeof from === 'number' && from < DAY_BOUNDARY) {
@@ -269,8 +275,10 @@ function expandRange(a, b) {
 // 公式の曜日の表記を days にする。読めなければ null（変換がその表を読まないか、別に読む）。
 // 「平日」は、同じプランにほかの行がある（paired）なら rest、1 行だけなら月〜金（祝日は含めない。completeRows で補う）。
 // 「全日」は 7 曜日。ROUND1 の「土」（土・三連休中日）のようにチェーンで意味が決まる表記は、変換が自分で読む
+const labelText = (label) => normalize(label).replace(/[()（）【】[\]「」]/g, '');
+
 export function labelToDays(label, { paired = false } = {}) {
-  let t = normalize(label).replace(/[()（）【】[\]「」]/g, '');
+  let t = labelText(label);
   if (t === '平日') return paired ? ['rest'] : ['mon', 'tue', 'wed', 'thu', 'fri'];
   if (/^(全日|毎日|全曜日)$/.test(t)) return [...WEEK];
   if (!t || t.startsWith('平日') || t.startsWith('週末')) return null;
@@ -317,12 +325,13 @@ export function rowsFromV2(v2rows, customers, options = {}) {
 }
 
 // 覆っていない曜日の行を足す。fill は null（公式の表から提供なしと言える）か "?"（分からない）を変換が選ぶ。
-// 1 行だけの「平日」（月〜金）には、祝日の行も足す（平日は祝日を含まない。祝日の行が曜日より先に選ばれる）
+// 1 行だけの「平日」（月〜金）には、祝日の行も足す（平日は祝日を含まない。祝日の行が曜日より先に選ばれる）。
+// 「平日」かどうかは labelToDays と同じ正規化（NFKC・空白・括弧を除く）で見る（「（平日）」も同じ）
 export function completeRows(rows, fill) {
   if (rows.some((row) => row.days.includes('rest'))) return rows;
   const covered = new Set(rows.flatMap((row) => row.days));
   const missing = WEEK.filter((token) => !covered.has(token));
-  const weekdayOnly = rows.some((row) => row.label === '平日' && sameValue(row.days, ['mon', 'tue', 'wed', 'thu', 'fri']));
+  const weekdayOnly = rows.some((row) => labelText(row.label) === '平日' && sameValue(row.days, ['mon', 'tue', 'wed', 'thu', 'fri']));
   const days = [...missing, ...(weekdayOnly && !covered.has('hol') ? ['hol'] : [])];
   if (!days.length) return rows;
   if (fill !== null && fill !== '?') throw new TypeError('completeRows の fill は null か "?" です');
@@ -899,11 +908,59 @@ export function checkLines(text, { name, precedence } = {}) {
   return { errors, header, rows };
 }
 
-// 本体を書く（build/v3/<name>.jsonl）。rows は id の順に並べ直す。誤りがあれば書かずに例外を投げる。
+// 料金の 1 行の誤り（検査・書けない値・1 行の大きさ）。空なら書ける
+function priceRowProblems(row, options) {
+  try {
+    const errors = validateRow(row, options);
+    if (errors.length) return errors;
+    if (Buffer.byteLength(canonicalJson(row)) > LIMITS.lineBytes) return ['1 行が 1 MiB を超えています'];
+    return [];
+  } catch (error) {
+    return [`検査できません（${error?.message ?? error}）`];
+  }
+}
+
+// 置き換えの行に写してよい欄。店の情報（ジャンカラの行に必須）を先に、ほかは 1 つずつ写して検査に通るものだけ残す
+const KEEP_IN_FALLBACK = Object.freeze(['hours', 'changed_at', 'price_hint', 'notices', 'notes']);
+
+// 検査に通らない料金の行を、その店だけ status unknown・reason conversion_error の行にする（SPEC.md 2.4・5.1）。
+// 金額・表・注文の条件は写さない（誤った行の中身を確定として出さない）
+export function conversionErrorRow(row, problems, options = {}) {
+  const fallback = { id: row.id, status: 'unknown', reason: 'conversion_error' };
+  const detail = `${problems.length} 件: ${problems[0] ?? ''}`;
+  fallback.detail = [...detail].slice(0, 200).join('');
+  const passes = (candidate) => !priceRowProblems(candidate, options).length;
+  const info = Object.fromEntries(INFO_FIELDS.filter((key) => Object.hasOwn(row, key)).map((key) => [key, row[key]]));
+  let out = Object.keys(info).length && passes({ ...fallback, ...info }) ? { ...fallback, ...info } : fallback;
+  for (const key of KEEP_IN_FALLBACK) {
+    if (row[key] === undefined) continue;
+    const candidate = { ...out, [key]: row[key] };
+    if (passes(candidate)) out = candidate;
+  }
+  return out;
+}
+
+// 本体を書く（build/v3/<name>.jsonl）。rows は id の順に並べ直す。
+// 料金の本体（kind prices）で、検査に通らない店の行は、その店だけ conversionErrorRow に置き換えて残りを書き、
+// ::warning:: で知らせる（1 店の誤りでチェーン全体を端末から消さない。SPEC.md 2.4）。置き換えた id は replaced で返す。
+// strict なら置き換えずに例外を投げる（試験で変換の誤りを見つけるため）。
+// 本体の形の誤り（見出し・id の並び・同じ id・店が 0 行）と、common・chains の誤りは、書かずに例外を投げる。
 // 公開（publish_v3）はこれを読み直し、Python で同じ決まりのバイト列に書き直してから sha256 を取る
-export function writeLines(path, name, rows, { precedence } = {}) {
+export function writeLines(path, name, rows, { precedence, strict = false, log = console.log } = {}) {
   const header = headerFor(name);
-  const sorted = [...rows].sort((a, b) => compareIds(a.id, b.id));
+  const replaced = [];
+  let checkedRows = rows;
+  if (header.kind === 'prices' && !strict) {
+    const options = { name, idType: header.id_type, precedence };
+    checkedRows = rows.map((row) => {
+      if (!isObject(row) || (typeof row.id !== 'string' && typeof row.id !== 'number')) return row;
+      const problems = priceRowProblems(row, options);
+      if (!problems.length) return row;
+      replaced.push({ id: row.id, problem: problems[0] });
+      return conversionErrorRow(row, problems, options);
+    });
+  }
+  const sorted = [...checkedRows].sort((a, b) => compareIds(a.id, b.id));
   const text = [header, ...sorted].map((value) => `${canonicalJson(value)}\n`).join('');
   const { errors } = checkLines(text, { name, precedence });
   if (errors.length) {
@@ -914,7 +971,11 @@ export function writeLines(path, name, rows, { precedence } = {}) {
   const temp = `${path}.tmp`;
   writeFileSync(temp, text, 'utf8');
   renameSync(temp, path);
-  return { count: sorted.length, bytes: Buffer.byteLength(text) };
+  if (replaced.length) {
+    const shown = replaced.slice(0, 5).map((item) => `${JSON.stringify(item.id)}（${item.problem}）`).join(' / ');
+    log(`::warning::${name}: 検査に通らない ${replaced.length} 店を conversion_error（不明）にして書きました: ${shown}${replaced.length > 5 ? ' ほか' : ''}`);
+  }
+  return { count: sorted.length, bytes: Buffer.byteLength(text), replaced: replaced.map((item) => item.id).sort(compareIds) };
 }
 
 export function readLines(path, options = {}) {

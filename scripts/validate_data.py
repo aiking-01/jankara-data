@@ -1359,13 +1359,20 @@ def save_quarantine() -> None:
 # 何を止めるか（料金を推測しない・誤った金額を出すより出さない、が基準）:
 # - 店ごとの異常（lib の行の検査に通らない・金額が範囲の外・期間の年が遠すぎる）: --repair ならその店だけ
 #   status unknown にして配る（金額を出さない側に倒す）。修復なしなら止める。
-#   1 つの名前で外す店が多すぎる（V3_REPAIR_LIMIT）ときは、変換の誤りとみなして v3 の公開を止める。
+#   1 つの名前で外す店が多すぎる（V3_REPAIR_LIMIT）ときは、変換の誤りとみなす（下の「名前だけの異常」）。
 # - 名前ごとの異常（決まった書き方にできない・見出し・並び・common や chains の誤り）: --repair なら publish_v3 に任せる
 #   （publish_v3 が前回の項目を残して ::error:: で知らせる。SPEC 2.4）。修復なしなら止める。
-# - 必須の common・chains・jankara が build/v3 に無い、行の数が急に減った: v3 の公開を止める（前回の v3 が残る）。
-#   行は元データの店（か店の一覧）ごとに 1 行なので、元データの検査（店の数の減りは 5〜10% で止める）を通った後に
-#   大きく減るのは変換の誤り。外すと端末から消えるので、止めて前回を残す。
-# - 金額のある店の数の大きな変化・名前が manifest から外れる: 注意（止めない）。期間に入って不明が増えるのは正しい動き。
+# - 名前だけの異常（外す店が多すぎる・外した後に組み直せない、行の数が急に減った）: 必須の common・chains・jankara なら
+#   v3 の公開を止める（前回の v3 が残る）。任意の名前は、--repair ならその名前だけ前回の項目を残す（build/v3/hold.json に
+#   書き、publish_v3 が読む。v3 全体は止めない）。行は元データの店（か店の一覧）ごとに 1 行なので、元データの検査
+#   （店の数の減りは 5〜10% で止める）を通った後に大きく減るのは変換の誤り。外すと端末から消えるので前回を残す。
+# - 必須の名前が build/v3 に無い: v3 の公開を止める。
+# - 知らせ（alerts。::error:: で出し、push_data.sh が v3=partial にする。止めない・前回も残さない）:
+#   チェーン全体が金額なしに崩れた、金額のある店が v2 の公開（dist/manifest.json の count）より大きく少ない
+#   （M1SILENT-01。前日の公開だけと比べると、崩れた翌日から知らせが消える）。決まった理由で金額の無い店
+#   （V3_EXPECTED_UNKNOWN。期間の表が無いなど）は崩れに数えない。規則・祝日の一覧の根拠の期限が過ぎた・近い（IFAIL-04。
+#   過ぎると common.mjs が規則を unknown にするが、それだけでは誰にも知らされない）。
+# - 金額のある店の数の前回からの大きな変化・名前が manifest から外れる: 注意（止めない）。期間に入って不明が増えるのは正しい動き。
 V3_BUILD = "build/v3"
 V3_DIST = "dist/v3"
 # 単位料金の上限（未満）を 30 分あたりで。単位の長さに比例させる（v2 の scripts/plausible.mjs の 30 分 2000 円未満と同じ）
@@ -1383,6 +1390,16 @@ V3_COUNT_DROP = (0.85, 5)
 V3_PRICED_SWING = (0.5, 1.5)
 # 1 つの名前で店ごとに外す数の上限: max(この数, 行の数 × この割合)
 V3_REPAIR_LIMIT = (10, 0.25)
+# 金額のある店（と決まった理由で金額の無い店）が v2 の公開の店数のこの割合より少なければ知らせる（v2 がこの店数以上のとき）
+V3_PRICED_FLOOR = (0.5, 5)
+# 決まった理由で金額の無い店の理由（金額なしへの崩れに数えない）。period_undatable・unreadable・conversion_error などは数える
+V3_EXPECTED_UNKNOWN = frozenset({"period_no_table", "contact_only", "price_hint_only", "closed", "tax_excluded"})
+# 規則・祝日の一覧の根拠の期限がこの日数以内なら知らせる
+V3_POLICY_NOTICE_DAYS = 30
+V3_POLICIES = "data/v3/policies.json"
+# build/v3 の、前回の項目を残す名前の記録（publish_v3.py の CONVERT_FILE・HOLD_FILE と同じ）
+V3_CONVERT_FILE = "convert.json"
+V3_HOLD_FILE = "hold.json"
 V3_INFO_FIELDS = ("name", "url", "prefecture", "address", "lat", "lng", "access", "closed")
 V3_ROW_ERROR = re.compile(r"^(\d+) 行目（id .*?） ")
 
@@ -1393,6 +1410,8 @@ class V3Report:
     def __init__(self):
         self.fatal: list[str] = []        # v3 の公開を止める
         self.deferred: list[str] = []     # publish_v3 が前回の項目を残す名前の異常（--repair のとき）
+        self.held: dict[str, str] = {}    # 名前 → 理由。publish_v3 が前回の項目を残す（hold.json に書く）
+        self.alerts: list[str] = []       # 止めないが知らせる（::error:: で出し、v3=partial になる）
         self.warnings: list[str] = []
         self.summary: list[str] = []
         self.repaired: dict[str, dict] = {}  # 名前 → {id: (reason, 理由の文)}
@@ -1498,6 +1517,93 @@ def _v3_unknown_row(name: str, row: dict, reason: str, message: str) -> dict:
     return fixed
 
 
+def _v3_price_alerts(name: str, rows: list, v2_count) -> list[str]:
+    """チェーン全体が金額なしに崩れた・v2 の公開より大きく少ない（M1SILENT-01）。前日の公開とは比べない。"""
+    if not rows:
+        return []
+    priced = sum(1 for row in rows if row.get("status") == "priced")
+    usable = priced + sum(1 for row in rows
+                          if row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN)
+    if usable == 0:
+        reasons = Counter(str(row.get("reason")) for row in rows)
+        shown = "、".join(f"{reason} {count}" for reason, count in reasons.most_common(3))
+        return [f"v3/{name}: 金額のある店がありません（{len(rows)} 店すべて不明。{shown}）。"
+                "変換か元データが崩れています（端末には不明と出ます）"]
+    ratio, least = V3_PRICED_FLOOR
+    if isinstance(v2_count, int) and not isinstance(v2_count, bool) and v2_count >= least and usable < v2_count * ratio:
+        return [f"v3/{name}: 金額のある店が v2 の公開より大きく少ない（{usable} / v2 {v2_count} 店）。"
+                f"数は決まった理由で金額の無い店を含み、金額ありは {priced} 店。変換か元データが崩れています"]
+    return []
+
+
+def _v3_v2_counts(root: Path) -> dict:
+    """v2 の公開（dist/manifest.json）の名前 → 店数。読めなければ空（比べない）。"""
+    try:
+        files = json.loads((root / "dist" / "manifest.json").read_text(encoding="utf-8")).get("files")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(files, dict):
+        return {}
+    return {name: entry.get("count") for name, entry in files.items() if isinstance(entry, dict)}
+
+
+def _v3_expiry(label: str, text, today: date, expired: list, soon: list) -> None:
+    try:
+        until = date.fromisoformat(text)
+    except (TypeError, ValueError):
+        expired.append(f"{label}（期限 {text!r} を読めません）")
+        return
+    if today > until:
+        expired.append(f"{label}（{text}）")
+    elif (until - today).days <= V3_POLICY_NOTICE_DAYS:
+        soon.append(f"{label}（{text}）")
+
+
+def _v3_policy_alerts(root: Path, today: date) -> list[str]:
+    """規則・祝日の一覧の根拠の期限（IFAIL-04）。過ぎると common.mjs が規則を unknown にし、警告を出すだけで終わる。"""
+    path = root / V3_POLICIES
+    if not path.exists():
+        return []
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        chains = doc.get("chains") or {}
+        holidays = doc.get("holidays") or {}
+        if not isinstance(chains, dict) or not isinstance(holidays, dict):
+            raise ValueError("chains・holidays の形が違います")
+    except (OSError, ValueError, AttributeError) as error:
+        return [f"v3: {V3_POLICIES} を読めないので、規則の根拠の期限を確かめられません（{error}）"]
+    expired: list[str] = []
+    soon: list[str] = []
+    for name, chain in sorted(chains.items()):
+        rules = chain.get("rules") if isinstance(chain, dict) else None
+        for key, rule in sorted((rules if isinstance(rules, dict) else {}).items()):
+            if isinstance(rule, dict) and "expires" in rule:
+                _v3_expiry(f"chain/{name} の {key}", rule["expires"], today, expired, soon)
+    alerts = []
+    if expired:
+        alerts.append(f"v3: 規則の根拠の期限を過ぎ、common で unknown になっています（{len(expired)} 件）: "
+                      f"{'、'.join(expired[:10])}。根拠を確かめ直して {V3_POLICIES} の expires を延ばしてください")
+    if soon:
+        alerts.append(f"v3: 規則の根拠の期限が {V3_POLICY_NOTICE_DAYS} 日以内です（{len(soon)} 件）: "
+                      f"{'、'.join(soon[:10])}。過ぎると common で unknown になります")
+    if "expires" in holidays:
+        late, near = [], []
+        _v3_expiry("祝日の一覧の照合", holidays["expires"], today, late, near)
+        if late:
+            alerts.append(f"v3: {late[0]} の期限を過ぎています。内閣府の一覧と照合して holidays.expires を延ばしてください")
+        if near:
+            alerts.append(f"v3: {near[0]} の期限が {V3_POLICY_NOTICE_DAYS} 日以内です")
+    return alerts
+
+
+def _v3_convert_failed(build: Path) -> dict:
+    try:
+        failed = json.loads((build / V3_CONVERT_FILE).read_text(encoding="utf-8")).get("failed")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return failed if isinstance(failed, dict) else {}
+
+
 def run_v3_validation(reference: str, today: date, *, repair: bool = False, root: Path | None = None,
                       previous: dict | None | bool = False, node: str = "node") -> V3Report:
     """build/v3 の本体を確かめる。repair なら店ごとの異常をその店だけ unknown にして build/v3 を書き直す。
@@ -1529,6 +1635,15 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
             report.fatal.append(f"{text}（必須の名前で、前回の公開もありません）")
         else:
             report.deferred.append(f"{text}（publish_v3 が前回の項目を残します）")
+
+    def name_problem(name: str, text: str) -> None:
+        """名前だけの異常（PIPE-04）。必須の名前（か修復なし）なら v3 を止め、任意の名前はその名前だけ前回の項目を残す。"""
+        if not repair or name in v3format.REQUIRED_NAMES:
+            report.fatal.append(f"{text}。v3 を公開しません（前回の v3 が残ります）")
+        else:
+            reason = text[len(f"v3/{name}: "):]
+            report.held[name] = f"{report.held[name]} ／ {reason}" if name in report.held else reason
+            report.deferred.append(f"{text}（v3 全体は止めず、publish_v3 がこの名前だけ前回の項目を残します）")
 
     bodies = {}
     for name in names:
@@ -1590,8 +1705,8 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
                 report.fatal.extend(listed)
                 continue
             if len(row_level) > limit:
-                report.fatal.append(f"v3/{name}: 異常のある店が多すぎます（{len(row_level)} / {body.count} 店、上限 {limit}）。"
-                                    f"変換の誤りとみなして v3 を公開しません。例: {' / '.join(listed[:3])}")
+                name_problem(name, f"v3/{name}: 異常のある店が多すぎます（{len(row_level)} / {body.count} 店、上限 {limit}）。"
+                                   f"変換の誤りとみなします。例: {' / '.join(listed[:3])}")
                 continue
             rows = list(body.rows)
             fixed: dict = {}
@@ -1603,11 +1718,11 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
             try:
                 repaired = v3format.rebuild(payload, name)
             except v3format.FormatError as error:
-                report.fatal.append(f"v3/{name}: 店を外した本体を組み直せません（{error}）")
+                name_problem(name, f"v3/{name}: 店を外した本体を組み直せません（{error}）")
                 continue
             again = lib_errors({name: repaired}, precedence).get(name, [])
             if again:
-                report.fatal.append(f"v3/{name}: 店を外した後も検査に通りません: {' / '.join(again[:5])}")
+                name_problem(name, f"v3/{name}: 店を外した後も検査に通りません: {' / '.join(again[:5])}")
                 continue
             path = build / f"{name}.jsonl"
             temp = path.with_name(path.name + ".tmp")
@@ -1620,8 +1735,13 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
             report.warnings.extend(listed[:MAX_ISSUES])
 
     # 前回の公開との比べ
+    convert_failed = _v3_convert_failed(build)
     for name in sorted(set(prev_files) - set(names)):
-        report.warnings.append(f"v3/{name}: build/v3 に無いので、manifest から外れて端末から消えます")
+        if name in convert_failed:
+            report.warnings.append(f"v3/{name}: 変換に失敗したので、publish_v3 が前回の項目を残します")
+        else:
+            report.warnings.append(f"v3/{name}: build/v3 に無いので、manifest から外れて端末から消えます")
+    v2_counts = _v3_v2_counts(root)
     for name, body in sorted(bodies.items()):
         priced = sum(1 for row in body.rows if row.get("status") == "priced") if body.header.get("kind") == "prices" else None
         line = f"v3/{name}: {body.count} 行" + (f"（金額あり {priced}）" if priced is not None else "")
@@ -1631,8 +1751,7 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
             line += f"、前回 {old} 行"
             ratio, rows_lost = V3_COUNT_DROP
             if body.count < old * ratio and old - body.count >= rows_lost:
-                report.fatal.append(f"v3/{name}: 行の数が急に減りました（{old} → {body.count}）。"
-                                    "変換の誤りとみなして v3 を公開しません（前回の v3 が残ります）")
+                name_problem(name, f"v3/{name}: 行の数が急に減りました（{old} → {body.count}）。変換の誤りとみなします")
             elif body.count > old * 1.25 + 10:
                 report.warnings.append(f"v3/{name}: 行の数が大きく増えました（{old} → {body.count}）")
             before = previous["body"](name) if priced is not None else None
@@ -1642,7 +1761,16 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
                 low, high = V3_PRICED_SWING
                 if old_priced >= 10 and (priced < old_priced * low or priced > old_priced * high + 10):
                     report.warnings.append(f"v3/{name}: 金額のある店の数が大きく変わりました（{old_priced} → {priced}）")
+        if priced is not None and name not in report.held:
+            report.alerts.extend(_v3_price_alerts(name, body.rows, v2_counts.get(name)))
         report.summary.append(line)
+    report.alerts.extend(_v3_policy_alerts(root, today))
+    if repair and build.is_dir():
+        # publish_v3 が読む（前回の項目を残す名前）。毎回書き直し、前の回の名前を残さない
+        path = build / V3_HOLD_FILE
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(report.held, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        temp.replace(path)
     return report
 
 
@@ -1657,6 +1785,9 @@ def main_v3(reference: str, repair: bool, today_text: str | None) -> int:
     for warning in report.warnings:
         print(f"::warning::{warning}", flush=True)
     for message in report.deferred:
+        print(f"::error::{message}", flush=True)
+    # 止めないが知らせる（push_data.sh がこの出力の ::error:: を見て v3=partial にする）
+    for message in report.alerts:
         print(f"::error::{message}", flush=True)
     if report.fatal:
         print(f"::error::v3 のデータ検査で {len(report.fatal)} 件の異常。v3 は公開せず、前回の v3 を残します。", flush=True)

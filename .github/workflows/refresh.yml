@@ -52,10 +52,22 @@ jobs:
           # OCR関連のテストもRefreshで実行するため、data-safety.ymlと同じ依存関係を入れる。
           python -m pip install "pillow>=10,<12" "numpy>=1.26,<3" "pytesseract>=0.3.13,<1"
 
+      # v2 の関門（落ちると巡回も v2 の公開もしない）。v3 の試験（tests/test_v3_*.py）は入れない: v3 の失敗や、v3 の試験が
+      # 縛られている実データ（chains.json など）の変化で、巡回と v2 の公開を止めない。v3 の試験は data-safety.yml が PR と
+      # コードの変更で流し、毎日の v3 の段は push_data.sh（v2 の push の後）が node の試験を流す
       - name: Test parsers
         env:
           JANKARA_TESTING: '1'
-        run: python -m unittest discover -s tests -p "test_*.py" -v
+        run: |
+          python - <<'EOF'
+          import sys
+          import unittest
+          from pathlib import Path
+          sys.path.insert(0, "tests")
+          names = sorted(path.stem for path in Path("tests").glob("test_*.py") if not path.name.startswith("test_v3_"))
+          result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromNames(names))
+          sys.exit(0 if result.wasSuccessful() else 1)
+          EOF
 
       # 公式サイトを読む手順だけがプロキシを通す（接続ごとに出口の IP が変わる）。
       # git push と GitHub への通知は通さない。Secrets がないか、プロキシにつながらなければ直接つなぐ

@@ -1,5 +1,5 @@
 // scripts/v3/kan.mjs（カラオケ館の v3 変換）の試験。公式には行かない。日付と時刻は引数で渡す。
-// 入力は tests/fixtures/v3/kan/shops.json（実際の OCR の読み取りから写した 11 店）と、この中で組み立てる小さな HTML。
+// 入力は tests/fixtures/v3/kan/shops.json（実際の OCR の読み取りから写した 13 店）と、この中で組み立てる小さな HTML。
 // 実データ（source/ocr.json・build/kan.json）を使う試験は、ファイルがなければ飛ばす。
 // 実行: node --test tests/v3_kan.test.mjs
 import assert from 'node:assert/strict';
@@ -103,7 +103,7 @@ test('実データ: v2 が配る店はすべて v3 でも配り、金額が同�
   const dir = mkdtempSync(join(tmpdir(), 'kan3-'));
   try {
     const path = join(dir, 'kan.jsonl');
-    writeLines(path, 'kan', rows);
+    writeLines(path, 'kan', rows, { strict: true });
     assert.equal(readLines(path, { name: 'kan' }).rows.length, rows.length);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -346,4 +346,51 @@ test('飲み物: 見本の全店で、drink_bar は見出しの読みと合う�
     }
   }
   assert.ok(seen.true > 0 && seen.false > 0 && seen['?'] > 0, JSON.stringify(seen));
+});
+
+// ---- 飲み物の見出しの列への対応づけ（CONVB-05）と、時間帯で込みと追加料金が分かれる区分（CONVB-03）----
+
+const rawTable = (thead, rows) => `<div data-label="Table"><table><thead>${thead}</thead>${body(rows)}</table></div>`;
+const studentRows = [['月~金', '¥100', '¥150', '¥200'], ['土・日・祝', '¥200', '¥240', '¥320']];
+const kindsOf = (...html) => readOne(page(...html), TODAY).tables[0].attrs.map((attr) => attr?.kind ?? null);
+
+test('CONVB-05: 2 行目の先頭から飲み物の見出しを足した表（kan-193 の夜）は見出しを列に掛けない。1 行目の区分の後ろの見出しは 2 行目の列に掛ける（kan-92 の昼）', () => {
+  // (a) 「時間帯 | 1ドリンク制」「ドリンクバー付 | 学生 | 会員 | 一般」: 会員・一般をドリンクバー付、学生を 1ドリンク制と逆に読んでいた
+  const appended = rawTable('<tr><th rowspan="2">18:00~2:00</th><th colspan="3">1ドリンク制</th></tr><tr><th>ドリンクバー付</th><th>学生</th><th>会員</th><th>一般</th></tr>', studentRows);
+  assert.deepEqual(kindsOf(appended), [null, null, null]);
+  // (b) 「時間帯 | 学生 | ドリンクバー付」「 | | 会員 | 一般」: ドリンクバー付は会員・一般の上にある（学生に掛けていた）
+  const lead = (drink) => rawTable(`<tr><th>9:00~18:00</th><th>学生</th><th colspan="2">${drink}</th></tr><tr><th></th><th></th><th>会員</th><th>一般</th></tr>`, studentRows);
+  assert.deepEqual(kindsOf(lead('ドリンクバー付'), night), [null, 'incl', 'incl']);
+  assert.deepEqual(kindsOf(lead('1ドリンク制'), night), [null, 'one', 'one']);
+  // 実際の読み取り
+  const night193 = tableOf(shopOf('kan-193')).plans.filter((plan) => plan.group.startsWith('18:00'));
+  assert.ok(night193.length > 0);
+  for (const plan of night193) assert.equal(plan.drink_for, undefined, plan.group);
+  const day92 = tableOf(shopOf('kan-92')).plans.filter((plan) => plan.band === 0);
+  assert.ok(day92.length > 0);
+  for (const plan of day92) assert.deepEqual(plan.drink_for, { 会員: 'ドリンクバー付', 一般: 'ドリンクバー付' }, plan.group);
+});
+
+test('CONVB-05: 「学生・シニアのお客様は別途ドリンクバー¥N」の表では、学生の列に「ドリンクバー付」の見出しも掛けない', () => {
+  const html = table('9:00~18:00', ['ドリンクバー付'], ['学生', '会員', '一般'], studentRows)
+    .replace('</table></div>', '</table><p>学生・シニアのお客様は別途ドリンクバー¥560 をご注文いただきます。</p></div>');
+  const read = readOne(page(html, night), TODAY).tables[0];
+  assert.deepEqual(read.attrs.map((attr) => attr?.kind ?? null), [null, null, null]);
+  assert.ok(read.rows.every((row) => row.cells[0] === '?'));
+});
+
+test('CONVB-03: ドリンクバーの追加料金が掛かる区分が別の時間帯では「ドリンクバー付」（込み）なら、コースにしない（込みの時間帯に追加料金を足さない）', () => {
+  const morning = table('9:00~11:00', ['1ドリンク制 or ドリンクバー + ¥680'], ['学生', '会員', '一般'], [['月~金', '¥100', '¥120', '¥160'], ['土・日・祝', '¥150', '¥180', '¥240']])
+    .replace('</table></div>', '</table><p>別途ドリンクバー¥680をご注文いただきます。</p></div>');
+  const dayTable = table('11:00~18:00', ['ドリンクバー付', '1ドリンク制 or ドリンクバー + ¥680'], ['学生', '会員', '一般'], [['月~金', '¥150', '¥150', '¥200'], ['土・日・祝', '¥200', '¥240', '¥320']]);
+  const nightTable = table('18:00~5:00', ['ドリンクバー付', '1ドリンク制'], ['学生', '会員', '一般'], [['月~金', '¥290', '¥300', '¥400'], ['土・日・祝', '¥390', '¥360', '¥480']]);
+  const { row } = convertShop('kan-x', { chain: 'カラオケ館', key: 'k', reads: both(page(morning, dayTable, nightTable)) }, { today: TODAY });
+  assert.equal(row.status, 'priced');
+  assert.equal(row.fees, undefined);
+  assert.deepEqual(validateRow(row, { name: 'kan', idType: 'str' }), []);
+  // 学生がドリンクバー付（込み）の昼に、追加料金の付くコースの金額を出さない
+  const dayPlans = tableOf(row).plans.filter((plan) => plan.band === 1);
+  assert.ok(dayPlans.every((plan) => plan.course === undefined), JSON.stringify(dayPlans.map((plan) => plan.course)));
+  // 会員・一般だけに追加料金が掛かる店（kan-71）は今までどおりコース
+  assert.deepEqual(shopOf('kan-71').fees[0].when.customers, ['会員', '一般']);
 });

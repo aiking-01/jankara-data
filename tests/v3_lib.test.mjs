@@ -119,8 +119,8 @@ test('窓の表記を 24 時を超える時計にする', () => {
     '19時～閉店': ['19:00', 'CLOSE'],
     '18時～5時': ['18:00', '29:00'],
     '24:00～5:00': ['24:00', '29:00'],
-    '0:30～8:00': ['00:30', '08:00'],
-    '2:30～8:00': ['02:30', '08:00'],
+    '0:30～8:00': ['24:30', '32:00'], // 5:00 より前に始まる窓は前の営業日の深夜（SPEC-01）
+    '2:30～8:00': ['26:30', '32:00'],
     '22時～10時': ['22:00', '34:00'],
     '18:00～0:00': ['18:00', '24:00'],
     '18:00～24:00': ['18:00', '24:00'],
@@ -637,18 +637,18 @@ test('manifest の検査', () => {
 
 // ---- 書き出しとコマンド ----
 
-test('行を id の順に書き、誤りがあれば書かない', () => {
+test('行を id の順に書き、strict なら誤りがあれば書かない', () => {
   const dir = mkdtempSync(join(tmpdir(), 'v3lib-'));
   try {
     const path = join(dir, 'v3', 'bigecho.jsonl');
     const rows = rowsOf('bigecho').reverse();
-    assert.deepEqual(L.writeLines(path, 'bigecho', rows), { count: 2, bytes: Buffer.byteLength(readExample('bigecho')) });
+    assert.deepEqual(L.writeLines(path, 'bigecho', rows), { count: 2, bytes: Buffer.byteLength(readExample('bigecho')), replaced: [] });
     assert.equal(readFileSync(path, 'utf8'), readExample('bigecho'));
     assert.deepEqual(L.readLines(path).rows.map((row) => row.id), ['be-example', 'be-example2']);
     const bad = join(dir, 'v3', 'kan.jsonl');
     const broken = rowOf('kan', 'kan-example');
     broken.tables[0].plans[0].rows[0].prices = [1];
-    assert.throws(() => L.writeLines(bad, 'kan', [broken]), /本体に誤りがあるので書きません/);
+    assert.throws(() => L.writeLines(bad, 'kan', [broken], { strict: true }), /本体に誤りがあるので書きません/);
     assert.ok(!existsSync(bad));
     assert.throws(() => L.writeLines(bad, 'kan', [rowOf('kan', 'kan-example'), rowOf('kan', 'kan-example')]), /同じ id/);
   } finally {
@@ -668,6 +668,115 @@ test('コマンド check: 例は 0、誤りがあれば 1 で終わる', () => {
     assert.match(ng.stdout, /tables に無い番号/);
     const usage = spawnSync(process.execPath, [LIB], { encoding: 'utf8' });
     assert.equal(usage.status, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- レビューの指摘（SPEC-01・SPEC-02・SPEC-06・CONVC-13） ----
+
+test('SPEC-01: 両端が時刻で 5:00 より前に始まる窓は、前日の営業日の窓（24:00 以降）にする', () => {
+  // 暦日の 02:00〜08:00 のままだと、エンジンは 0 時以降の曜日の規則（overnight_day）を見ずに暦日で確定させる
+  assert.deepEqual(L.parseWindow('2:00～8:00'), { from: '26:00', to: '32:00' });
+  assert.deepEqual(L.parseWindow('2:30～8:00'), { from: '26:30', to: '32:00' });
+  assert.deepEqual(L.parseWindow('0:30～8:00'), { from: '24:30', to: '32:00' });
+  assert.deepEqual(L.parseWindow('0:00～5:00'), { from: '24:00', to: '29:00' });
+  assert.deepEqual(L.parseWindow('4:59～6:00'), { from: '28:59', to: '30:00' });
+  // 5:00 ちょうどは営業日の始まり（ジャンカラの「5時～10時」）なので変えない
+  assert.deepEqual(L.parseWindow('5時～10時'), { from: '05:00', to: '10:00' });
+  assert.deepEqual(L.parseWindow('翌2:00～翌8:00'), { from: '26:00', to: '32:00' });
+  // 最終受付も同じ窓の中の時刻にする
+  const night = L.parseWindow('2:00～8:00');
+  assert.equal(L.parseLastEntry('7時', night), '31:00');
+  assert.equal(L.parseLastEntry('2:30', night), '26:30');
+  assert.equal(L.parseLastEntry('1:30', night), undefined, '窓の始まりより前');
+  // 書いた行が検査に通る（窓の向き・長さ）
+  const row = rowOf('bigecho', 'be-example');
+  const plan = row.tables[0].plans.find((item) => item.kind === 'free');
+  assert.ok(plan, '例に free のプランがある');
+  plan.window = night;
+  plan.last_entry = L.parseLastEntry('5時', night);
+  assert.deepEqual(L.validateRow(row, { name: 'bigecho', idType: 'str' }), []);
+});
+
+test('SPEC-06: completeRows は表記の揺れた『平日』（括弧・空白・全角）にも祝日の行を足す', () => {
+  for (const label of ['平日', '（平日）', '(平日)', '平日 ', ' 平 日', '【平日】']) {
+    const days = L.labelToDays(label);
+    assert.deepEqual(days, ['mon', 'tue', 'wed', 'thu', 'fri'], label);
+    const rows = L.completeRows([{ label, days, prices: [300] }], null);
+    assert.deepEqual(rows[1].days, ['sat', 'sun', 'hol'], label);
+  }
+  // 月〜金と書いた行は今までどおり祝日を足さない（祝日を含むかは公式の表記で決まらない。変換が読む）
+  assert.deepEqual(L.completeRows([{ label: '月~金', days: ['mon', 'tue', 'wed', 'thu', 'fri'], prices: [300] }], null)[1].days, ['sat', 'sun']);
+});
+
+test('SPEC-02: writeLines は検査に通らない店だけ conversion_error の unknown にして、残りの店を書く', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'v3lib-'));
+  try {
+    const path = join(dir, 'kan.jsonl');
+    const good = rowOf('kan', 'kan-example');
+    const broken = { ...rowOf('kan', 'kan-example'), id: 'kan-example2' };
+    broken.tables[0].plans[0].rows[0].prices = [1];
+    const logs = [];
+    const result = L.writeLines(path, 'kan', [broken, good], { log: (line) => logs.push(line) });
+    assert.equal(result.count, 2);
+    assert.deepEqual(result.replaced, ['kan-example2']);
+    const { rows } = L.readLines(path, { name: 'kan' });
+    assert.deepEqual(rows[0], good);
+    assert.equal(rows[1].id, 'kan-example2');
+    assert.equal(rows[1].status, 'unknown');
+    assert.equal(rows[1].reason, 'conversion_error');
+    assert.match(rows[1].detail, /長さ/);
+    assert.equal(rows[1].tables, undefined);
+    assert.ok(logs.some((line) => /^::warning::kan: /.test(line) && line.includes('kan-example2')), logs.join('\n'));
+    // strict なら今までどおり書かずに例外
+    const strictPath = join(dir, 'strict', 'kan.jsonl');
+    assert.throws(() => L.writeLines(strictPath, 'kan', [broken, good], { strict: true }), /本体に誤りがあるので書きません/);
+    assert.ok(!existsSync(strictPath));
+    // 本体の形の誤り（同じ id）は店だけ外せないので、今までどおり書かない
+    assert.throws(() => L.writeLines(path, 'kan', [good, good], { log: () => {} }), /同じ id/);
+    // 全部が通るときは replaced が空
+    assert.deepEqual(L.writeLines(path, 'kan', [good]).replaced, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SPEC-02: ジャンカラの行は店の情報を残して unknown にする（店の情報はジャンカラの行に必須）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'v3lib-'));
+  try {
+    const path = join(dir, 'jankara.jsonl');
+    const source = rowsOf('jankara');
+    const broken = structuredClone(source.find((row) => row.status === 'priced'));
+    broken.tables[0].bands = [{ from: '19:00', to: '10:00' }];
+    const rows = source.map((row) => (row.id === broken.id ? broken : row));
+    const result = L.writeLines(path, 'jankara', rows, { log: () => {} });
+    assert.deepEqual(result.replaced, [broken.id]);
+    const back = L.readLines(path, { name: 'jankara' }).rows.find((row) => row.id === broken.id);
+    assert.equal(back.status, 'unknown');
+    assert.equal(back.reason, 'conversion_error');
+    for (const key of ['name', 'url', 'prefecture', 'address', 'lat', 'lng']) assert.equal(back[key], broken[key], key);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CONVC-13: notes が上限（32 件）を超えた行も、その店だけ unknown にして書く（超えた欄は落とす）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'v3lib-'));
+  try {
+    const path = join(dir, 'kan.jsonl');
+    const many = { ...rowOf('kan', 'kan-example'), id: 'kan-example2' };
+    many.notes = Array.from({ length: 33 }, (_, i) => `注記 ${i}`);
+    // 変換がすでに unknown にした行でも notes が多すぎれば同じ（megabig の finalizeRow は notes をそのまま写す）
+    const unknownMany = { id: 'kan-example3', status: 'unknown', reason: 'conversion_error', detail: 'x', notes: many.notes };
+    const result = L.writeLines(path, 'kan', [rowOf('kan', 'kan-example'), many, unknownMany], { log: () => {} });
+    assert.deepEqual(result.replaced, ['kan-example2', 'kan-example3']);
+    const rows = L.readLines(path, { name: 'kan' }).rows;
+    for (const row of rows.slice(1)) {
+      assert.equal(row.status, 'unknown');
+      assert.equal(row.reason, 'conversion_error');
+      assert.equal(row.notes, undefined);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

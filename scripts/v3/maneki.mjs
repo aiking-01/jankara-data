@@ -321,6 +321,9 @@ export function readCalendarText(text, reference) {
   const bodyEnd = raw.indexOf('※', start);
   let words = raw.slice(start, bodyEnd < 0 ? undefined : bodyEnd).split(/\s+/).filter(Boolean);
   const asOf = asOfDate(raw.slice(start)) ?? null;
+  // カレンダーの下の ※ の文（同じ告知に続くパターンの表の文は、パターンの表の読み方が見る）
+  const pattern = bodyEnd < 0 ? -1 : raw.indexOf('パターンごと料金', bodyEnd);
+  const notes = bodyEnd < 0 ? [] : noteSentences(raw.slice(bodyEnd, pattern < 0 ? undefined : pattern));
   if (words[0] !== '特別料金表カレンダー') return { reason: 'unreadable', detail: 'calendar-head' };
   words = words.slice(1);
   if (/^[^\s]{1,30}店$/.test(words[0] ?? '')) words = words.slice(1); // 題の後の店名（「広大前店」）
@@ -355,7 +358,7 @@ export function readCalendarText(text, reference) {
       for (let j = 0; j < size; j += 1) days.push({ date: dates[k++], label: ok ? labels[j] : null });
     }
   }
-  return { days, asOf };
+  return { days, asOf, notes };
 }
 
 // 料金表と同じページにあるカレンダーを、文字の座標で読む。曜日の見出しの列に合う日付と、その下の見出しを組にする
@@ -374,6 +377,10 @@ export function readCalendarTokens(raw, reference) {
   };
   const footer = tokens.filter((token) => token.text.startsWith('※') && token.top > head.y);
   const limit = footer.length ? Math.min(...footer.map((token) => token.top)) : Infinity;
+  // カレンダーの下の ※ の文。同じページのパターンの表（題より下）は、パターンの表の読み方が見る
+  const patternTitle = tokens.find((token) => token.text.includes('パターンごと料金') && token.top > head.y);
+  const notes = noteSentences(linesOf(tokens.filter((token) => token.top >= limit - 1 && (!patternTitle || token.bottom <= patternTitle.top)))
+    .map((line) => line.tokens.map((token) => token.text).join('')).join(''));
   const area = tokens.filter((token) => centerY(token) > head.y + 4 && token.bottom < limit);
   const dateLines = linesOf(area.filter((token) => CAL_DATE.test(token.text)));
   if (!dateLines.length) return { reason: 'unreadable', detail: 'calendar-week' };
@@ -412,7 +419,34 @@ export function readCalendarTokens(raw, reference) {
       days.push({ date: dates[k++], label: ok ? cell.labels[0] : null });
     }
   }
-  return { days, asOf };
+  return { days, asOf, notes };
+}
+
+// ※ で区切った文（空白を消す）
+function noteSentences(text) {
+  return String(text ?? '').normalize('NFKC').replace(/\s+/g, '').split(/※|。/).map((part) => part.replace(/[。.]+$/, '')).filter(Boolean);
+}
+
+// カレンダーの下の決まった文（料金の決まりを変えない）
+const CALENDAR_KNOWN_NOTES = [
+  /^ご予約日ではなく、?ご利用日の料金が適用されます$/,
+  /^特別料金期間中は、?各種割引やクーポンがご利用頂けない場合がございます$/,
+  /^20\d{2}\/\d{1,2}\/\d{1,2}時点の情報となります$/,
+  /^表記は全て税込かつ、?お一人様あたりの(?:室料)?価格です$/,
+  /^非会員の方、?お一人様の場合料金が異な(?:る場合がございます|ります)$/, // パターンの表の注記（表の読み方が見る）
+  /^各種学生コースに付きましては店舗にお問合せ下さい$/,
+  /^(?:ワンドリンクオーダー制|ドリンク(?:バー)?オプション制)$/, // パターンの表の題（表の読み方が見る）
+  /^1人利用料金はございません$/, // 1 名様も通常の表（policies の solo と同じ）
+];
+const CALENDAR_RISK = /料金|価格|室料|円|休業|休み|閉店|割増|追加/;
+
+// カレンダーの文や、カレンダーの期間に掛かる告知が、その期間の料金・営業を変えるかもしれないか（CONVB-06）。
+// 載せないプランだけの話（ZEROカラの室料など）と、営業時間だけの話は変えない
+export function calendarNoteTouches(text) {
+  const clean = String(text ?? '').normalize('NFKC').replace(/\s+/g, '').replace(/[。.]+$/, '');
+  if (CALENDAR_KNOWN_NOTES.some((pattern) => pattern.test(clean))) return false;
+  if (SKIPPED_PLAN.test(clean) && !TOUCHES_SLOT.test(clean.replace(/フリータイム|フリー/g, '')) && !/休業|臨時休|閉店/.test(clean)) return false;
+  return CALENDAR_RISK.test(clean) || new RegExp(PERIOD_WORDS.source).test(clean);
 }
 
 // ---- 告知の期間（v2 maneki.js の告知の読み方の写し。v2 は理由だけを返すが、v3 では期間を返す） ----
@@ -529,7 +563,7 @@ function yearRules(today, reference) {
 export function noticeSpans(items, today) {
   const spans = [];
   let undated = null;
-  for (const { text: raw, reference } of items) {
+  for (const { text: raw, reference, tag } of items) {
     // 表示の文: 全体が短ければ全体、長ければその節（noticeText は空白を消すだけなので、節の数は同じ）
     const whole = String(raw ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim();
     const parts = whole.split(/[。※◆■●★☆]/);
@@ -550,7 +584,7 @@ export function noticeSpans(items, today) {
       }
       // 語が無くても、今日以降の日付（営業時間の変更・休業・催しなど）は期間にする（v2 の notice-date と同じ考え）
       for (const list of found) for (const span of list) if (Math.max(...[span.start, span.end].filter(Number.isFinite)) >= today) picked.add(span);
-      for (const span of picked) if (span.end >= today) spans.push({ start: span.start, end: span.end, text: display });
+      for (const span of picked) if (span.end >= today) spans.push({ start: span.start, end: span.end, text: display, ...(tag ? { tag } : {}) });
     }
   }
   return { undated, spans };
@@ -593,7 +627,12 @@ const newsDay = (notice) => (isDate(notice?.date ?? '') ? dayNumber(notice.date)
 function periodsFromNotices(shop, today, { skip = () => false, calendar = null } = {}) {
   const tableDay = pdfDay(shop) ?? today;
   const items = [];
-  for (const notice of shop.notices ?? []) if (notice?.text && !skip(notice)) items.push({ text: notice.text, reference: pdfDay(shop) });
+  for (const notice of shop.notices ?? []) {
+    if (!notice?.text || skip(notice)) continue;
+    // パターンの表の文（PDF の文字の並びの告知）。注記はパターンの表の読み方が分類する
+    const tag = hasPatternText(notice.text) ? 'pattern' : undefined;
+    items.push({ text: notice.text, reference: pdfDay(shop), tag });
+  }
   for (const notice of shop.news ?? []) {
     if (!notice?.text || notice.kind === 'special-hours') continue;
     items.push({ text: notice.text, reference: newsDay(notice) });
@@ -613,16 +652,26 @@ function periodsFromNotices(shop, today, { skip = () => false, calendar = null }
   }
   const periods = [];
   const notices = [];
+  const inCalendar = [];
   for (const span of [...spans, ...specialSpans]) {
-    if (calendar && span.start <= calendar.last && span.end >= calendar.first) continue;
-    if (calendar && span.start > calendar.last) continue; // カレンダーの後はどのみち不明（calendar_end）
+    // カレンダーの範囲に掛かる告知は捨てずに残す（料金・休業の語があれば、その日を rowFromCalendar が "?" にする）
+    if (calendar && span.start <= calendar.last && span.end >= calendar.first) {
+      if (span.tag === 'pattern') continue; // パターンの表の注記（readPatternTable が知らない文を notice_unclear にする）
+      inCalendar.push(span);
+      notices.push({ text: span.text, from: fromDayNumber(Math.max(span.start, calendar.first)), to: Number.isFinite(span.end) ? fromDayNumber(span.end) : null });
+      continue;
+    }
+    if (calendar && span.start > calendar.last) { // カレンダーの後はどのみち不明（calendar_end）。告知は表示に残す
+      if (span.tag !== 'pattern') notices.push({ text: span.text, from: fromDayNumber(span.start), to: Number.isFinite(span.end) ? fromDayNumber(span.end) : null });
+      continue;
+    }
     if (span.start <= tableDay) return { reason: 'period_no_table', detail: `notice ${span.text}` };
     const from = fromDayNumber(span.start);
     const to = Number.isFinite(span.end) ? fromDayNumber(span.end) : null;
     periods.push({ from, to, table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' });
     notices.push({ text: span.text, from, to });
   }
-  return { periods: mergeUnknown(periods), notices: dedupeNotices(notices) };
+  return { periods: mergeUnknown(periods), notices: dedupeNotices(notices), inCalendar };
 }
 
 // "?" の期間を日付の順に並べ、重なり・隣り合いをまとめる
@@ -684,6 +733,91 @@ function tableFromV2(plans, { customers } = {}) {
   return { table: out };
 }
 
+// ---- 古い形の表の注記（v2 は帯の時刻の右の注記だけを読む。「≪室料 30分≫」の見出しの行の備考と、表の下の ※ の文は v3 で読む） ----
+
+// 1 ページの注記の文。{ text, place: 'header'（30 分の見出しの行の備考）| 'footer'（※ で始まる行） }。※ で文に分ける
+export function oldNoteSentences(raw) {
+  const tokens = visibleTokens(raw);
+  if (!tokens) return [];
+  const out = [];
+  for (const line of linesOf(tokens)) {
+    const texts = line.tokens.map((token) => token.text);
+    const at = texts.findIndex((text) => /30分≫$/.test(text));
+    let body = null;
+    let place = 'footer';
+    if (at >= 0) {
+      const end = texts.findIndex((text, index) => index > at && text.startsWith('≪'));
+      body = texts.slice(at + 1, end < 0 ? undefined : end).join('');
+      place = 'header';
+    } else if (texts[0].startsWith('※')) body = texts.join('');
+    if (!body) continue;
+    for (const part of body.split('※')) {
+      const text = part.replace(/^備考欄/, '').replace(/[。.]+$/, '');
+      if (text) out.push({ text, place });
+    }
+  }
+  return out;
+}
+
+// 30 分の料金に関わらない決まった文
+const OLD_KNOWN_NOTES = [
+  /^ご利用は1時間からとなります。?(?:\(延長は30分単位で可能\))?$/, // min_stay（v2 が読む）
+  /^混雑時には、?ご利用時間(?:・組数)?を制限させていただく場合がございます。?(?:\(フリータイム(?:・まふ)?を除く\))?$/,
+  /^その他、?ご不明な点(?:や各キャンペーンの詳細)?は、?(?:公式HPまたは、?)?店頭スタッフへ(?:お気軽に)?お問い?合わせ(?:ください|下さい)$/,
+  /^掲載の価格は、?20\d{2}\/\d{1,2}\/\d{1,2}時点のものです$/,
+  /^記載したい事項が無ければ未記入にしてください$/, // 備考欄の書き方の見本が残ったもの
+  /^(?:ご入室後|途中から)のコース変更は(?:原則として)?(?:出来|でき)ません(?:のでご了承ください)?$/,
+  /^ご退出10分前のお電話はございません。?伝票のご退出時間をご確認ください$/,
+  /^家族割りは保護者様とご一緒にご利用される中・小学生の室料が無料となります$/, // 中学生以下（アプリの区分に無い）
+  /^(?:ワンドリンク:)?451円(?:\(税込\))?以上のドリンク(?:必須)?$/, // common の order_min_yen と同じ
+  /^12:00以降の延長に関しましては通常料金が加算されます$/, // 朝うたの後は 30 分の料金（表のとおり）
+  /^お1人様でご利用の場合、?非会員様での御利用の、?「一律価格」はご利用で一度のみのお支払いでございます$/, // v2 の flat
+  // 会員だけの利用の文。30 分の表に一般の金額が載っていれば、それは 30 分の話ではない（載っていなければ一般の列は無い）
+  /^(?:アプリ)?会員様?(?:限定|のみ)の?(?:コース|サービス)?(?:です|となります)?$/,
+  /^会員証が必要となります$/,
+  /^非会員の方は通常の時間制でのご案内となります$/, // 非会員は 30 分の料金（表のとおり）
+];
+// 1 名様が通常の表と同じ金額（v2 の soloIsGeneral が一般の欄を 1 名様の表にする）
+const OLD_SOLO_GENERAL = /^(?:お1人様料金は|お1人様でご利用の場合は、?)一般料金と同額です$|^お1人様・非会員様は一般料金となります$/;
+// 1 名様は料金が違うかもしれない（1 名様の表も一律価格も無ければ 1 名様は "?"。v2 の soloDiffers と同じ）
+const OLD_SOLO_HEDGE = /^お1人様でご利用の場合は、?料金が異なる場合がございます$/;
+const OLD_NON_MEMBER = /^非会員でご利用の場合は、?料金が異なります$/;
+// 載せないプランだけの話（文の頭がプランの名前）
+const OLD_OTHER_PLAN = /^(?:朝うた|ZEROカラ|まふ|小中学生|(?:昼|夜|深夜|週末)?フリー|\d時間パック)/;
+const OLD_SOLO_WORD = /1人|1名|一人|ひとり|名様[~〜]|名様以上|名様から/;
+const OLD_DRINK_WORD = /ドリンク|DB/;
+// 30 分の料金・利用のしかたに関わるかもしれない語（知らない文にあれば読まない）
+const OLD_RISK_WORD = /時間|料金|価格|室料|円|\+\d|割増|加算|延長|となります|ご案内|適用|限定|のみ|OPEN|CLOSE|閉店|営業|受付|\d{1,2}:\d{2}|\d{1,2}時/;
+
+const clockMinutes = (text) => {
+  const m = /^(翌)?(\d{1,2})(?::(\d{2})|時)$/.exec(text);
+  return m ? (m[1] ? 1440 : 0) + Number(m[2]) * 60 + Number(m[3] ?? 0) : null;
+};
+
+// 曜日と時刻だけの文（「※週末は7:00~12:00」「月~金8:30からになります」）で、最初の時刻が 30 分の最初の帯の始まりより前、
+// どの時刻も正午（帯の始まりが正午より後ならその始まり）までなら、朝うたなど 30 分の帯より前の時間の話
+function beforeSlots(text, firstStart) {
+  const times = [...text.matchAll(/翌?\d{1,2}(?::\d{2}|時)/g)].map((match) => clockMinutes(match[0]));
+  if (!times.length || times.some((value) => value === null || value > Math.max(firstStart, 720)) || !(times[0] < firstStart)) return false;
+  const rest = text.replace(/翌?\d{1,2}(?::\d{2}|時)/g, '')
+    .replace(/週末|平日|祝前日?|祝日?|曜日?|[月火水木金土日朝]|[~〜・、,()]|は|から|になります|となります|OPEN|まで|最終受付/g, '');
+  return rest === '';
+}
+
+// 注記の文を分ける。null（30 分の料金に関わらない）か 'solo_general'・'solo_hedge'・'solo'・'drink'・'non_member'・'unclear'
+export function classifyOldNote(text, firstStart) {
+  if (OLD_KNOWN_NOTES.some((pattern) => pattern.test(text))) return null;
+  if (OLD_SOLO_GENERAL.test(text)) return 'solo_general';
+  if (OLD_SOLO_HEDGE.test(text)) return 'solo_hedge';
+  if (OLD_NON_MEMBER.test(text)) return 'non_member';
+  if (OLD_OTHER_PLAN.test(text) && !/時間以上|30分|通常料金|一般料金/.test(text)) return null;
+  if (/朝うた/.test(text) && !OLD_SOLO_WORD.test(text) && !/時間以上|30分|通常料金|一般料金|円/.test(text)) return null;
+  if (OLD_SOLO_WORD.test(text)) return 'solo';
+  if (OLD_DRINK_WORD.test(text)) return 'drink';
+  if (beforeSlots(text, firstStart)) return null;
+  return OLD_RISK_WORD.test(text) ? 'unclear' : null;
+}
+
 // 1 名様の表（v2 の solo）を、通常の表と同じ時間帯の完全な表にする。1 名様の欄の無い時間帯は "?"（v2 は通常の料金を使うが、根拠が無い）
 function soloTableFromV2(soloPlans, regular) {
   const table = { customers: regular.customers, bands: regular.bands.map((band) => ({ ...band })), plans: [] };
@@ -722,9 +856,16 @@ function rowFromV2(id, shop, converted, today) {
   if (odd) return unknown(id, 'implausible', odd);
   const regular = tableFromV2(converted.regular?.[0]?.plans);
   if (!regular.table) return unknown(id, 'conversion_error', regular.detail);
+  // 料金表の注記（CONVB-01・CONVB-02）。30 分の料金を変えるかもしれない知らない文があれば読まない。
+  // 1 名様の知らない文は 1 名様だけを "?"、飲み物の知らない文は飲み物の条件だけを不明にする
+  const firstStart = clockMinutes(regular.table.bands[0].from);
+  const notes = (shop.tables ?? []).filter((raw) => raw?.length).flatMap(oldNoteSentences)
+    .map((note) => ({ ...note, kind: classifyOldNote(note.text, firstStart) }));
+  const soloUnknown = notes.some((note) => note.kind === 'solo');
+  const drinkUnknown = notes.some((note) => note.kind === 'drink');
   const tables = [regular.table];
   let soloIndex = null;
-  if (converted.solo?.length) {
+  if (converted.solo?.length && !soloUnknown) {
     const solo = soloTableFromV2(converted.solo[0].plans, regular.table);
     if (!solo) return unknown(id, 'conversion_error', 'v2-solo');
     tables.push(solo);
@@ -732,16 +873,19 @@ function rowFromV2(id, shop, converted, today) {
   }
   const notice = periodsFromNotices(shop, today);
   if (notice.reason) return unknown(id, notice.reason, notice.detail);
+  const unclear = notes.find((note) => note.kind === 'unclear'
+    || (note.kind === 'non_member' && regular.table.customers.includes('一般')));
+  if (unclear) return unknown(id, 'notice_unclear', `table-note ${unclear.text}`);
   const row = { id, status: 'priced', tables, schedule: { regular: part(0, notice.periods) } };
   if (soloIndex !== null) row.schedule.solo = part(soloIndex, notice.periods);
-  else if (converted.soloDiffers) row.schedule.solo = part('?', []);
+  else if (converted.soloDiffers || soloUnknown) row.schedule.solo = part('?', []);
   const fees = feesFromFlat(converted.flat);
   if (fees) {
     row.fees = fees;
     if (fees.length > 1) row.fee_overlap = '?';
   }
   // v2 の drink は店の表全体の文（ワンドリンクオーダー制）から決まり、全プランで同じ
-  if (converted.regular[0].plans.some((plan) => plan.drink === '1ドリンク別')) {
+  if (!drinkUnknown && converted.regular[0].plans.some((plan) => plan.drink === '1ドリンク別')) {
     row.order_requirements = [{ ...ONE_DRINK }];
     row.drink_bar = false;
   } else {
@@ -756,9 +900,11 @@ function rowFromV2(id, shop, converted, today) {
 // ---- 新しい形（カレンダーとパターンの表） ----
 
 const isCalendarNotice = (notice) => String(notice?.text ?? '').includes('特別料金表カレンダー');
+const hasPatternText = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '').includes('パターンごと料金');
 const hasPatternTable = (raw) => (raw ?? []).some((token) => norm(token[0]).includes('パターンごと料金'));
 
-function patternTable(read, label, nonMember) {
+// パターンの表の金額は会員の金額。一般（非会員）の金額は表に無いので、注記の有無にかかわらず "?"（CONVB-07。推測で埋めない）
+function patternTable(read, label) {
   const index = read.columns.indexOf(label);
   if (index < 0) return null;
   if (read.rows.some((row) => row.cells[index] === undefined)) return null;
@@ -768,7 +914,7 @@ function patternTable(read, label, nonMember) {
     bands,
     plans: read.rows.map((row, band) => ({
       kind: 'unit', name: '30分', category: 'slot', group: row.group, band, unit: 30,
-      rows: [{ label: '全日', days: [...WEEK], prices: [row.cells[index], nonMember ? '?' : row.cells[index]] }],
+      rows: [{ label: '全日', days: [...WEEK], prices: [row.cells[index], '?'] }],
     })),
   };
 }
@@ -818,22 +964,23 @@ function rowFromCalendar(id, shop, today) {
   const onTable = pages.find((raw) => (raw ?? []).some((token) => norm(token[0]) === '特別料金表カレンダー'));
   const calendar = onTable ? readCalendarTokens(onTable, reference) : readCalendarText(calendarNotice.text, reference);
   if (calendar.reason) return unknown(id, calendar.reason, calendar.detail);
+  // カレンダーの下の知らない文が料金・休業に触れていれば、パターンの金額が当たるか分からない
+  const calendarNote = calendar.notes.find(calendarNoteTouches);
+  if (calendarNote) return unknown(id, 'notice_unclear', `calendar-note ${calendarNote}`);
 
   // 表: パターンごと（全員か 2名様以上）と、1名様のパターンの表
-  const nonMember = group.flags.includes('nonMember') || group.flags.includes('nonMemberSolo');
   // カレンダーに出てくるパターンの表だけを作る（指されない表は誤り）
   const used = new Set(calendar.days.map((day) => day.label).filter(Boolean));
   const raw = [];
   const regularOf = new Map();
   for (const label of group.columns.filter((item) => used.has(item))) {
-    const table = patternTable(group, label, nonMember);
+    const table = patternTable(group, label);
     if (table) regularOf.set(label, raw.push(table) - 1);
   }
   const soloOf = new Map();
   if (merged.solo) {
-    const soloNonMember = merged.solo.flags.includes('nonMember') || merged.solo.flags.includes('nonMemberSolo');
     for (const label of merged.solo.columns.filter((item) => used.has(item))) {
-      const table = patternTable(merged.solo, label, soloNonMember);
+      const table = patternTable(merged.solo, label);
       if (table) soloOf.set(label, raw.push(table) - 1);
     }
   }
@@ -846,7 +993,13 @@ function rowFromCalendar(id, shop, today) {
   });
   if (notice.reason) return unknown(id, notice.reason, notice.detail);
 
+  // カレンダーの範囲に掛かる告知で、料金・休業の語があるものの日は "?"
+  const touched = notice.inCalendar.filter((span) => calendarNoteTouches(span.text));
   const daysFor = (map) => calendar.days.map(({ date, label }) => {
+    const n = dayNumber(date);
+    if (touched.some((span) => span.start <= n && n <= span.end)) {
+      return { date, table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' };
+    }
     if (label === null) return { date, table: '?', label: '特別料金表カレンダー（読めない日）', reason: 'period_unknown' };
     if (!map.has(label)) return { date, table: '?', label: `${label === '通常' ? '通常' : `パターン${label}`}（公式の料金表に無い）`, reason: 'period_unknown' };
     return { date, table: index[map.get(label)], label: label === '通常' ? '通常' : `パターン${label}` };
@@ -856,8 +1009,15 @@ function rowFromCalendar(id, shop, today) {
   const schedule = { regular: { base: '?', periods: [...periodsFromDays(daysFor(regularOf)), tail] } };
   if (merged.solo) schedule.solo = { base: '?', periods: [...periodsFromDays(daysFor(soloOf)), { ...tail }] };
   else if (group.flags.includes('nonMemberSolo') || !group.all) schedule.solo = { base: '?', periods: [] };
+  // 告知で "?" にした日だけを指していた表は外す（どの schedule からも指されない表は検査に通らない）
+  const usedTables = [...new Set(Object.values(schedule).flatMap((item) => item.periods.map((period) => period.table))
+    .filter(Number.isInteger))].sort((a, b) => a - b);
+  if (!usedTables.length) return unknown(id, 'notice_unclear', 'calendar-all-days-noticed');
+  for (const item of Object.values(schedule)) {
+    for (const period of item.periods) if (Number.isInteger(period.table)) period.table = usedTables.indexOf(period.table);
+  }
 
-  const row = { id, status: 'priced', tables, schedule };
+  const row = { id, status: 'priced', tables: usedTables.map((at) => tables[at]), schedule };
   const requirement = requirements[0];
   if (requirement?.order) row.order_requirements = [requirement.order];
   if (requirement?.fee) row.fees = [requirement.fee];
@@ -866,7 +1026,10 @@ function rowFromCalendar(id, shop, today) {
   if (!requirement?.order && !requirement?.fee) row.order_requirements = unknownOrder();
   const minStay = Math.max(group.minStay, merged.solo?.minStay ?? 0);
   if (minStay) row.min_stay = minStay;
-  row.notices = [{ text: shown(calendarNotice?.text ?? '特別料金表カレンダー'), from: calendar.days[0].date, to: calendar.days.at(-1).date }];
+  row.notices = dedupeNotices([
+    { text: shown(calendarNotice?.text ?? '特別料金表カレンダー'), from: calendar.days[0].date, to: calendar.days.at(-1).date },
+    ...notice.notices,
+  ]);
   return row;
 }
 

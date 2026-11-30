@@ -26,7 +26,7 @@ import requests
 
 import crawl_plan
 from jankara_periods import current_period, tables_for_day  # noqa: F401  (for_publish は publish.py が使う)
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 BASE_URL = "https://jankara.ne.jp/shop/{}/"
 USER_AGENT = "jankara-price-navi/1.0 (personal price comparison)"
@@ -253,21 +253,67 @@ def parse_period_tabs(soup, today: date) -> list[dict] | None:
     return spans
 
 
+# 「…料金を適用」「…料金を実施」の告知（ALERT_WORDS に無い名前の特別料金も残す。v3 の変換が期間を読む）
+APPLY_SENTENCE = re.compile(r"料金を(?:適用|実施)")
+# 料金の欄の中で、特別料金の告知が書かれる欄（今の公式ページの「例外店舗」の欄）。この欄の文は語にかかわらず残す
+NOTICE_BOX_CLASS = "price-special__txt"
+# 文の塊の境になる要素。これ以外（<br>・<span>・<strong> など）は文の途中に入っても文を切らない
+BLOCK_TAGS = {"address", "article", "aside", "blockquote", "dd", "div", "dl", "dt", "figure", "footer", "form",
+              "h1", "h2", "h3", "h4", "h5", "h6", "header", "li", "main", "nav", "ol", "p", "section", "ul"}
+
+
+def _block_texts(section) -> list[tuple[str, bool]]:
+    """料金の欄の文字を、塊（div・p・li など）ごとにつないだ (文字, 告知の欄の中か) の並び。
+
+    <br>・<span> などは文を切らない（文字の間の空白も除く）。読点（、）で終わる塊は、次の塊とつなぐ
+    （「12月の金土日、</div><div>12月21日～…」の後ろだけを読まない）。"""
+    blocks: list[list] = []
+    current = None
+    for text in section.find_all(string=True):
+        if type(text) is not NavigableString or not text.strip():
+            continue  # コメント・CDATA など
+        block = next((parent for parent in text.parents if parent is section or parent.name in BLOCK_TAGS), section)
+        if block is not current:
+            current = block
+            in_box = any(NOTICE_BOX_CLASS in (parent.get("class") or []) for parent in [block, *block.parents]
+                         if getattr(parent, "get", None))
+            blocks.append(["", in_box])
+        blocks[-1][0] += re.sub(r"\s+", "", text.replace("\xa0", " "))
+    joined: list[tuple[str, bool]] = []
+    for text, in_box in blocks:
+        if joined and re.search(r"[、，,]$", joined[-1][0]):
+            joined[-1] = (joined[-1][0] + text, joined[-1][1] or in_box)
+        else:
+            joined.append((text, in_box))
+    return joined
+
+
 def alert_sentences(section) -> list[str]:
     """料金表の外に書かれた特別料金の告知の文（「12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。」など）。
 
     alerts は語だけで、期間の日付が残らない。v3 の変換（scripts/v3/jankara.mjs）が日付を読めるよう、原文を残す。
-    ALERT_WORDS を含む文と、日付つきの「通常料金」の文を、出てきた順に重複なく返す。
+    ALERT_WORDS を含む文・「…料金を適用」の文・日付つきの「通常料金」の文と、告知の欄の文すべてを、出てきた順に重複なく返す。
     """
     sentences: list[str] = []
-    for text in section.stripped_strings:
-        for sentence in re.split(r"(?<=。)", clean(text)):
+    for text, in_box in _block_texts(section):
+        for sentence in re.split(r"(?<=。)", text):
             sentence = sentence.strip()
             if not sentence or len(sentence) > ALERT_TEXT_LIMIT or sentence in sentences:
                 continue
-            if ALERT_WORDS.search(sentence) or RESUME_SENTENCE.search(sentence):
+            if (in_box or ALERT_WORDS.search(sentence) or RESUME_SENTENCE.search(sentence)
+                    or APPLY_SENTENCE.search(sentence)):
                 sentences.append(sentence)
     return sentences
+
+
+def alert_words_outside(soup, section) -> bool:
+    """料金の欄の外（コメント・script・style を除く）に告知の語があるか。告知が欄の外に移った疑い"""
+    for text in soup.find_all(string=ALERT_WORDS):
+        if type(text) is not NavigableString or text.parent.name in ("script", "style", "noscript", "title"):
+            continue
+        if section is None or section not in text.parents:
+            return True
+    return False
 
 
 def parse_shop(number: int, html: str, today: date | None = None) -> dict:
@@ -327,14 +373,18 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
         regular, solo, _ = tables_for_day(periods, unperiod, today)
 
     # 料金表の外に書かれた特別料金の告知を拾う（表は解析済みなので取り除く）
+    # alert_texts が None の店は、告知を読めていない（料金の欄が無い・告知の語が欄の外にある）。
+    # v3 の変換は「告知なし」とせず、店を不明にする。v2 の alerts は今までどおり料金の欄の中だけ
     alerts = []
-    alert_texts: list[str] = []
+    alert_texts: list[str] | None = None
     section = soup.find(id="price")
     if section:
         for tag in section.find_all(["style", "script", "table"]):
             tag.decompose()
         alerts = sorted(set(ALERT_WORDS.findall(section.get_text())))
         alert_texts = alert_sentences(section)
+    if alert_words_outside(soup, section):
+        alert_texts = None
 
     return {
         "id": number,
@@ -347,7 +397,7 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
         "lat": lat,
         "lng": lng,
         "alerts": alerts,
-        # alerts の語を含む告知の原文（期間の日付は v3 の変換が読む）。配信 v2 では外す
+        # 告知の原文（期間の日付は v3 の変換が読む）。読めていなければ None。配信 v2 では外す
         "alert_texts": alert_texts,
         # 「全プランでソフトドリンクが無料飲み放題」の文があるか（v3 の変換が読む）。配信 v2 では外す
         "soft_drink_included": soft_drink_included,
@@ -606,6 +656,12 @@ def commit(shops: dict[int, dict], missing: list[int] | None = None) -> None:
     save([merged[number] for number in sorted(merged)], now)
 
 
+def unread_notices(shops: dict[int, dict]) -> list[int]:
+    """告知を読めなかった（alert_texts が None の）店の番号。閉店の店は数えない"""
+    return sorted(number for number, shop in shops.items()
+                  if "alert_texts" in shop and shop["alert_texts"] is None and not shop.get("closed"))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ジャンカラ料金表の自動更新")
     parser.add_argument("--start", type=int, default=1, help="開始番号 (既定: 1)")
@@ -633,6 +689,11 @@ def main() -> int:
         return 1
 
     print(f"\n店舗 {len(shops)} 件 / 取得失敗 {len(failed)} 件")
+    unread = unread_notices(shops)
+    if unread:
+        # 料金の欄が無い・告知が欄の外に移った店。v3 の変換はこれらの店を不明（period_undatable）にする
+        print(f"::warning::特別料金の告知を読めなかった店 {len(unread)} 件（料金の欄が無いか、告知の語が欄の外にある）: "
+              f"{unread[:20]}", flush=True)
     if failed:
         print(f"取得失敗の番号: {failed}", file=sys.stderr)
     if args.dry_run:

@@ -109,7 +109,9 @@
             "after_plan": {
               "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_after_plan" }]
             },
-            "horizon_days": { "$ref": "#/$defs/rule_horizon" },
+            "horizon_days": {
+              "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_horizon" }]
+            },
             "order_min_yen": {
               "anyOf": [{ "const": "unknown" }, { "$ref": "#/$defs/rule_order_min_yen" }]
             }

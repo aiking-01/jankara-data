@@ -46,7 +46,9 @@ v3 の変換は `scripts/v3/<チェーン>.mjs`（か `.py`）に置き、`build
 - **チェーンの全店を 1 行ずつ書く。** 金額を出せない店も `{"id": …, "status": "unknown", "reason": "<コード>"}` で書く
   （理由のコードは SPEC.md 8 章）。行の無い店は「取得していない」（`not_collected`）として扱われる。
 - id は v2 と同じ値・同じ型（ジャンカラは整数、ほかは文字列）。
-- 書き出しは必ず `writeLines` を使う。id の順に並べ、検査に通らなければ書かずに例外を投げる。
+- 書き出しは必ず `writeLines` を使う。id の順に並べる。検査に通らない店の行は、その店だけ `conversion_error` の不明に置き換えて
+  残りを書き、`::warning::` を出す（置き換えた id は戻り値の `replaced`）。本体の形の誤り（同じ id など）と common・chains の誤りは、
+  書かずに例外を投げる（SPEC.md 2.4）。試験では `{ strict: true }` を渡して、店の行の誤りでも例外にする（置き換えで誤りを見逃さない）。
 
 ```js
 import { writeLines } from './lib.mjs';
@@ -73,9 +75,11 @@ writeLines('build/v3/bigecho.jsonl', 'bigecho', rows, { precedence: CHAIN_PRECED
 | `REASONS`、`SHOP_REASONS`、`PERIOD_REASONS` | 理由のコード |
 | `validateRow(row, { name, idType, precedence })` | 1 行の検査。誤りの文の配列（空なら合格） |
 | `checkLines(text, { name, precedence })`、`readLines(path)` | 本体全体の検査と読み込み |
-| `canonicalJson`、`compareIds`、`headerFor`、`writeLines` | 決まった書き方と書き出し |
+| `canonicalJson`、`compareIds`、`headerFor`、`writeLines(path, name, rows, { precedence, strict, log })` | 決まった書き方と書き出し。戻り値 `{count, bytes, replaced}` |
+| `conversionErrorRow(row, problems, options)` | 検査に通らない行を、その店だけ `conversion_error` の不明の行にする（`writeLines` が使う） |
 
-コマンド: `node scripts/v3/lib.mjs check build/v3/*.jsonl` で検査できる（誤りがあれば終了コード 1）。
+コマンド: `node scripts/v3/lib.mjs check build/v3/*.jsonl` で検査できる（誤りがあれば終了コード 1）。チェーンの `day_precedence` は
+受け取らず既定の優先で確かめる。公開（publish_v3）は `checkLines` に common の優先を渡して確かめるので、結果が違いうる。
 
 ## 変換の決まり（SPEC.md 5 章の要点）
 

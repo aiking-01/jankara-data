@@ -376,13 +376,42 @@ test('区分が会員・一般だけの店は、表の区分もその 2 つ', ()
   assert.ok(row.tables[0].plans.every((p) => p.customers === undefined && p.rows.every((r) => r.prices.length === 2)));
 });
 
-test('営業時間: 1 つの範囲は全曜日。24 時間営業・曜日ごとの表記は文だけ（開店・閉店は分からない扱い）', () => {
+test('営業時間: 1 つの範囲は全曜日。読めない曜日ごとの表記は文だけ（開店・閉店は分からない扱い）', () => {
   assert.deepEqual(J.parseHours('10:00〜24:00').week.sun, ['10:00', '24:00']);
   assert.deepEqual(J.parseHours('8:00〜5:00').week.fri, ['08:00', '29:00']);
-  assert.deepEqual(J.parseHours('24時間営業'), { text: '24時間営業' });
-  assert.deepEqual(J.parseHours('11:00〜5:00（土日祝10:00〜）'), { text: '11:00〜5:00（土日祝10:00〜）' });
+  assert.deepEqual(J.parseHours('11:00〜翌5:00').week.mon, ['11:00', '29:00']);
   assert.equal(J.parseHours(''), null);
+  // 「金祝前…11:00〜終日」のような表記は今のエンジン（web/engine.js）も読まないので、文だけ
+  const mixed = '月〜木…11:00〜5:00金祝前…11:00〜終日土…24時間営業日祝…〜5:00';
+  assert.deepEqual(J.parseHours(mixed), { text: mixed });
   assert.equal(priced(clone(sourceShops.get(115))).hours.week, undefined);
+  for (const text of ['11:00〜5:00（土日祝10:00〜23:00）', '11:00〜5:00（土日祝は10:00〜）', '11:00〜5:00（年末年始10:00〜）', '11:00〜5:00（土日祝5:00〜）']) {
+    assert.deepEqual(J.parseHours(text), { text }, text);
+  }
+});
+
+test('営業時間（画面で見つけた件）: 「24時間営業」「24時間」は全曜日 05:00〜29:00（営業日の境から次の境まで、日をまたいでつながる）', () => {
+  const all = Object.fromEntries(L.WEEK.map((day) => [day, ['05:00', '29:00']]));
+  assert.deepEqual(J.parseHours('24時間営業'), { text: '24時間営業', week: all });
+  assert.deepEqual(J.parseHours(' 24時間 '), { text: '24時間', week: all });
+  // 実データの 24 時間営業の店（8 番）: 行が検査に通り、営業時間を持つ
+  const row = priced(clone(sourceShops.get(8)));
+  assert.deepEqual(row.hours.week, all);
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+});
+
+test('営業時間（画面で見つけた件）: 「11:00〜5:00（土日祝10:00〜）」は平日 11:00〜29:00、土日・祝日 10:00〜29:00（閉店は書かれた 1 つ）', () => {
+  const hours = J.parseHours('11:00〜5:00（土日祝10:00〜）');
+  assert.equal(hours.text, '11:00〜5:00（土日祝10:00〜）');
+  for (const day of ['mon', 'tue', 'wed', 'thu', 'fri']) assert.deepEqual(hours.week[day], ['11:00', '29:00'], day);
+  for (const day of ['sat', 'sun', 'hol']) assert.deepEqual(hours.week[day], ['10:00', '29:00'], day);
+  assert.equal(hours.week.pre_hol, undefined);
+  assert.deepEqual(J.parseHours('11:00〜5:00（土日祝8:00〜）').week.sun, ['08:00', '29:00']);
+  // 実データの 160 番（窓の読めないプランがあって unknown の店。unknown の行にも営業時間を写す）
+  const row = convert(clone(sourceShops.get(160)));
+  assert.equal(row.status, 'unknown');
+  assert.deepEqual(row.hours.week.sat, ['10:00', '29:00']);
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
 });
 
 // ---- 表の注記 ----
@@ -458,8 +487,9 @@ test('16 店を変換して書き出す: 検査に通り、同じ入力は同じ
   try {
     const first = join(dir, 'a', 'jankara.jsonl');
     const second = join(dir, 'b', 'jankara.jsonl');
-    L.writeLines(first, 'jankara', result.rows);
-    L.writeLines(second, 'jankara', J.convertJankara(clone(source), { today: TODAY }).rows.reverse());
+    // strict: 検査に通らない行を conversion_error に置き換えずに例外にする（置き換えで試験が通らないように）
+    assert.deepEqual(L.writeLines(first, 'jankara', result.rows, { strict: true }).replaced, []);
+    L.writeLines(second, 'jankara', J.convertJankara(clone(source), { today: TODAY }).rows.reverse(), { strict: true });
     assert.equal(readFileSync(first, 'utf8'), readFileSync(second, 'utf8'));
     const { errors, rows, header } = L.checkLines(readFileSync(first, 'utf8'), { name: 'jankara' });
     assert.deepEqual(errors, []);
@@ -488,6 +518,7 @@ test('コマンド: --source --out --today で書き、lib の検査に通る（
     const run = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'jankara.mjs'), '--source', join(FIXTURES, 'source_shops.json'), '--out', out, '--today', TODAY], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /"priced":14/);
+    assert.doesNotMatch(run.stdout, /conversion_error/); // writeLines が検査に通らない行を置き換えていない
     const check = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'lib.mjs'), 'check', out], { encoding: 'utf8' });
     assert.equal(check.status, 0, check.stdout + check.stderr);
     const bad = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'jankara.mjs'), '--bogus', 'x'], { encoding: 'utf8' });
@@ -546,4 +577,81 @@ test('飲み物: 「全プランでソフトドリンクが無料飲み放題」
   const closed = convert({ ...baseShop(), soft_drink_included: true, closed: true });
   assert.equal(closed.status, 'unknown');
   assert.equal(closed.drink_bar, undefined);
+});
+
+// ---- 独立レビューの指摘（G3）----
+
+const seasonDays = (row) => row.schedule.regular.periods.filter((p) => p.table === '?').map((p) => [p.from, p.to]);
+
+test('CONVA-05: 終わりの月を省いた月またぎ「12月28日～4日」は翌月の 4 日まで。同じ月の「12月29日～31日」はその月', () => {
+  const crossing = J.resolveNotice(J.parseNoticeSentence('12月28日～4日は年末年始料金を適用いたします。'), TODAY);
+  assert.equal(crossing.from, '2026-12-28');
+  assert.equal(crossing.to, '2027-01-04');
+  assert.equal(crossing.dates.length, 8);
+  // 12/4 以降に変換しても、今季の 12/28〜1/4（1 年近くにはしない）
+  const later = J.resolveNotice(J.parseNoticeSentence('12月29日～3日は年末年始料金を適用いたします。'), '2026-12-10');
+  assert.deepEqual([later.from, later.to], ['2026-12-29', '2027-01-03']);
+  const sameMonth = J.resolveNotice(J.parseNoticeSentence('12月29日～31日は年末年始料金を適用いたします。'), TODAY);
+  assert.deepEqual([sameMonth.from, sameMonth.to, sameMonth.dates.length], ['2026-12-29', '2026-12-31', 3]);
+  // 店の行でも、12/28 と 1/4 が不明の期間に入る
+  const row = priced(baseShop({ alerts: ['年末年始'], alert_texts: ['12月28日～4日は年末年始料金を適用いたします。'] }));
+  assert.deepEqual(seasonDays(row), [['2026-12-28', '2027-01-04']]);
+});
+
+test('CONVA-01: タグで切れた告知の断片（「12月の金土日、」で終わる・「、」で始まる）が残っていれば、後ろだけを読まず period_undatable', () => {
+  for (const texts of [
+    ['12月の金土日、', '12月21日～1月3日は年末年始料金を適用いたします。'],
+    ['12月の金土日', '、12月21日～1月3日は年末年始料金を適用いたします。'],
+  ]) {
+    const row = convert(baseShop({ alerts: ['年末年始'], alert_texts: texts }));
+    assert.equal(row.status, 'unknown', texts.join(' / '));
+    assert.equal(row.reason, 'period_undatable', texts.join(' / '));
+  }
+  // つながった文なら 12 月の金土日も不明の期間に入る（update_prices.py が文をつないで残す）
+  const row = priced(baseShop({ alerts: ['年末年始'], alert_texts: [NOTICE, RESUME] }));
+  assert.ok(seasonDays(row).some(([from, to]) => from <= '2026-12-04' && '2026-12-04' <= to));
+});
+
+test('CONVA-06: 告知の語に無い名前の特別料金（クリスマス料金）も期間として読む。読めない「料金」の文は period_undatable', () => {
+  const row = priced(baseShop({ alerts: [], alert_texts: ['12月24日～12月25日はクリスマス料金を適用いたします。'] }));
+  assert.deepEqual(seasonDays(row), [['2026-12-24', '2026-12-25']]);
+  assert.match(row.schedule.regular.periods[0].label, /クリスマス料金/);
+  assert.equal(row.notices.length, 1);
+  for (const text of ['12月24日はクリスマス料金となります。', 'クリスマスは特別な料金です。']) {
+    const unknown = convert(baseShop({ alerts: [], alert_texts: [text] }));
+    assert.equal(unknown.reason, 'period_undatable', text);
+  }
+  // 日付つきの「通常料金」の文と、料金に触れない文は期間を作らない
+  const plain = priced(baseShop({ alerts: [], alert_texts: [RESUME, 'ご予約はお早めにお願いいたします。'] }));
+  assert.deepEqual(plain.schedule.regular.periods, []);
+  assert.equal(plain.notices, undefined);
+});
+
+test('M1SILENT-02: 告知の欄を読めていない店（alert_texts が null・欄が無い）は、告知の語が無くても period_undatable', () => {
+  for (const value of [null, undefined]) {
+    const shop = baseShop({ alerts: [] });
+    if (value === undefined) delete shop.alert_texts;
+    else shop.alert_texts = value;
+    const row = convert(shop);
+    assert.equal(row.status, 'unknown', String(value));
+    assert.equal(row.reason, 'period_undatable', String(value));
+    assert.match(row.detail, /告知の文が残っていない/);
+  }
+  // 空の配列は「欄を読んで告知が無かった」
+  assert.equal(convert(baseShop({ alerts: [], alert_texts: [] })).status, 'priced');
+});
+
+test('CONVA-07: 金額の行が 1 つも無いプランの店は unreadable。想定外の例外も、その店だけ conversion_error にして変換を続ける', () => {
+  const empty = baseShop();
+  empty.regular[1].plans[0].days = [];
+  const row = convert(empty);
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'unreadable');
+  assert.match(row.detail, /金額の行が無い/);
+  const broken = baseShop({ id: 7002 });
+  broken.regular[0].plans = null;
+  const result = J.convertJankara({ shops: [baseShop(), broken, empty] }, { today: TODAY });
+  assert.deepEqual(result.rows.map((r) => [r.id, r.status, r.reason]), [[7001, 'priced', undefined], [7002, 'unknown', 'conversion_error'], [7001, 'unknown', 'unreadable']]);
+  assert.match(result.rows[1].detail, /TypeError/);
+  for (const r of result.rows) assert.deepEqual(L.validateRow(r, { name: 'jankara', idType: 'int' }), []);
 });

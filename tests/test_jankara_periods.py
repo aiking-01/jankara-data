@@ -1,4 +1,5 @@
 """ジャンカラの期間ごとの料金タブ（2026-11-30 の公式ページ）を読む。"""
+import re
 import sys
 import unittest
 from datetime import date
@@ -133,10 +134,58 @@ class PeriodTabsTest(unittest.TestCase):
         ])
         other = (ROOT / "tests" / "fixtures" / "jankara_shop226_two_ldjson_20261130.html").read_text(encoding="utf-8")
         self.assertEqual(u.parse_shop(226, other, date(2026, 11, 30))["alert_texts"], shop["alert_texts"])
-        # 告知のない店は空。表の中の注記（※金・土・祝前日の…）や料金表の見出しは入れない
-        plain = u.parse_shop(4, self.html.replace("年末年始", "").replace("通常料金です", ""), date(2026, 11, 30))
+        # 告知のない店（告知の欄が空）は空。表の中の注記（※金・土・祝前日の…）や料金表の見出しは入れない
+        bare = re.sub(r'<div class="ex">[^<]*(?:<br>)?</div>', "", self.html)
+        self.assertNotIn("年末年始料金", bare)
+        plain = u.parse_shop(4, bare, date(2026, 11, 30))
         self.assertEqual(plain["alerts"], [])
         self.assertEqual(plain["alert_texts"], [])
+
+    NOTICE_DIV = '<div class="ex">12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。<br></div>'
+    NOTICE = "12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。"
+
+    def test_alert_texts_join_a_sentence_split_by_tags(self):
+        # CONVA-01: 告知の文が <br>・<span> や塊の境で切れても、後ろの断片だけを残さず、1 つの文として残す
+        self.assertIn(self.NOTICE_DIV, self.html)
+        for split in (
+            '<div class="ex">12月の金土日、<br>\n\t\t12月21日～1月3日は年末年始料金を適用いたします。<br></div>',
+            '<div class="ex"><span>12月の金土日、</span><strong>12月21日～1月3日</strong>は年末年始料金を適用いたします。</div>',
+            '<div class="ex">12月の金土日、</div>\n<div class="ex">12月21日～1月3日は年末年始料金を適用いたします。</div>',
+        ):
+            shop = u.parse_shop(4, self.html.replace(self.NOTICE_DIV, split), date(2026, 11, 30))
+            self.assertEqual(shop["alert_texts"], [self.NOTICE, "※1月4日以降は通常料金です。"], split)
+            self.assertEqual(shop["alerts"], ["年末年始"])
+
+    def test_alert_texts_keep_notices_with_other_names(self):
+        # CONVA-06: 告知の語（ALERT_WORDS）に無い名前の特別料金も残す（v3 が期間として読むか、読めなければ店を不明にする）
+        html = self.html.replace("年末年始料金を適用", "クリスマス料金を適用")
+        shop = u.parse_shop(4, html, date(2026, 11, 30))
+        self.assertEqual(shop["alerts"], [])
+        self.assertEqual(shop["alert_texts"][0], "12月の金土日、12月21日～1月3日はクリスマス料金を適用いたします。")
+        # 告知の欄（price-special__txt）の文は、語にかかわらずすべて残す
+        boxed = self.html.replace(self.NOTICE_DIV, '<div class="ex">12月24日はクリスマス料金となります。</div>')
+        self.assertEqual(u.parse_shop(4, boxed, date(2026, 11, 30))["alert_texts"],
+                         ["12月24日はクリスマス料金となります。", "※1月4日以降は通常料金です。"])
+        # 料金の欄の、告知の欄の外にある文は今までどおり（1 名様の追加料金の案内などは入れない）
+        self.assertNotIn("1名様は追加料金が発生する時間帯がございます。", shop["alert_texts"])
+
+    def test_alert_texts_are_none_when_the_price_section_is_not_read(self):
+        # M1SILENT-02: 料金の欄（id="price"）が無い・告知が欄の外に移った店は、告知を読めていない（None）。
+        # 「告知なし」（空のリスト）にしない。v2 の alerts は今までどおり
+        self.assertEqual(self.html.count('id="price"'), 1)
+        no_section = u.parse_shop(4, self.html.replace('id="price"', 'id="price-moved"'), date(2026, 11, 30))
+        self.assertIsNone(no_section["alert_texts"])
+        self.assertEqual(no_section["alerts"], [])
+        self.assertTrue(no_section["regular"])
+        moved = self.html.replace(self.NOTICE_DIV, "").replace("</body>", self.NOTICE_DIV + "</body>")
+        shop = u.parse_shop(4, moved, date(2026, 11, 30))
+        self.assertIsNone(shop["alert_texts"])
+        self.assertEqual(shop["alerts"], [])
+        # コメントの中の「年末年始」（今の公式ページにある）は数えない
+        self.assertEqual(u.parse_shop(4, self.html, date(2026, 11, 30))["alert_texts"][0], self.NOTICE)
+        # v2 の公開には出ない
+        no_section.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+        self.assertNotIn("alert_texts", publish.compact_shop(no_section, 0))
 
     def test_alert_texts_do_not_change_the_v2_output(self):
         # 配信 v2 の出力（dist/jankara.json.xz の元）は、alert_texts があってもなくてもバイト単位で同じ

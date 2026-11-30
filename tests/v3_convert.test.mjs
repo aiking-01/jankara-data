@@ -77,7 +77,9 @@ test('1 つの変換が例外を出しても、その名前だけ外してほか
     assert.ok(!existsSync(join(build, 'bigecho.jsonl')));
     assert.ok(!existsSync(join(build, 'bigecho.jsonl.tmp')), '書きかけも残さない');
     assert.ok(existsSync(join(build, 'maneki.jsonl')), '後の変換も動く');
-    assert.match(logs, /^::warning::v3 bigecho: .*manifest から外し/m);
+    assert.match(logs, /^::warning::v3 bigecho: .*前回の項目を残します/m); // IINTENT-03: 端末から消さない
+    assert.doesNotMatch(logs, /端末から消えます/);
+    assert.match(JSON.parse(readFileSync(join(build, 'convert.json'), 'utf8')).failed.bigecho, /boom bigecho/);
     assert.doesNotMatch(logs, /::error::/);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -129,6 +131,7 @@ test('前の回の本体（*.jsonl）と書きかけ（*.tmp）を始めに消�
     writeFileSync(join(fx.build, 'gone.jsonl'), 'old\n');
     writeFileSync(join(fx.build, 'x.jsonl.tmp'), 'old\n');
     writeFileSync(join(fx.build, 'keep.txt'), 'note\n');
+    writeFileSync(join(fx.build, 'hold.json'), '{"bigecho":"old"}\n'); // 前の回の validate の記録を今回に持ち越さない
     const status = convertV3({ root: fx.root, today: TODAY, converters: fx.converters, log: () => {} });
     assert.equal(status.ok, true);
     const left = readdirSync(fx.build).sort();

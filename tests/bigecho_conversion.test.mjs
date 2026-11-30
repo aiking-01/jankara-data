@@ -330,3 +330,22 @@ test('1 人の追加料金がある 30 分表と、何も書いていない 30 �
     ? { ...section, note: section.note.replace(/◆ひとりカラオケのお客様は、 上記価格より30分毎に＋50円\(税込\)。/, '') } : section));
   assert.equal(convertSections(sections).reason, 'solo-note');
 });
+
+// ---- v3 だけが渡す引数（keepAmbiguous・explicitDays）。既定の動きは変えない ----
+
+test('既定（v2）は、ドリンクバー付の表から 1ドリンク別と同じ区分を消し、「平日」の行に公式の列の曜日を添えない。v3 の引数のときだけ残す（be-1116）', () => {
+  const v3shops = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url), 'utf8')).shops;
+  const shop = v3shops['be-1116'];
+  const run = (options) => convertBigEcho(shop.sections, shop.hours, { today: '2026-11-30', periodCheck: false, ...options });
+  const slot = (result) => plansOf(result, 'regular', '30分');
+  const rowsOf = (result) => result.regular.flatMap((table) => table.plans).flatMap((plan) => plan.days);
+  const v2 = run({});
+  assert.deepEqual(slot(v2).map((plan) => plan.drink), ['1ドリンク別']);
+  assert.ok(rowsOf(v2).every((row) => !('columnDays' in row)));
+  assert.ok(rowsOf(v2).some((row) => row.day === '平日'));
+  const v3 = run({ keepAmbiguous: true, explicitDays: true });
+  assert.deepEqual(slot(v3).map((plan) => plan.drink).sort(), ['1ドリンク別', 'ドリンクバー付']);
+  const bar = slot(v3).find((plan) => plan.drink === 'ドリンクバー付');
+  assert.deepEqual(bar.days.map((row) => [row.day, row.columnDays ?? null, row.prices]),
+    [['土日祝', null, { 会員: 340, 一般: 410 }], ['平日', '月火水木金祝前', { 会員: 300, 一般: 350 }]]);
+});

@@ -1,5 +1,5 @@
 // scripts/v3/maneki.mjs（まねきねこの v3 変換）の試験。公式には行かない。今日の日付は引数で渡す。
-// 入力は tests/fixtures/v3/maneki/shops.json（2026-11-30 の source/maneki_prices.json から写した 21 店）と、それを試験の中で書き換えた写し。
+// 入力は tests/fixtures/v3/maneki/shops.json（2026-11-30 の source/maneki_prices.json から写した 23 店）と、それを試験の中で書き換えた写し。
 // 実データ（source/maneki_prices.json・build/maneki.json）を使う試験は、ファイルがなければ飛ばす。
 // 実行: node --test tests/v3_maneki.test.mjs
 import assert from 'node:assert/strict';
@@ -12,7 +12,8 @@ import { implausiblePrice } from '../scripts/plausible.mjs';
 import { manekiConverter } from '../scripts/web/maneki.js';
 import { addDays, dayNumber, fromDayNumber, jstDate, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import {
-  convertManekiV3, convertShop, noticeSpans, pricedOn, readCalendarText, readCalendarTokens, readPatternTable,
+  calendarNoteTouches, classifyOldNote, convertManekiV3, convertShop, noticeSpans, oldNoteSentences, pricedOn, readCalendarText,
+  readCalendarTokens, readPatternTable,
 } from '../scripts/v3/maneki.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -73,7 +74,7 @@ test('パターンの表を座標で読む: 載せるのは昼・夜の通常（
   assert.equal(read.minStay, 0);
 });
 
-test('非会員の注記: 「非会員の場合、料金が異なる」なら一般は "?"。1 名様の注記があれば 1 名様は "?"。注記が無ければ一般も同じ金額', () => {
+test('非会員の注記: 「非会員の場合、料金が異なる」なら一般は "?"。1 名様の注記があれば 1 名様は "?"。注記が無くても一般は "?"（CONVB-07）', () => {
   let row = convert(GOTEMBA);
   assertValid(row);
   assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 0), [[350, '?']]);
@@ -94,8 +95,9 @@ test('非会員の注記: 「非会員の場合、料金が異なる」なら一
   });
   row = convert(GOTEMBA, none);
   assertValid(row);
-  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 0), [[350, 350]]);
-  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 1), [[420, 420]]);
+  // パターンの表の金額は会員の金額。一般の金額は公式の表に無いので、会員の金額で埋めない
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 0), [[350, '?']]);
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 1), [[420, '?']]);
 });
 
 test('未実施は null。上から貼って直した数字・2000 円以上の 30 分料金は読まない', () => {
@@ -420,11 +422,12 @@ test('一律価格は fees（1 名様・非会員）。両方に当たるとき�
 });
 
 test('1 名様: 公式に 1 名様の表があれば schedule.solo に完全な表、1 名様が違うとだけ書いてあれば "?"', () => {
+  // 別府駅前店の表の下「※お1人様でご利用の場合は、平日は通常料金、週末は一般料金とさせていただきます」。
+  // v2 は一般の欄を全曜日の 1 名様の表にする（平日の会員も一般の金額）。曜日で分かれる文は v3 では 1 名様を "?" にする
   const beppu = convert('mn-beppu-ekimae-store');
   assertValid(beppu);
-  assert.deepEqual(beppu.schedule.solo, { base: 1, periods: [] });
-  assert.deepEqual(beppu.tables[1].bands, beppu.tables[0].bands);
-  assert.deepEqual(rowsText(beppu.tables[1], 0), ['土日祝:sat,sun,hol:330/?', '平日:rest:280/?']);
+  assert.deepEqual(beppu.schedule.solo, { base: '?', periods: [] });
+  assert.equal(beppu.tables.length, 1);
   assert.deepEqual(rowsText(beppu.tables[0], 0), ['土日祝:sat,sun,hol:230/330', '平日:rest:180/280']);
 
   const ishibashi = convert('mn-ishibashi-store');
@@ -436,9 +439,113 @@ test('1 名様: 公式に 1 名様の表があれば schedule.solo に完全な�
   ]);
 });
 
+// ---- 古い形の表の注記（CONVB-01・CONVB-02） ----
+
+const CHITOSE = 'mn-chitose-hinode-store'; // 表の下「※週末お1人様でご利用の場合は、料金が異なります。」、30 分の見出しの行「※ドリンクバーのみのご案内となります。」
+const GINOWAN = 'mn-ginowan-store'; // 30 分の見出しの行「※10:30~2時間以上利用される場合は3時間パックとなります。」
+
+test('CONVB-01: 「週末お1人様でご利用の場合は、料金が異なります」（異なり）の店は 1 名様を "?" にし、通常の表の金額を 1 名様に出さない', () => {
+  const footer = oldNoteSentences(shopOf(CHITOSE).tables[0]).filter((note) => note.place === 'footer').map((note) => note.text);
+  assert.ok(footer.includes('週末お1人様でご利用の場合は、料金が異なります'));
+  const row = convert(CHITOSE);
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.schedule.solo, { base: '?', periods: [] });
+  // 同じ言い回しの「お1人様でご利用の場合は、料金が異なります」も同じ（松阪店）
+  assert.equal(classifyOldNote('お1人様でご利用の場合は、料金が異なります', 660), 'solo');
+  assert.equal(classifyOldNote('お一人様料金は平日220円週末330円', 660), 'solo');
+  assert.equal(classifyOldNote('2名様~の料金となります', 660), 'solo');
+  assert.equal(classifyOldNote('お1人様でご利用の場合は、料金が異なる場合がございます', 660), 'solo_hedge');
+  assert.equal(classifyOldNote('お1人様料金は一般料金と同額です', 660), 'solo_general');
+});
+
+test('CONVB-01: 30 分の見出しの行の飲み物の文（ドリンクバーのみのご案内）は、ワンドリンク制と決めずに飲み物の条件を不明にする', () => {
+  const header = oldNoteSentences(shopOf(CHITOSE).tables[0]).filter((note) => note.place === 'header').map((note) => note.text);
+  assert.deepEqual(header, ['ドリンクバーのみのご案内となります']);
+  const row = convert(CHITOSE);
+  assert.equal(row.drink_bar, '?');
+  assert.deepEqual(row.order_requirements, [{ code: 'unknown', text: '注文の条件は公式の表で確認' }]);
+  // 朝うただけの飲み物の話は 30 分に掛からない
+  assert.equal(classifyOldNote('朝うたはドリンクバーオーダー制です', 660), null);
+  assert.equal(classifyOldNote('朝うたのみ、ドリンクバーコースとなります', 660), null);
+  assert.equal(classifyOldNote('ドリンクバーコースでのご案内となります', 660), 'drink');
+  assert.equal(classifyOldNote('451円(税込)以上のドリンク必須', 660), null); // common の order_min_yen と同じ
+});
+
+test('CONVB-02: 「2時間以上利用される場合は3時間パックとなります」の店は、30 分料金を積み上げた金額を出さない（notice_unclear）', () => {
+  const header = oldNoteSentences(shopOf(GINOWAN).tables[0]).filter((note) => note.place === 'header').map((note) => note.text);
+  assert.deepEqual(header, ['10:30~2時間以上利用される場合は3時間パックとなります']);
+  const row = convert(GINOWAN);
+  assertValid(row);
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'table-note 10:30~2時間以上利用される場合は3時間パックとなります']);
+  // 知らない文で 30 分の料金・利用時間に関わる語があれば読まない。決まった文・載せないプランだけの話・朝の時間の話は読む
+  for (const text of ['土・日・祝は7:00~12:00最大ご利用時間3時間まで', '平日は13:00まで利用可能', '料金は30分毎の料金となります',
+    '土・祝前はフリータイムなし⇒「3時間パック」となります', '週末は3時間パックとなります']) {
+    assert.equal(classifyOldNote(text, 660), 'unclear', text);
+  }
+  for (const text of ['ご利用は1時間からとなります。(延長は30分単位で可能)', '混雑時には、ご利用時間を制限させていただく場合がございます。(フリータイムを除く)',
+    'その他ご不明な点は、店頭スタッフへお問い合わせください', '掲載の価格は、2026/11/26時点のものです', '3時間パック受付時間:22:59まで',
+    'ZEROカラ、まふ、小中学生コース利用はいずれも2名以上となります', '週末は7:00~12:00', '月~金8:30からになります', '途中からのコース変更は原則として出来ませんのでご了承ください']) {
+    assert.equal(classifyOldNote(text, 660), null, text);
+  }
+  // 朝の時間の話と言えるのは、始まりが 30 分の最初の帯より前で、正午までのときだけ
+  assert.equal(classifyOldNote('週末は7:00~12:00', 420), 'unclear');
+  assert.equal(classifyOldNote('最終受付11:59', 540), 'unclear');
+  assert.equal(classifyOldNote('最終受付11:59', 720), null);
+});
+
+// ---- カレンダーの注記と、カレンダーの期間に掛かる告知（CONVB-06） ----
+
+test('CONVB-06: カレンダーの下の知らない文が料金・休業に触れていれば読まない（文字の並び・座標の両方）。決まった文は読む', () => {
+  const calendarText = (shop) => shop.notices.find((notice) => notice.text.includes('特別料金表カレンダー'));
+  let shop = shopOf(GOTEMBA);
+  assert.deepEqual(readCalendarText(calendarText(shop).text, '2026-11-29').notes, [
+    'ご予約日ではなく、ご利用日の料金が適用されます', '2026/11/27時点の情報となります', '特別料金期間中は、各種割引やクーポンがご利用頂けない場合がございます',
+  ]);
+  calendarText(shop).text += ' ※12/31 は通常料金に+330円';
+  let row = convert(GOTEMBA, shop);
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'calendar-note 12/31は通常料金に+330円']);
+
+  shop = shopOf('mn-shimousa-nakayama-store');
+  const page = shop.tables.find((raw) => raw.some((token) => token[0] === '特別料金表カレンダー'));
+  assert.equal(readCalendarTokens(page, '2026-11-29').notes.length, 3);
+  page.find((token) => token[0] === '※特別料金期間中は')[0] = '※12/31は休業';
+  row = convert('mn-shimousa-nakayama-store', shop);
+  assert.equal(row.reason, 'notice_unclear');
+  assert.match(row.detail, /^calendar-note 12\/31は休業/);
+
+  // 営業時間だけの話・載せないプランだけの話は料金を変えない
+  assert.equal(calendarNoteTouches('金・土・祝前及び12/25~1/2の期間は24時間営業となります'), false);
+  assert.equal(calendarNoteTouches('12月19日~1月11日まで、ZEROカラ室料55円を頂戴いたします'), false);
+  assert.equal(calendarNoteTouches('土日と、25日~1月3日までは昼フリータイムではなく3時間パックとなります'), false);
+  assert.equal(calendarNoteTouches('12月31日は臨時休業とさせていただきます'), true);
+});
+
+test('CONVB-06: カレンダーの期間に掛かる告知は捨てずに notices に残し、料金・休業の語があればその日を "?" にする', () => {
+  const shop = shopOf(GOTEMBA);
+  shop.news = [
+    ...shop.news,
+    { date: '2026-11-28', text: '12月31日は臨時休業とさせていただきます' },
+    { date: '2026-11-28', text: '12月19日~1月11日まで、ZEROカラ室料55円を頂戴いたします' },
+  ];
+  const row = convert(GOTEMBA, shop);
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(periodOn(row, '2026-12-31'), {
+    from: '2026-12-31', to: '2026-12-31', table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown',
+  });
+  assert.ok(Number.isInteger(periodOn(row, '2026-12-30').table));
+  assert.ok(Number.isInteger(periodOn(row, '2027-01-01').table));
+  // ZEROカラの話は料金を変えないので "?" にしないが、表示には残す
+  assert.ok(Number.isInteger(periodOn(row, '2026-12-20').table));
+  assert.deepEqual(row.notices.find((notice) => notice.text.startsWith('12月31日')),
+    { text: '12月31日は臨時休業とさせていただきます', from: '2026-12-31', to: '2026-12-31' });
+  assert.ok(row.notices.some((notice) => notice.text === '12月19日~1月11日まで、ZEROカラ室料55円を頂戴いたします'));
+});
+
 // ---- 全体 ----
 
-test('写した 21 店を書き出し、検査に通る。1 店の例外は conversion_error にして全体を止めない', () => {
+test('写した 23 店を書き出し、検査に通る。1 店の例外は conversion_error にして全体を止めない', () => {
   const source = { updated_at: 0, shops: structuredClone(fixture.shops) };
   const rows = convertManekiV3(source, { today: TODAY });
   assert.equal(rows.length, Object.keys(fixture.shops).length);
@@ -446,7 +553,7 @@ test('写した 21 店を書き出し、検査に通る。1 店の例外は conv
   const dir = mkdtempSync(join(tmpdir(), 'v3-maneki-'));
   try {
     const path = join(dir, 'maneki.jsonl');
-    writeLines(path, 'maneki', rows);
+    writeLines(path, 'maneki', rows, { strict: true });
     const { header, rows: read } = readLines(path, { name: 'maneki' });
     assert.deepEqual(header, { format: 3, id_type: 'str', kind: 'prices', name: 'maneki', schema: 1 });
     assert.equal(read.length, rows.length);
@@ -514,7 +621,7 @@ test('実データ: 全店を 1 行ずつ書き、検査に通る。元データ
   const dir = mkdtempSync(join(tmpdir(), 'v3-maneki-real-'));
   try {
     const path = join(dir, 'maneki.jsonl');
-    writeLines(path, 'maneki', rows);
+    writeLines(path, 'maneki', rows, { strict: true });
     assert.equal(readLines(path, { name: 'maneki' }).rows.length, rows.length);
   } finally {
     rmSync(dir, { recursive: true, force: true });

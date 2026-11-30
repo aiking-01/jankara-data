@@ -201,9 +201,16 @@ test('日付の付いた表（年末料金の表）しか無く期間の中で�
 
 test('表が無い・読めない店は、v2 と同じ理由で unknown（unreadable）。営業時間が読めれば hours は残す', () => {
   for (const [id, detail] of [['be-0473', 'no-slot-table'], ['be-0534', 'unreadable-table'], ['be-0600', 'solo-note'],
-    ['be-0577', 'no-hours'], ['be-0973', 'overlap'], ['be-0791', 'unreadable-days']]) {
+    ['be-0577', 'no-hours'], ['be-0791', 'unreadable-days']]) {
     assert.deepEqual([row(id).status, row(id).reason, row(id).detail], ['unknown', 'unreadable', detail], id);
   }
+  // be-0973 は、1ドリンク別（月〜金・祝前日）とドリンクバー付（月〜木）の曜日が違うので v2 は重なり（overlap）で外す。
+  // v3 は両方をコースで分けて残す（ILIFE-04）。ドリンクバー付の表に無い金曜は "?"
+  const shop = shops['be-0973'];
+  assert.equal(Current.convertBigEcho(shop.sections, shop.hours, { notice: shop.notice, priceNotes: shop.price_notes, today: TODAY }).reason, 'special-period');
+  assert.equal(Current.convertBigEcho(shop.sections, shop.hours, { today: TODAY, periodCheck: false }).reason, 'overlap');
+  const bar = row('be-0973').tables[0].plans.find((plan) => plan.kind === 'unit' && plan.band === 0 && plan.course === 'ドリンクバー付');
+  assert.deepEqual(bar.rows.find((x) => x.days.includes('rest')).prices, ['?', '?', '?', '?']);
   assert.ok(row('be-0473').hours?.week);
   assert.equal(row('be-0577').hours, undefined);
 });
@@ -234,7 +241,8 @@ test('30 分料金・フリータイム・パック・最終受付・営業時�
   const day = regular.plans[0];
   assert.deepEqual([day.kind, day.unit, day.band, day.drink], ['unit', 30, 0, 'ドリンクバー付']);
   assert.deepEqual(day.rows.find((x) => x.label === '土日祝').days, ['sat', 'sun', 'hol']);
-  assert.deepEqual(day.rows.find((x) => x.label === '平日').days, ['rest']);
+  // 公式の「月～金・祝前日」の列は、祝前を残した曜日で書く（v2 の「平日」にしない。ILIFE-02）
+  assert.deepEqual(day.rows.find((x) => x.label === '月火水木金祝前').days, ['mon', 'tue', 'wed', 'thu', 'fri', 'pre_hol']);
   const pack = regular.plans.find((plan) => plan.kind === 'pack');
   assert.deepEqual([pack.name, pack.minutes, pack.last_entry, pack.window], ['3時間パック', 180, '15:00', { from: 'OPEN', to: '19:00' }]);
   const free = regular.plans.find((plan) => plan.name === '深夜フリータイム');
@@ -242,11 +250,11 @@ test('30 分料金・フリータイム・パック・最終受付・営業時�
   assert.equal(free.category, 'free');
   assert.deepEqual(r.hours.week.fri, ['09:00', '29:00']);
   assert.deepEqual(r.hours.week.hol, r.hours.week.sun);
-  // 1 名様の表: 1 名様の欄に載るプランだけ置き換え、区分は会員だけ。載らないプランは通常の表を写す
+  // 1 名様の表: 1 名様の欄に載るプランは 1 名様の金額、区分は会員だけ（載らないプランは "?"。CONVA-03 の試験）
   assert.deepEqual(r.schedule.solo, { base: 1, periods: [] });
   const soloDay = solo.plans[0];
   assert.deepEqual(soloDay.customers ?? solo.customers, ['会員']);
-  assert.equal(soloDay.rows.find((x) => x.label === '平日').prices[0], 320);
+  assert.equal(soloDay.rows.find((x) => x.label === '月火水木金祝前').prices[0], 320);
   assert.equal(soloDay.rows.find((x) => x.label === '土日祝').prices[0], 530);
 });
 
@@ -259,7 +267,9 @@ test('飲み物の条件が違うプランはコースで分け、1 ドリンク
   assert.deepEqual(one.customers, ['会員', '一般']);
   assert.deepEqual(one.order_requirements, [{ code: 'one_drink', text: '1ドリンク別（ワンドリンクの注文が必要）' }]);
   const bar = units.find((plan) => plan.course === 'ドリンクバー付');
-  assert.deepEqual(bar.customers, ['学生会員', '学生']);
+  // ドリンクバー付の会員・一般の金額も、1ドリンク別の表と同じ区分だからと消さない（ILIFE-04）
+  assert.equal(bar.customers, undefined);
+  assert.deepEqual(regular.customers, ['学生会員', '学生', '会員', '一般']);
   assert.equal(bar.order_requirements, undefined);
   // 同じ名前・同じ窓のフリータイムも、v2 のように落とさずコースで分ける
   const free = regular.plans.filter((plan) => plan.name === 'フリータイム' && plan.window.to === '18:00');
@@ -289,7 +299,7 @@ test('祝日の記載がない表は、祝日の行を "?"（不明）で残す�
   assert.deepEqual(night.rows.find((x) => x.days.includes('rest')).prices, [null, null, null, null]);
 });
 
-test('v2 の読みで金額がある行は、v3 でも同じ金額（祝日の月曜が「月火水木祝前」の行に取られる v2 の癖を除く）', () => {
+test('v2 の読みで金額がある行は、祝日・祝前日でない日は v3 でも同じ金額。祝日・祝前日も v2 の列のどれかの金額で、新しい金額を作らない', () => {
   const K = { mon: '月', tue: '火', wed: '水', thu: '木', fri: '金', sat: '土', sun: '日' };
   const pickV2 = (plan, attrs) => {
     const tokens = new Set(attrs.map((a) => (a === 'hol' ? '祝' : a === 'pre_hol' ? '祝前' : K[a])).filter(Boolean));
@@ -314,13 +324,20 @@ test('v2 の読みで金額がある行は、v3 でも同じ金額（祝日の�
           && (p.drink ?? '') === plan.drink);
         assert.ok(found, `${id} ${plan.name} ${plan.hours}`);
         for (const attrs of L.attrCombos()) {
-          if (attrs.includes('hol') && attrs.includes('pre_hol')) continue; // 祝日かつ祝前日: 規則（pre_hol が先）の違いだけ
-          const want = pickV2(plan, attrs);
           const chosen = L.pickRows(found.rows, attrs, V.PRECEDENCE).chosen[0];
+          // 祝日・祝前日は、v2 が「平日」にまとめた列の祝前・祝を v3 が残すので、宣言した優先で選ぶ列が v2 と違いうる（ILIFE-02）。
+          // その日も、金額は v2 の同じプランのどれかの列の金額
+          const holiday = attrs.includes('hol') || attrs.includes('pre_hol');
           (found.customers ?? table.customers).forEach((customer, i) => {
-            const a = want.prices[customer];
             const b = chosen?.prices[i];
+            // v2 がドリンクバー付のプランから消した区分（1ドリンク別の表と同じ区分）は、v3 は公式の金額を残す（ILIFE-04。別の試験）
+            if (plan.drink === 'ドリンクバー付' && !plan.days.some((r) => Object.hasOwn(r.prices, customer))) return;
             compared += 1;
+            if (holiday) {
+              if (typeof b === 'number' && !plan.days.some((r) => r.prices[customer] === b)) differing.add(`${id}:${plan.name}:${plan.hours}:${attrs}:new`);
+              return;
+            }
+            const a = pickV2(plan, attrs).prices[customer];
             if (a === undefined ? typeof b === 'number' : a !== b) differing.add(`${id}:${plan.name}:${plan.hours}:${attrs}`);
           });
         }
@@ -328,9 +345,7 @@ test('v2 の読みで金額がある行は、v3 でも同じ金額（祝日の�
     }
   }
   assert.ok(compared > 5000);
-  // 違うのは be-1091 だけ: 「月火水木祝前」の行がある表で、v2 は祝日の月曜に平日の金額を使う。v3 は祝日を曜日より先にする
-  assert.deepEqual([...new Set([...differing].map((x) => x.split(':')[0]))], ['be-1091']);
-  assert.ok([...differing].every((x) => x.includes('hol') && /mon|tue|wed|thu/.test(x)));
+  assert.deepEqual([...differing], []);
 });
 
 // ---- 入力の日に金額を出せる店 ----
@@ -355,8 +370,10 @@ test('全店を writeLines で書いて検査に通る。id の順。見出し�
   const dir = mkdtempSync(join(tmpdir(), 'v3-bigecho-'));
   try {
     const out = join(dir, 'bigecho.jsonl');
-    const result = L.writeLines(out, 'bigecho', [...rows.values()], { precedence: V.PRECEDENCE });
+    // strict: 検査に通らない店を置き換えずに例外にする（置き換えで黙って通さない）
+    const result = L.writeLines(out, 'bigecho', [...rows.values()], { precedence: V.PRECEDENCE, strict: true });
     assert.equal(result.count, rows.size);
+    assert.deepEqual(L.writeLines(out, 'bigecho', [...rows.values()], { precedence: V.PRECEDENCE }).replaced ?? [], []);
     const back = L.readLines(out, { name: 'bigecho', precedence: V.PRECEDENCE });
     assert.deepEqual(back.header, { format: 3, id_type: 'str', kind: 'prices', name: 'bigecho', schema: 1 });
     assert.deepEqual(back.rows.map((r) => r.id), [...rows.keys()].sort((a, b) => L.compareIds(a, b)));
@@ -430,4 +447,114 @@ test('飲み物: 学生だけドリンクバー付のプランは "?"（1 つの
   assert.deepEqual(mixed.order_requirements.map((item) => item.code), ['one_drink']);
   assert.equal(blank.drink_bar, '?');
   assert.deepEqual(blank.order_requirements, [{ code: 'unknown', text: '注文の条件は公式の表で確認' }]);
+});
+
+// ---- 独立レビューの指摘（ILIFE-01・ILIFE-02/CONVA-11・ILIFE-04/CONVA-02・CONVA-03/ILIFE-03）----
+
+const BE0989_NOTICE = shops['be-0989'].notice; // 「2026年11月27日（金）\n～\n2027年1月3日（日）\n上記期間中は…特別料金…」
+
+test('ILIFE-01: 日付・「～」・日付が別の行に分かれた告知（be-0989）は 1 つの期間 11/27〜1/3。期間の中で取った表は通常の表にしない', () => {
+  const r = row('be-0989'); // 11/28 に取った
+  assert.deepEqual([r.status, r.reason], ['unknown', 'period_no_table']);
+  assert.match(r.detail, /fetched 2026-11-28 inside/);
+  // 期間の前に取った表なら通常の表で、期間は 11/27〜1/3 の全体（最後の 1 日だけにしない）
+  const before = convert(withNotice(BE0989_NOTICE, '2026-11-20', 'be-0989'));
+  assert.equal(before.status, 'priced');
+  assert.deepEqual(periodsOf(before), [['2026-11-27', '2027-01-03', '?']]);
+  assert.deepEqual(periodsOf(before, 'solo'), [['2026-11-27', '2027-01-03', '?']]);
+  for (const date of ['2026-11-30', '2026-12-05', '2026-12-28']) assert.equal(V.quotable(before, date).ok, false, date);
+  assert.equal(V.quotable(before, '2027-01-05').ok, true);
+});
+
+test('ILIFE-01: 「～」が前の行の終わり・次の行の始まりにある形も 1 つの期間。日付の無い「～ お知らせ ～」の行はつながない', () => {
+  const body = '\n上記期間中は、日程やご利用状況により\n一部、特別料金でのご案内となる場合がございます。';
+  for (const text of ['2026年11月27日（金）～\n2027年1月3日（日）', '2026年11月27日（金）\n～2027年1月3日（日）',
+    '12/4(金)\n〜\n12/20(日)', '2026年11月27日（金）\n～\n2027年1月3日（日）']) {
+    const r = convert(withNotice(`【年末年始料金適用期間】\n${text}${body}`, '2026-11-20', 'be-0989'));
+    const want = text.startsWith('12/4') ? [['2026-12-04', '2026-12-20', '?']] : [['2026-11-27', '2027-01-03', '?']];
+    assert.deepEqual(periodsOf(r), want, text);
+  }
+  assert.equal(V.joinDateLines('年末年始料金のお知らせ\n～ 年末年始料金のお知らせ ～\nいつも'), '年末年始料金のお知らせ\n～ 年末年始料金のお知らせ ～\nいつも');
+  assert.equal(V.joinDateLines('営業時間\n～\n24時'), '営業時間\n～\n24時');
+});
+
+// 2027-01-10（日）は翌日が成人の日、2027-03-20（土）は翌日が春分の日、2027-01-11（月）は祝日
+const HOLIDAYS = new Set(['2027-01-01', '2027-01-11', '2027-02-11', '2027-03-21', '2027-03-22']);
+const priceOn = (plan, customers, date, customer = '会員') => {
+  const { chosen } = L.pickRows(plan.rows, L.dateAttrs(date, HOLIDAYS), V.PRECEDENCE);
+  assert.equal(chosen.length, 1, `${plan.name} ${date}`);
+  return chosen[0].prices[(plan.customers ?? customers).indexOf(customer)];
+};
+
+test('ILIFE-02/CONVA-11: 「月～金・祝前日」「日～木・祝日」の列は祝前・祝を残し、宣言した優先（祝前→祝→曜日）で選ぶ（be-1457）', () => {
+  const r = row('be-1457');
+  const table = r.tables[r.schedule.regular.base];
+  const day = table.plans.find((plan) => plan.kind === 'unit' && plan.band === 0 && plan.drink === '1ドリンク別');
+  const night = table.plans.find((plan) => plan.kind === 'unit' && plan.band === 1 && plan.drink === '1ドリンク別');
+  // 公式の列: 昼「月～金・祝前日」80/80/100/90・「土・日・祝日」110/110/130/120、夜「日～木・祝日」・「金・土・祝前日」
+  assert.ok(day.rows.some((x) => x.days.includes('pre_hol') && x.days.includes('mon')), JSON.stringify(day.rows));
+  assert.ok(night.rows.some((x) => x.days.includes('hol') && x.days.includes('sun')), JSON.stringify(night.rows));
+  assert.ok(day.rows.every((x) => !x.days.includes('rest')));
+  // 祝前の日曜（2027-01-10）: 昼も夜も祝前日の列。昼が「土日祝」、夜が「金土祝前」の食い違った組み合わせにしない
+  assert.equal(priceOn(day, table.customers, '2027-01-10'), 100);
+  assert.equal(priceOn(night, table.customers, '2027-01-10'), 560);
+  // 祝前の土曜（2027-03-20）も祝前日の列。祝日の月曜（2027-01-11）は祝日の列
+  assert.equal(priceOn(day, table.customers, '2027-03-20'), 100);
+  assert.equal(priceOn(night, table.customers, '2027-01-11'), 490);
+  assert.equal(priceOn(day, table.customers, '2027-01-11'), 130);
+  // ふつうの日は今までどおり
+  assert.equal(priceOn(day, table.customers, '2027-01-13'), 100);
+  assert.equal(priceOn(day, table.customers, '2027-01-16'), 130);
+  assert.equal(priceOn(night, table.customers, '2027-01-15'), 560);
+  assert.equal(priceOn(night, table.customers, '2027-01-14'), 490);
+});
+
+test('ILIFE-04/CONVA-02: 1ドリンク別と同じ時間帯・曜日のドリンクバー付の 30 分料金も、コースで分けて残す（be-1116, be-1457）', () => {
+  const r = row('be-1116');
+  const table = r.tables[r.schedule.regular.base];
+  const units = table.plans.filter((plan) => plan.kind === 'unit' && plan.band === 0);
+  assert.deepEqual(units.map((plan) => plan.course).sort(), ['1ドリンク別', 'ドリンクバー付']);
+  const bar = units.find((plan) => plan.course === 'ドリンクバー付');
+  assert.equal(bar.drink_bar, true);
+  // 公式: ドリンクバー付 30分 会員 300/340・一般 350/410（平日/土日祝）
+  const cols = bar.customers ?? table.customers;
+  const weekday = bar.rows.find((x) => x.days.includes('mon'));
+  const weekend = bar.rows.find((x) => x.days.includes('sat'));
+  assert.deepEqual([weekday.prices[cols.indexOf('会員')], weekday.prices[cols.indexOf('一般')]], [300, 350]);
+  assert.deepEqual([weekend.prices[cols.indexOf('会員')], weekend.prices[cols.indexOf('一般')]], [340, 410]);
+  const r2 = row('be-1457');
+  const bars = r2.tables[0].plans.filter((plan) => plan.kind === 'unit' && plan.drink_bar === true);
+  assert.deepEqual(bars.map((plan) => plan.band).sort(), [0, 1]);
+});
+
+test('CONVA-03/ILIFE-03: 1 名様の規則が unknown なので、1 名様の欄に無いプランは通常の金額を写さず "?"（be-1226, be-0117）', () => {
+  for (const id of ['be-1226', 'be-0117']) {
+    const r = row(id);
+    const solo = r.tables[r.schedule.solo.base];
+    const regular = r.tables[r.schedule.regular.base];
+    assert.notEqual(r.schedule.solo.base, r.schedule.regular.base, id);
+    for (const plan of solo.plans) {
+      const cols = plan.customers ?? solo.customers;
+      assert.deepEqual(cols, ['会員'], `${id} ${plan.name}`);
+    }
+  }
+  const r = row('be-1226');
+  const solo = r.tables[r.schedule.solo.base];
+  const free = solo.plans.find((plan) => plan.name === 'フリータイム');
+  // 夜のフリータイムは 1 名様の欄に無い: 金額は "?"、一部の曜日だけの表の残り（提供なし）は null のまま
+  assert.deepEqual(free.rows.map((x) => x.prices), [['?'], ['?'], [null]]);
+  // 1 名様の欄にある 30 分料金はそのまま
+  assert.deepEqual(solo.plans.find((plan) => plan.kind === 'unit' && plan.band === 0).rows.map((x) => x.prices[0]).sort(), [132, 242]);
+});
+
+test('ILIFE-02: 祝前日が 2 つの列にある表（「月〜金・祝前日」と「土・日・祝前日・祝日」。be-0806）は、決められない祝前を相方の列に任せ、店を外さない', () => {
+  const { shop } = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/be-0806.json', import.meta.url), 'utf8'));
+  const r = V.convertShop('be-0806', shop, { today: TODAY });
+  assert.equal(r.status, 'priced', r.detail);
+  const day = r.tables[0].plans.find((plan) => plan.kind === 'unit' && plan.band === 0);
+  assert.deepEqual(day.rows.map((x) => [x.label, x.days.join(',')]),
+    [['土日祝祝前', 'sat,sun,hol,pre_hol'], ['月火水木金', 'mon,tue,wed,thu,fri']]);
+  // 祝日の記載が 1 つの列にだけある夜の表は、祝・祝前をそのまま残す
+  const night = r.tables[0].plans.find((plan) => plan.kind === 'unit' && plan.band === 1);
+  assert.deepEqual(night.rows.map((x) => x.days.join(',')), ['fri,sat,sun,hol,pre_hol', 'mon,tue,wed,thu']);
 });

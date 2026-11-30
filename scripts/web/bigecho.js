@@ -255,8 +255,21 @@ function readSection(section, allStudents, soloExtra = null) {
   return read;
 }
 
+// v3 の変換だけ（explicitDays）: dayLabels が「平日」と名づけた列に、公式の列の曜日（祝前・祝を含む）を columnDays として添える。
+// 「月～金・祝前日」を「平日」にすると祝前の印が消え、v3 の優先（祝前→祝→曜日）が効かない（ILIFE-02）。v2 の行の day は変えない。
+// 祝前・祝がほかの列にもある表（「月〜金・祝前日」と「土・日・祝前日・祝日」）は、その語を添えない（同じ優先で 2 つの列が当たり
+// 決められないので、v2 と同じく相方の列に任せる）
+function withColumnDays(rows, group, explicitDays) {
+  if (!explicitDays) return rows;
+  const shared = new Set(['祝', '祝前'].filter((token) => group.filter((column) => column.days.has(token)).length > 1));
+  return rows.map((row, index) => {
+    if (row.day !== '平日') return row;
+    return { ...row, columnDays: labelOf(new Set([...group[index].days].filter((token) => !shared.has(token)))) };
+  });
+}
+
 // 同じ時間帯・同じ飲み物の条件の列を 1 つのプランにまとめる。曜日ごとに別の表になっている店があるため
-function buildPlans(columns, { keepAmbiguous = false } = {}) {
+function buildPlans(columns, { keepAmbiguous = false, explicitDays = false } = {}) {
   const groups = new Map();
   for (const column of columns) {
     const key = `${column.hours}|${column.drinks.drink}`;
@@ -268,11 +281,11 @@ function buildPlans(columns, { keepAmbiguous = false } = {}) {
   for (const group of groups.values()) {
     const mapped = dayLabels(group.map((column) => column.days));
     if (!mapped) return null;
-    const days = group.map((column, index) => ({ day: mapped.labels[index], prices: column.prices }));
-    const soloDays = group.map((column, index) => ({
+    const days = withColumnDays(group.map((column, index) => ({ day: mapped.labels[index], prices: column.prices })), group, explicitDays);
+    const soloDays = withColumnDays(group.map((column, index) => ({
       day: mapped.labels[index],
       prices: column.solo === null ? {} : { 会員: column.solo },
-    }));
+    })), group, explicitDays);
     // 祝前日、祝日の順に曜日より優先する。engine と checkCoverage は先に当てはまった行を使う
     const rank = (row) => (row.day.includes('祝前') ? 0 : row.day.includes('祝') ? 1 : 2);
     const holidayFirst = (a, b) => rank(a) - rank(b);
@@ -295,9 +308,10 @@ function buildPlans(columns, { keepAmbiguous = false } = {}) {
   const DRINK_ORDER = ['1ドリンク別', '', 'ドリンクバー付'];
   const soloPlans = solos.filter((solo) => !solos.some((other) => other.plan.hours === solo.plan.hours
     && DRINK_ORDER.indexOf(other.drink) < DRINK_ORDER.indexOf(solo.drink))).map((solo) => solo.plan);
-  // 同じ時間帯に 1 ドリンクの表とドリンクバー付の表が並ぶ店は、同じ区分なら 1 ドリンクを基準にする
+  // 同じ時間帯に 1 ドリンクの表とドリンクバー付の表が並ぶ店は、同じ区分なら 1 ドリンクを基準にする。
+  // v3 の変換（keepAmbiguous）は消さずにコースで分けて残す（ドリンクバー込みの金額も公式の金額。ILIFE-04）
   for (const plan of plans) {
-    if (plan.drink !== 'ドリンクバー付') continue;
+    if (keepAmbiguous || plan.drink !== 'ドリンクバー付') continue;
     const base = plans.find((other) => other.drink === '1ドリンク別' && other.hours === plan.hours
       && other.days.map((row) => row.day).join() === plan.days.map((row) => row.day).join());
     if (!base) continue;
@@ -335,21 +349,24 @@ const rowFor = (plan, key) => {
 };
 
 // 同じ区分の同じコマに料金が 2 つある店と、営業時間の途中で料金が抜ける店は読み違いの可能性があるので使わない。
-// 開店直後や閉店前だけの抜けは、その時間に金額を出さないだけなので許す
-function checkCoverage(plans, week) {
+// 開店直後や閉店前だけの抜けは、その時間に金額を出さないだけなので許す。
+// barApart: ドリンクバー付のプランと、それ以外のプランの金額を別に比べる（v3 の変換だけ。両方をコースで分けて残すため）
+function checkCoverage(plans, week, { barApart = false } = {}) {
   let covered = 0;
   for (const key of ALL_DAYS) {
     const open = key === '祝' ? week.日祝 : week[key];
     if (!open) continue; // 定休日
-    const ranges = plans.map((plan) => [planRange(plan, open), rowFor(plan, key)?.prices ?? {}]);
+    const ranges = plans.map((plan) => [planRange(plan, open), rowFor(plan, key)?.prices ?? {},
+      barApart && plan.drink === 'ドリンクバー付' ? 'bar|' : '']);
     let state = 'before';
     for (let t = open[0]; t < open[1]; t += SLOT) {
       const seen = new Map();
-      for (const [range, prices] of ranges) {
+      for (const [range, prices, side] of ranges) {
         if (!range || t < range[0] || t >= range[1]) continue;
         for (const customer in prices) {
-          if (seen.has(customer) && seen.get(customer) !== prices[customer]) return 'overlap';
-          seen.set(customer, prices[customer]);
+          const slot = side + customer;
+          if (seen.has(slot) && seen.get(slot) !== prices[customer]) return 'overlap';
+          seen.set(slot, prices[customer]);
         }
       }
       if (seen.size) {
@@ -496,7 +513,7 @@ export function fixedReasons(sections, shopTax = false) {
 }
 
 // 同じ名前、時間帯、飲み物の条件の列を 1 つのプランにまとめる。読めないまとまりは捨てる（30 分料金だけで比べる）
-function buildFixed(columns, { keepAmbiguous = false } = {}) {
+function buildFixed(columns, { keepAmbiguous = false, explicitDays = false } = {}) {
   const groups = new Map();
   for (const column of columns) {
     const key = `${column.name}|${column.hours}|${column.lastEntry}|${column.drinks.drink}`;
@@ -509,9 +526,10 @@ function buildFixed(columns, { keepAmbiguous = false } = {}) {
   for (const group of groups.values()) {
     const mapped = dayLabels(group.map((column) => column.days));
     if (!mapped || (mapped.holidayUnknown && !keepAmbiguous)) continue;
-    const days = group.map((column, index) => ({ day: mapped.labels[index], prices: column.prices }))
+    const days = withColumnDays(group.map((column, index) => ({ day: mapped.labels[index], prices: column.prices })), group, explicitDays)
       .sort((a, b) => rank(a) - rank(b));
-    const soloDays = group.map((column, index) => ({ day: mapped.labels[index], prices: column.solo === null ? {} : { 会員: column.solo } }))
+    const soloDays = withColumnDays(group.map((column, index) => ({ day: mapped.labels[index], prices: column.solo === null ? {} : { 会員: column.solo } })),
+      group, explicitDays)
       .sort((a, b) => rank(a) - rank(b));
     if (mapped.partial) {
       days.push({ day: '平日', prices: {} });
@@ -763,8 +781,10 @@ const ALERT_WORDS = /特別料金|特別期間|年末年始|お盆|GW|ゴール�
 // { regular, solo, week, alerts } か { reason } を返す。
 // options: notice（店舗からのお知らせ）、priceNotes（料金欄の表のない見出し）、today（'YYYY-MM-DD'。省略すると日本時間の今日）
 // periodCheck: false なら料金が変わる期間の告知で止めない（v3 の変換だけが渡す。告知は v3 が期間として読む。省略は true で v2 と同じ）
-// keepAmbiguous: true なら、飲み物の条件違いのプランと祝日の記載のない表を v2 のように落とさず残す（v3 の変換だけ。省略は false で v2 と同じ）
-export function convertBigEcho(sections, hoursText, { notice = '', priceNotes = [], today, periodCheck = true, keepAmbiguous = false } = {}) {
+// keepAmbiguous: true なら、飲み物の条件違いのプランと祝日の記載のない表を v2 のように落とさず残す（v3 の変換だけ。省略は false で v2 と同じ）。
+//   1ドリンクの表と同じ時間帯・曜日のドリンクバー付の表の金額も消さずに残し、重なりはドリンクバー付とそれ以外で別に確かめる
+// explicitDays: true なら、「平日」と名づけた行に公式の列の曜日（祝前・祝を含む）を columnDays で添える（v3 の変換だけ。省略は false で v2 と同じ）
+export function convertBigEcho(sections, hoursText, { notice = '', priceNotes = [], today, periodCheck = true, keepAmbiguous = false, explicitDays = false } = {}) {
   if (periodCheck && specialPeriod({ sections, notice, priceNotes }, dayOf(today))) return { reason: 'special-period' };
   const week = parseWeekHours(hoursText);
   if (!week) return { reason: 'no-hours' };
@@ -789,11 +809,11 @@ export function convertBigEcho(sections, hoursText, { notice = '', priceNotes = 
   }
   const columns = bySection.flat();
   if (!columns.length) return { reason: 'unreadable-table' };
-  const built = buildPlans(columns, { keepAmbiguous });
+  const built = buildPlans(columns, { keepAmbiguous, explicitDays });
   if (!built) return { reason: 'unreadable-days' };
-  const problem = checkCoverage(built.plans, week);
+  const problem = checkCoverage(built.plans, week, { barApart: keepAmbiguous });
   if (problem) return { reason: problem };
-  const fixed = buildFixed((sections ?? []).flatMap((section) => readFixed(section, allStudents, shopTax).columns ?? []), { keepAmbiguous });
+  const fixed = buildFixed((sections ?? []).flatMap((section) => readFixed(section, allStudents, shopTax).columns ?? []), { keepAmbiguous, explicitDays });
   const tables = (slot, free) => [
     { band: '30分', customers: CUSTOMERS, plans: slot, note: '' },
     ...(free.length ? [{ band: 'フリータイム', customers: CUSTOMERS, plans: free, note: '' }] : []),

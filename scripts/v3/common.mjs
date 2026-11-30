@@ -4,9 +4,11 @@
 //   node scripts/v3/common.mjs [--today YYYY-MM-DD] [--policies <policies.json>] [--out <common.jsonl>] [--strict]
 //
 // 決まり:
-// - 祝日は計算で作る（内閣府の「国民の祝日」の規則。春分・秋分は式）。振替休日と国民の休日を含み、12/29〜1/3 は 1/1 以外を祝日にしない。
+// - 祝日は計算で作る（内閣府の「国民の祝日」の規則。春分・秋分は式）。振替休日と国民の休日を含む。12/29〜1/3 は年末年始を理由に
+//   祝日にしない（1/1 は元日、1/1 が日曜の年の 1/2 は振替休日。それ以外の 12/29〜1/3 は祝日でない）。
 //   公式の一覧（内閣府の CSV）との照合は人が行い、policies.json の holidays.expires までに済ませる。
 // - 規則は「根拠つきの値」か "unknown"。根拠の期限（expires）を過ぎた規則は "unknown" にして警告する（古い根拠で確定を名乗らない）。
+//   期限の EXPIRY_NOTICE_DAYS 日前からは、切れる前に警告する（出力は変えない。祝日の照合期限 holidays.expires も同じ）。
 // - expires は policies.json だけが持つ（schema は common の行に expires を書けない）。出力は today に依らず決まった書き方で、
 //   期限を過ぎたときだけ変わる（毎日は変わらない）。
 import { readFileSync } from 'node:fs';
@@ -23,6 +25,7 @@ export const COMMON_PATH = join(ROOT, 'build', 'v3', 'common.jsonl');
 export const RULE_KEYS = Object.freeze(['customers', 'solo', 'unit_boundary', 'overnight_day', 'period_day', 'day_precedence', 'after_plan']);
 const OPTIONAL_RULE_KEYS = Object.freeze(['horizon_days', 'order_min_yen']);
 const MAX_EXPIRY_DAYS = 366; // 根拠の期限は、確かめた日から 1 年以内
+export const EXPIRY_NOTICE_DAYS = 30; // 期限のこの日数前から、切れる前に警告する（IFAIL-04）
 
 // ---- 祝日 ----
 
@@ -179,8 +182,11 @@ export function buildCommonRows(policies, { today = jstDate(Math.floor(Date.now(
   if (years[years.length - 1] < thisYear + 1) {
     warnings.push(`祝日の一覧が来年（${thisYear + 1}）を含みません。holidays.years を足してください（年末の予約が不明になります）`);
   }
+  const daysLeft = (expires) => dayNumber(expires) - dayNumber(today);
   if (today > holidays.expires) {
     warnings.push(`祝日の一覧は ${holidays.expires} までに内閣府の一覧と照合する決まりです。照合して holidays.expires を延ばしてください`);
+  } else if (daysLeft(holidays.expires) <= EXPIRY_NOTICE_DAYS) {
+    warnings.push(`祝日の一覧の照合期限（${holidays.expires}）まであと ${daysLeft(holidays.expires)} 日です。内閣府の一覧と照合して holidays.expires を延ばしてください`);
   }
 
   rows.push({ id: 'settings', kind: 'settings', horizon_days: settings.horizon_days, stale_days: settings.stale_days });
@@ -202,6 +208,9 @@ export function buildCommonRows(policies, { today = jstDate(Math.floor(Date.now(
         warnings.push(`chain/${name} の規則 ${key} は根拠の期限（${rule.expires}）を過ぎたので unknown にしました。根拠を確かめ直して expires を延ばしてください`);
         rules[key] = 'unknown';
       } else {
+        if (rule !== 'unknown' && daysLeft(rule.expires) <= EXPIRY_NOTICE_DAYS) {
+          warnings.push(`chain/${name} の規則 ${key} は根拠の期限（${rule.expires}）まであと ${daysLeft(rule.expires)} 日です。過ぎると unknown になります。根拠を確かめ直して expires を延ばしてください`);
+        }
         rules[key] = rule === 'unknown' ? 'unknown' : toRule(rule);
       }
     }

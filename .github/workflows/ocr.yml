@@ -229,17 +229,25 @@ jobs:
           elif [[ "$SHARDS" != '[]' && "$READ_RESULT" != "success" ]]; then
             failed=1
           elif [[ "$V3_RESULT" != "ok" ]]; then
-            # v2 は公開できたが、v3 の公開が失敗した（v3 は前回のまま配られ続ける）
+            # v2 は公開できたが、v3 の公開が失敗したか、知らせることがある（v3 は前回のまま配られ続ける）
             failed=1
           fi
+          # v3 の結果の読み方。publish が動かなかった・途中で止まった（時間切れで殺された）回は出力が空で、v3 の失敗とは限らない
+          case "${V3_RESULT:-}" in
+            ok) v3_note='' ;;
+            '') v3_note='v3 の結果がありません（publish が動かなかったか、途中で止まりました。v3 の失敗とは限りません。publish のログを見てください）' ;;
+            skipped) v3_note='v2 を公開できなかったので、v3 の段に進んでいません' ;;
+            partial) v3_note='v3 は公開しましたが、知らせることがあります（前回のまま残した名前・金額なしへの崩れ・規則の期限など。publish のログの ::error:: を見てください）' ;;
+            *) v3_note='v2 は公開できましたが、v3 の公開に失敗しました（v3 は前回のまま配られ続けます）' ;;
+          esac
 
           title='[Data CI] OCR or delivery freshness requires attention'
           current="$(gh issue list --state open --limit 100 --json number,title \
             --jq '.[] | select(.title=="[Data CI] OCR or delivery freshness requires attention") | .number' | head -n 1)"
           if [[ "$failed" == 1 ]]; then
-            body="$(printf 'OCRの失敗・配信manifestの鮮度異常を検出しました。shard未完了の場合は一部のOCRだけを公開しません。\n\n実行ログ: %s\n\nplan=%s / read=%s / publish=%s / v3=%s / manifest=%s\n' \
+            body="$(printf 'OCRの失敗・配信manifestの鮮度異常を検出しました。shard未完了の場合は一部のOCRだけを公開しません。\n\n実行ログ: %s\n\nplan=%s / read=%s / publish=%s / v3=%s / manifest=%s\n%s\n' \
               "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              "$PLAN_RESULT" "$READ_RESULT" "$PUBLISH_RESULT" "${V3_RESULT:-none}" "$FRESHNESS_RESULT")"
+              "$PLAN_RESULT" "$READ_RESULT" "$PUBLISH_RESULT" "${V3_RESULT:-none}" "$FRESHNESS_RESULT" "$v3_note")"
             if [[ -z "$current" ]]; then
               gh issue create --title "$title" --body "$body"
             else
@@ -253,5 +261,5 @@ jobs:
       - name: Fail when OCR or delivery is unhealthy
         if: steps.notification.outcome == 'failure' || steps.freshness.outcome == 'failure' || needs.plan.result != 'success' || needs.publish.result != 'success' || (needs.plan.outputs.shards != '[]' && needs.read.result != 'success') || needs.publish.outputs.v3 != 'ok'
         run: |
-          echo "::error::OCR or published manifest is not healthy."
+          echo "::error::OCR or published manifest is not healthy (publish=${{ needs.publish.result }} / v3=${{ needs.publish.outputs.v3 || 'none: publish did not report' }})."
           exit 1

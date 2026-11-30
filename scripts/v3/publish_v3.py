@@ -7,8 +7,13 @@
 手順:
 1. build/v3/<name>.jsonl を決まった書き方に組み直し（format.py）、lib.mjs の checkLines で確かめる。
    チェーンの day_precedence は、公開する common の chain/<name> の規則を渡す。
-   - 店が 0 の名前、build/v3 に無い名前は manifest に載せない（端末から消える）。
+   - 店が 0 の名前、build/v3 に無い名前は manifest に載せない（端末から消える）。消えるのは、変換の一覧
+     （convert_v3.mjs の CONVERTERS）から外した名前だけ。
    - 検査に通らない名前は、前回の項目をそのまま残し（seq・sha256・checked_at・fresh も前回のまま）、::error:: で知らせる。
+   - 次の名前も同じく前回の項目を残す（前回が無ければ載せない）。どちらも ::error:: で、前回の確認から何日たつかも書く。
+     - 変換が落ちた名前（build/v3/convert.json の failed にあり、本体が無い）。一時的な失敗で端末から消さない。
+     - validate_data.py --stage v3 --repair が残すと決めた名前（build/v3/hold.json。行の数の急な減り・異常な店が多すぎる
+       など、そのチェーンだけの異常。v3 全体は止めない）。
    - 必須の common・chains・jankara がそろわなければ、何も書かずに失敗する。
 2. 店ごとの確認日時から checked_at と fresh を決める（2.3）。
    - source/seen.json で追うチェーン（ジャンカラを含む）は、seen の最終確認日時と元データの checked_at の新しい方
@@ -54,6 +59,9 @@ LIB = HERE / "lib.mjs"
 JST = timezone(timedelta(hours=9))
 RETIRE_SECONDS = 24 * 3600
 RETIRED_FILE = "retired.json"
+# build/v3 の、前回の項目を残す名前の記録（convert_v3.mjs と validate_data.py --stage v3 --repair が書く）
+CONVERT_FILE = "convert.json"
+HOLD_FILE = "hold.json"
 FILE_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})\.jsonl\.xz$")
 ENTRY_KEYS = ("seq", "schema", "sha256", "size", "xz", "count", "checked_at", "fresh")
 
@@ -259,6 +267,32 @@ def check_bodies(bodies: dict, prec: dict, *, node: str, lib: Path, work: Path) 
     return run_lib({"bodies": items}, node=node, lib=lib, work=work)["bodies"]
 
 
+def _read_names(path: Path, key: str | None) -> dict:
+    """{名前: 理由の文}。ファイルが無ければ空。読めないときは PublishError（残すべき名前を落とさない）。"""
+    if not path.exists():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        names = doc.get(key, {}) if key else doc
+        if not isinstance(names, dict):
+            raise ValueError("名前の表ではありません")
+    except (OSError, ValueError, AttributeError) as error:
+        raise PublishError(f"{path}: 前回の項目を残す名前を読めません（{error}）") from None
+    return {str(name): str(reason) for name, reason in names.items()}
+
+
+def held_names(build: Path) -> tuple[dict, dict]:
+    """(変換が落ちた名前, validate が残すと決めた名前)。どちらも {名前: 理由}。"""
+    return _read_names(build / CONVERT_FILE, "failed"), _read_names(build / HOLD_FILE, None)
+
+
+def _kept_age(entry: dict, now: int) -> str:
+    checked_at = entry.get("checked_at")
+    if _is_int(checked_at) and 0 < checked_at <= now:
+        return f"。{(now - checked_at) // 86400} 日前に確かめた項目です"
+    return ""
+
+
 def _previous_file_ok(out: Path, name: str, entry: dict) -> bool:
     path = out / file_path(name, entry["seq"])
     return path.is_file() and path.stat().st_size == entry["xz"]
@@ -332,6 +366,7 @@ def publish(root: Path = ROOT, *, now: int | None = None, node: str = "node", li
 
 def _publish(root, build, out, manifest_path, previous, now, node, lib, work, result) -> None:
     previous_files = previous["files"] if previous else {}
+    convert_failed, hold = held_names(build)
     names = []
     for path in sorted(build.glob("*.jsonl")) if build.is_dir() else []:
         if v3.NAME_RE.match(path.stem):
@@ -339,9 +374,12 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
         else:
             result.warnings.append(f"{path.name}: 名前が ^[a-z0-9_]{{1,32}}$ ではないので配りません")
 
-    # 1. 組み直しと検査
+    # 1. 組み直しと検査（validate が残すと決めた名前は、本体が通っても前回の項目を残す）
     bodies, failed, empty = {}, {}, set()
     for name in names:
+        if name in hold:
+            failed[name] = [hold[name]]
+            continue
         try:
             body = v3.rebuild((build / f"{name}.jsonl").read_bytes(), name)
         except v3.FormatError as error:
@@ -390,7 +428,7 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
 
     # 3. manifest の項目
     files, changed = {}, {}
-    for name in sorted(set(names) | set(previous_files)):
+    for name in sorted(set(names) | set(previous_files) | set(convert_failed)):
         prev = previous_files.get(name)
         prev_ok = prev is not None and _previous_file_ok(out, name, prev)
         if name in bodies:
@@ -410,13 +448,19 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
             if name not in failed:
                 files[name] = entry
                 continue
-        if name in failed:
+        if name not in names and name in convert_failed:
+            failed[name] = [convert_failed[name]]
+            result.errors.append(f"{name}: 変換に失敗しました（{convert_failed[name]}）")
+        elif name in hold:
+            result.errors.append(f"{name}: {hold[name]}（validate_data --stage v3 がこの名前だけ前回の項目を残すと決めました）")
+        elif name in failed:
             shown = "\n  ".join(failed[name][:20])
             result.errors.append(f"{name}: 検査に通りません（{len(failed[name])} 件）\n  {shown}")
+        if name in failed:
             if prev_ok:
                 files[name] = prev
                 result.kept.append(name)
-                result.errors.append(f"{name}: 前回の項目（seq {prev['seq']}）をそのまま残します")
+                result.errors.append(f"{name}: 前回の項目（seq {prev['seq']}）をそのまま残します{_kept_age(prev, now)}")
             elif prev is not None:
                 result.errors.append(f"{name}: 前回のファイルも無いので manifest に載せません")
                 result.dropped.append(name)

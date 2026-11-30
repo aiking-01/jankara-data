@@ -63,6 +63,11 @@ const HEDGE = /場合がござい|場合があり|ことがあり|可能性|ご�
 const POINTER = /こちら|詳細|詳しくは/;
 const REASON_ORDER = ['tax_excluded', 'period_undatable', 'period_no_table', 'notice_unclear'];
 
+// プラン・割引の有無に関わる語（「12月24日はフリータイムのご利用はできません」「ウタ学割引の対象外」「当面の間フリータイムを休止」）
+const PLAN_WORD = /フリータイム|パック|プラン|コース|割引|学割|クーポン|サービス|飲み放題|ドリンクバー/;
+const DENY_WORD = /休止|中止|停止|対象外|不可|できません|いただけません|出来ません|致しません|いたしません|しません|ございません|行いません|おこないません/;
+// 内容を持たない案内の文（「詳しくは店舗まで直接お問い合わせをお願いいたします」）。strict でも店を外さない
+const HARMLESS = /^(?:詳しくは|詳細は)[^。]*(?:お問い?合わ?せ|ご確認|ご覧)/;
 const isMoneySentence = (s) => PERIOD_WORDS.test(s) || (PRICE_WORD.test(s) && CHANGE_WORD.test(s));
 const isHoursSentence = (s) => HOURS_WORD.test(s) && /変更|なります|変わ|短縮|延長|休業|のみ|いたします|します|です/.test(s);
 
@@ -76,11 +81,16 @@ const isHoursSentence = (s) => HOURS_WORD.test(s) && /変更|なります|変わ
 //   notes: [文]                    日付のない注意書き（注記）
 //   reason, detail                 店を unknown にする理由（無ければ null）。優先: tax_excluded > period_undatable > period_no_table > notice_unclear
 //   covered: Set<文>               期間・営業時間の変更として読み取った文（v2 の変換に渡す前に取り除く用）
+//   sighted: [{from, to, price}]   料金・プランの告知に読めた期間すべて（取った日・今日で捨てる前。ほかの店に当てる用）。price は料金の語があるか
 // }
-export function analyzeNotices(blocks, { today, captured = null } = {}) {
+// 料金・営業時間の語が無くても、日付の読める文（「12月24日はフリータイムのご利用はできません」）は、その期間を料金の告知と
+// 同じに扱う（期間 "?"）。日付の無い文でも、プランや割引を止める語（休止・対象外 など）があれば notice_unclear（CONVC-07）。
+// 期間は、最後の日の翌日（前日の夜の続き）まで残す（v2 の notOver と同じ。CONVC-11）。
+// strict: true なら、どれにも当たらない文（知らない形の告知）があれば notice_unclear（歌広場。v2 の noticePeriods と同じ守り）
+export function analyzeNotices(blocks, { today, captured = null, strict = false } = {}) {
   const todayNum = dayNumber(today);
   const capNum = captured ? dayNumber(captured) : null;
-  const result = { periods: [], hours: [], notices: [], notes: [], reason: null, detail: null, covered: new Set() };
+  const result = { periods: [], hours: [], notices: [], notes: [], reason: null, detail: null, covered: new Set(), sighted: [] };
   const fails = [];
   const fail = (reason, detail) => fails.push({ reason, detail: cut(soft(detail), 120) });
   const seen = new Set();
@@ -98,21 +108,32 @@ export function analyzeNotices(blocks, { today, captured = null } = {}) {
       if (!sentence || seen.has(sentence)) continue;
       const hours = isHoursSentence(sentence);
       // 営業時間の変更の文の「期間中」は料金の語ではない。料金・価格・金額の語があるときだけ料金の告知としても読む
-      const money = hours ? /料金|価格|金額/.test(sentence) && isMoneySentence(sentence) : isMoneySentence(sentence);
+      const moneyWords = hours ? /料金|価格|金額/.test(sentence) && isMoneySentence(sentence) : isMoneySentence(sentence);
+      const windows = noticeWindows(sentence, todayNum);
+      // 料金・営業時間の語の無い、日付つきの文は、プランの有無が変わる期間として料金の告知と同じに扱う
+      const plain = !moneyWords && !hours;
+      const money = moneyWords || (plain && windows.length > 0);
       if (!money && !hours) {
         // 料金や営業時間そのものではないが、プランの有無に関わる日付のない注意書き（「混雑時、フリータイムは制限される場合がございます」）は注記
-        if (HEDGE.test(sentence) && /フリータイム|パック|プラン|料金|営業/.test(sentence) && !seen.has(sentence)) {
+        if (HEDGE.test(sentence) && /フリータイム|パック|プラン|料金|営業/.test(sentence)) {
           seen.add(sentence);
           result.notes.push(cut(sentence, 500));
+        } else if (PLAN_WORD.test(sentence) && DENY_WORD.test(sentence)) {
+          // 日付の無い「当面の間フリータイムを休止」: どの日が当てはまるか決められない
+          seen.add(sentence);
+          fail('notice_unclear', sentence);
+        } else if (strict && !HARMLESS.test(sentence)) {
+          seen.add(sentence);
+          fail('notice_unclear', sentence);
         }
         continue;
       }
       seen.add(sentence);
-      const windows = noticeWindows(sentence, todayNum);
       if (!windows.length) {
         if (money && POINTER.test(sentence)) pointers.push(sentence);
         else if (money && PRICE_WORD.test(sentence)) fail('notice_unclear', sentence);
         else if (HEDGE.test(sentence)) result.notes.push(cut(sentence, 500));
+        else if (strict) fail('notice_unclear', sentence);
         continue;
       }
       result.covered.add(sentence);
@@ -120,12 +141,23 @@ export function analyzeNotices(blocks, { today, captured = null } = {}) {
       for (const window of windows) {
         if (!Array.isArray(window) || window[0] === -Infinity) {
           // 日付が読めない、または「X まで」だけ（表示中の料金の期限か期間料金の終わりか分からない）
-          if (money) fail('period_undatable', sentence);
-          else result.notes.push(cut(sentence, 500));
+          if (money && (moneyWords || PLAN_WORD.test(sentence) || DENY_WORD.test(sentence))) fail('period_undatable', sentence);
+          else if (hours && Array.isArray(window)) {
+            // 「12月31日まで営業時間を短縮」: 取った日から X まで（CONVC-12）。X が読めなければ注記
+            const end = untilDay(sentence, todayNum);
+            const start = capNum ?? todayNum;
+            if (end === null) result.notes.push(cut(sentence, 500));
+            else if (end >= start && end >= todayNum - 1) {
+              result.hours.push({ from: start, to: end, text: cut(sentence, 500) });
+              result.notices.push({ text: cut(sentence, 500), from: dateOf(start), to: dateOf(end) });
+            }
+          } else result.notes.push(cut(sentence, 500));
           continue;
         }
         const [from, to] = window;
-        const past = to !== Infinity && to < todayNum;
+        // 最後の日の翌日（前日の夜の続き）まで残す
+        const past = to !== Infinity && to < todayNum - 1;
+        if (money) result.sighted.push({ from: dateOf(from), to: dateOf(to), price: moneyWords });
         if (money) {
           const inside = capNum === null || (capNum >= from && capNum <= to);
           if (inside) fail('period_no_table', sentence);
@@ -165,6 +197,29 @@ export function analyzeNotices(blocks, { today, captured = null } = {}) {
     result.detail = first.detail;
   }
   return result;
+}
+
+// 「X まで」だけの文の X（日の番号）。「まで」を外して読み直し、日付が 1 つだけなら X。読めなければ null
+function untilDay(sentence, todayNum) {
+  if ((sentence.match(/まで|迄/g) ?? []).length !== 1) return null;
+  const windows = noticeWindows(sentence.replace(/まで|迄/, ''), todayNum);
+  if (windows.length !== 1 || !Array.isArray(windows[0]) || windows[0][0] !== windows[0][1]) return null;
+  return windows[0][0];
+}
+
+// 期間 [{from, to, label}]（日付の文字列。to が null は終わりなし）を、重なり・隣り合いを 1 つにまとめて並べる
+export function mergeDatePeriods(periods) {
+  const sorted = [...periods].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const out = [];
+  for (const period of sorted) {
+    const last = out.at(-1);
+    if (last && (last.to === null || period.from <= addDays(last.to, 1))) {
+      if (last.to !== null && (period.to === null || period.to > last.to)) last.to = period.to;
+    } else {
+      out.push({ ...period });
+    }
+  }
+  return out;
 }
 
 // 期間 [{from, to, label}] → schedule の periods（table は "?"）
