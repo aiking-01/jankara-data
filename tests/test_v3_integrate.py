@@ -348,7 +348,8 @@ class MonitorV3Tests(unittest.TestCase):
             data = v3format.compress(body.payload)
             (self.dist / "v3" / "f" / f"{name}.{self.SEQ}.jsonl.xz").write_bytes(data)
             files[name] = {"seq": self.SEQ, "schema": 1, "sha256": body.sha256, "size": body.size, "xz": len(data),
-                           "count": body.count, "checked_at": NOW - 7200, "fresh": {}}
+                           "count": body.count, "checked_at": NOW - 7200,
+                           "fresh": "" if name in ("common", "chains") else "0" * body.count}
         self.manifest = {"format": 3, "rev": NOW - 1800, "published_at": NOW - 1800, "requires": [], "files": files}
         self.save()
 
@@ -385,6 +386,24 @@ class MonitorV3Tests(unittest.TestCase):
         self.assertTrue(any(i.startswith("v3/maneki:") and "sha256" in i for i in issues), issues)
         self.assertTrue(any(i.startswith("v3/bigecho:") and "count" in i for i in issues), issues)
         self.assertTrue(any(i.startswith("v3/cotedazur:") and "大きさ" in i for i in issues), issues)
+
+    def test_fresh_must_have_one_character_per_shop(self):
+        # fresh は本体の店の行に 1 文字ずつ（common・chains は空）。長さが違えば、どの文字がどの店か分からない
+        self.manifest["files"]["bigecho"]["fresh"] = "0"
+        self.manifest["files"]["common"]["fresh"] = "0"
+        self.save()
+        issues = self.issues()
+        self.assertTrue(any(i.startswith("v3/bigecho:") and "fresh" in i for i in issues), issues)
+        self.assertTrue(any(i.startswith("v3/common:") and "fresh" in i for i in issues), issues)
+        for fresh in ({"be-example": 1}, "0A", "0 "):
+            with self.subTest(fresh=fresh):
+                self.manifest["files"]["bigecho"]["fresh"] = fresh
+                self.manifest["files"]["common"]["fresh"] = ""
+                self.save()
+                self.assertTrue(any(i.startswith("v3/bigecho:") and "fresh" in i for i in self.issues()), self.issues())
+        self.manifest["files"]["bigecho"]["fresh"] = "z-"
+        self.save()
+        self.assertEqual(self.issues(), [])
 
     def test_size_smaller_than_the_payload_is_rejected_before_hashing(self):
         self.manifest["files"]["chains"]["size"] = 10

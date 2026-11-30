@@ -16,6 +16,7 @@ import json
 import lzma
 import re
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 
 FORMAT = 3
 SCHEMA = 1
@@ -207,6 +208,159 @@ def rebuild(data: bytes, name: str) -> Body:
 def compress(payload: bytes) -> bytes:
     """v2 と同じ設定で xz にする。同じ入力からは同じバイト列になる。"""
     return lzma.compress(payload, format=lzma.FORMAT_XZ, check=XZ_CHECK, filters=XZ_FILTERS)
+
+
+def decompress(xz_data: bytes, *, limit: int = MAX_SIZE) -> bytes:
+    """xz を解く。解けない・limit バイトを超える・後ろに余分なバイトがあるときは FormatError。"""
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    try:
+        payload = decoder.decompress(xz_data, max_length=limit + 1)
+    except lzma.LZMAError as error:
+        raise FormatError([f"xz を解けません（{error}）"]) from None
+    if len(payload) > limit:
+        raise FormatError([f"展開後が {limit} バイトを超えています"])
+    if not decoder.eof or decoder.unused_data:
+        raise FormatError(["xz を解けません（途中で切れているか、後ろに余分なバイトがあります）"])
+    return payload
+
+
+# ---- 店ごとの確認日（manifest の fresh。SPEC 2.3） ----
+
+JST = timezone(timedelta(hours=9))
+FRESH_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+FRESH_MAX = len(FRESH_DIGITS) - 1   # 35 日以上は z
+FRESH_NONE = "-"                    # 確認日時の無い店
+FRESH_RE = re.compile(r"^[0-9a-z-]*$")
+
+
+def jst_day(seconds: int) -> date:
+    """UNIX 秒の日本時間の日付。"""
+    return datetime.fromtimestamp(seconds, JST).date()
+
+
+def fresh_char(days: int | None) -> str:
+    """checked_at の日から何日前か → 36 進の 1 文字（35 日以上は z）。None（確認日時が無い）は "-"。"""
+    if days is None:
+        return FRESH_NONE
+    if not isinstance(days, int) or isinstance(days, bool) or days < 0:
+        raise ValueError(f"日数 {days!r} は 0 以上の整数です")
+    return FRESH_DIGITS[min(days, FRESH_MAX)]
+
+
+def fresh_days(fresh: str) -> list:
+    """fresh の文字列 → 行ごとの日数（"-" は None）。知らない文字は ValueError。"""
+    if not isinstance(fresh, str) or not FRESH_RE.match(fresh):
+        raise ValueError(f"fresh {fresh!r} は 0-9・a-z・- だけです")
+    return [None if char == FRESH_NONE else FRESH_DIGITS.index(char) for char in fresh]
+
+
+# ---- 差分（SPEC 2.6。f/<name>.<from>-<to>.d.xz を解いた JSON Lines） ----
+
+DELTA_VERSION = 1
+DELTA_KEYS = frozenset({"jkd", "name", "from", "to", "from_sha256", "to_sha256", "header", "remove"})
+
+
+def _id_ok(ident, id_type: str | None) -> bool:
+    if id_type is None:
+        return type(ident) in (int, str)
+    return type(ident) is int if id_type == "int" else type(ident) is str if id_type == "str" else False
+
+
+def _line_id(line: bytes, number: int, id_type: str | None):
+    try:
+        value = _parse_line(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise FormatError([f"{number} 行目: JSON として読めません（{error}）"]) from None
+    if not isinstance(value, dict) or "id" not in value:
+        raise FormatError([f"{number} 行目: id のある object ではありません"])
+    ident = value["id"]
+    if not _id_ok(ident, id_type):
+        raise FormatError([f"{number} 行目: id {ident!r} の型が {id_type} ではありません"])
+    return ident
+
+
+def _split_body(payload: bytes) -> tuple[bytes, dict]:
+    """決まった書き方の本体 → (見出しの行, {id: 行のバイト列})。行は改行を含み、並びは本体の順。"""
+    if not payload.endswith(b"\n"):
+        raise FormatError(["本体の最後が改行ではありません"])
+    lines = payload[:-1].split(b"\n")
+    rows: dict = {}
+    for i, line in enumerate(lines[1:], 2):
+        ident = _line_id(line, i, None)
+        if ident in rows:
+            raise FormatError([f"{i} 行目: 同じ id {ident!r} があります"])
+        rows[ident] = line + b"\n"
+    return lines[0] + b"\n", rows
+
+
+def _sort_key(ident, id_type: str):
+    try:
+        return _id_key(ident, id_type)
+    except UnicodeEncodeError:
+        raise FormatError([f"id {ident!r} に対になっていないサロゲートがあります"]) from None
+
+
+def make_delta(old: bytes, new: bytes, *, name: str, from_seq: int, to_seq: int) -> bytes:
+    """前の版の本体 old から今の版 new への差分（展開後のバイト列）。どちらも決まった書き方の本体。
+
+    1 行目 {"jkd":1,"name","from","to","from_sha256","to_sha256","header":今の版の見出し,"remove":[消す id]}
+    （remove は前の版の行の順）、2 行目から、前の版と違う・前の版に無い店の行を、今の版のバイト列のまま id の順に並べる。
+    """
+    _, old_rows = _split_body(old)
+    header_line, new_rows = _split_body(new)
+    header = _parse_line(header_line[:-1].decode("utf-8"))
+    meta = {"jkd": DELTA_VERSION, "name": name, "from": from_seq, "to": to_seq,
+            "from_sha256": hashlib.sha256(old).hexdigest(), "to_sha256": hashlib.sha256(new).hexdigest(),
+            "header": header, "remove": [ident for ident in old_rows if ident not in new_rows]}
+    upserts = [line for ident, line in new_rows.items() if old_rows.get(ident) != line]
+    return canonical_line(meta).encode("utf-8") + b"".join(upserts)
+
+
+def apply_delta(old: bytes, delta: bytes, *, name: str, from_seq: int, to_seq: int, sha256: str, size: int) -> bytes:
+    """端末と同じ手順の参照実装: 手元の版 old に差分（展開後）を当て、id の順に並べ直し、新しい見出しを付けた本体を返す。
+
+    from_seq は手元の版の seq、to_seq・sha256・size は manifest の今の版の値。どこかが合わなければ FormatError
+    （端末は本体を丸ごと取る）。
+    """
+    if not delta.endswith(b"\n"):
+        raise FormatError(["差分の最後が改行ではありません"])
+    lines = delta[:-1].split(b"\n")
+    try:
+        meta = _parse_line(lines[0].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise FormatError([f"差分の 1 行目を読めません（{error}）"]) from None
+    if not isinstance(meta, dict) or set(meta) != DELTA_KEYS:
+        raise FormatError([f"差分の 1 行目の欄は {sorted(DELTA_KEYS)} です"])
+    expected = {"jkd": DELTA_VERSION, "name": name, "from": from_seq, "to": to_seq,
+                "from_sha256": hashlib.sha256(old).hexdigest(), "to_sha256": sha256}
+    for key, value in expected.items():
+        if type(meta[key]) is not type(value) or meta[key] != value:
+            raise FormatError([f"差分の {key} が合いません（{meta[key]!r} と {value!r}）"])
+    header, remove = meta["header"], meta["remove"]
+    if not isinstance(header, dict) or not isinstance(remove, list):
+        raise FormatError(["差分の header は object、remove は配列です"])
+    id_type = header.get("id_type")
+    if id_type not in ("int", "str"):
+        raise FormatError([f"見出しの id_type {id_type!r} が分かりません"])
+    _, rows = _split_body(old)
+    for ident in remove:
+        if not _id_ok(ident, None) or ident not in rows:
+            raise FormatError([f"消す id {ident!r} が手元の版にありません（同じ id を 2 回消すときも）"])
+        del rows[ident]
+    removed, upserted = set(remove), set()
+    for i, line in enumerate(lines[1:], 2):
+        ident = _line_id(line, i, id_type)
+        if ident in upserted or ident in removed:
+            raise FormatError([f"差分の {i} 行目: id {ident!r} が remove か前の行と重なっています"])
+        upserted.add(ident)
+        rows[ident] = line + b"\n"
+    if not all(_id_ok(ident, id_type) for ident in rows):
+        raise FormatError(["当てた後の行に、見出しの id_type と違う型の id があります"])
+    ordered = sorted(rows, key=lambda ident: _sort_key(ident, id_type))
+    payload = canonical_line(header).encode("utf-8") + b"".join(rows[ident] for ident in ordered)
+    if len(payload) != size or hashlib.sha256(payload).hexdigest() != sha256:
+        raise FormatError(["差分を当てた結果が manifest の size・sha256 と合いません"])
+    return payload
 
 
 def load(xz_data: bytes, name: str, *, sha256: str | None = None, size: int | None = None) -> Body:

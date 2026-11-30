@@ -74,15 +74,36 @@
         },
         "checked_at": { "$ref": "defs.schema.json#/$defs/seconds" },
         "fresh": {
-          "description": "店の最後の確認日時が checked_at より何秒前か。0 秒の店は書かない。id は文字列にした店の id",
-          "type": "object",
-          "maxProperties": 100000,
-          "propertyNames": { "$ref": "defs.schema.json#/$defs/str_id" },
-          "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 4102444800 }
+          "description": "本体の店の行の順に 1 文字ずつ: 店を最後に公式で確かめた日（日本時間）が checked_at の日より何日前か（36 進の 0-9・a-z、35 日以上は z）。確認日時の無い店は -。長さは count（common・chains は空）",
+          "type": "string",
+          "maxLength": 100000,
+          "pattern": "^[0-9a-z-]*$"
         },
         "d": {
-          "description": "予約（第 2 段の差分の一覧）。第 1 段の配信は書かない。読む側は無視する",
-          "type": "object"
+          "description": "差分の一覧。前の版の seq（10 進の文字列）→ f/<name>.<その seq>-<seq>.d.xz の大きさ。差分が無ければ書かない",
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 7,
+          "propertyNames": { "type": "string", "pattern": "^[1-9][0-9]{0,15}$" },
+          "additionalProperties": {
+            "type": "object",
+            "required": ["xz", "size"],
+            "additionalProperties": false,
+            "properties": {
+              "xz": {
+                "description": "差分のファイルのバイト数。本体の xz の半分未満",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8388608
+              },
+              "size": {
+                "description": "差分を解いた JSON Lines のバイト数",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 33554432
+              }
+            }
+          }
         }
       }
     }

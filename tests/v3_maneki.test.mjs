@@ -701,3 +701,23 @@ test('飲み物: 表題の「ワンドリンク(N円以上のドリンク)制」
   assert.equal(oizumi.drink_bar, '?');
   assert.equal(oizumi.order_requirements, undefined);
 });
+
+test('告知を上限（64 件）で黙って切らない（多すぎる店は lib の検査でその店だけ conversion_error）', () => {
+  const shop = shopOf(ASAKUSABASHI);
+  for (let d = 1; d <= 31; d += 1) shop.news.push({ date: '2026-11-25', text: `12/${d}は特別料金です` });
+  for (let d = 1; d <= 31; d += 1) shop.news.push({ date: '2026-11-25', text: `1/${d}は特別料金です` });
+  for (const d of [1, 2, 3]) shop.news.push({ date: '2026-11-25', text: `2/${d}は特別料金です` });
+  const row = convert(ASAKUSABASHI, shop);
+  assert.equal(row.status, 'priced', row.detail);
+  assert.equal(row.notices.length, 65, '65 件のまま');
+  const dir = mkdtempSync(join(tmpdir(), 'v3-maneki-notices-'));
+  try {
+    const out = join(dir, 'maneki.jsonl');
+    const result = writeLines(out, 'maneki', [row], { log: () => {} });
+    assert.deepEqual(result.replaced, [ASAKUSABASHI]);
+    const [back] = readLines(out, { name: 'maneki' }).rows;
+    assert.deepEqual([back.status, back.reason], ['unknown', 'conversion_error']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

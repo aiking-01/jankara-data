@@ -48,6 +48,13 @@ def write_lines(path, header, rows):
                     encoding="utf-8", newline="")
 
 
+def change_jankara(fx, text):
+    """ジャンカラの 9999 番の行だけを変える（差分が小さくなる変更）。"""
+    header, rows = read_lines(fx.build / "jankara.jsonl")
+    rows[-1]["detail"] = text
+    write_lines(fx.build / "jankara.jsonl", header, rows)
+
+
 class Fixture:
     """jankara-data と同じ並びの一時ディレクトリ。"""
 
@@ -101,7 +108,27 @@ class PublishTestCase(unittest.TestCase):
             path = self.fx.out / publish_v3.file_path(name, entry["seq"])
             body = v3.load(path.read_bytes(), name, sha256=entry["sha256"], size=entry["size"])
             self.assertEqual((path.stat().st_size, body.count), (entry["xz"], entry["count"]))
+            # fresh は本体の店の行の数の文字（common・chains は空）
+            self.assertEqual(len(entry["fresh"]), 0 if name in ("common", "chains") else body.count)
+            self.assertRegex(entry["fresh"], r"^[0-9a-z-]*$")
+            # 差分はどれも、前の版に当てると今の版になる
+            for base, info in entry.get("d", {}).items():
+                delta_path = self.fx.out / publish_v3.delta_path(name, int(base), entry["seq"])
+                self.assertEqual(delta_path.stat().st_size, info["xz"])
+                self.assertLess(info["xz"] * 2, entry["xz"])
+                delta = v3.decompress(delta_path.read_bytes())
+                self.assertEqual(len(delta), info["size"])
+                old = v3.decompress((self.fx.out / publish_v3.file_path(name, int(base))).read_bytes())
+                self.assertEqual(v3.apply_delta(old, delta, name=name, from_seq=int(base), to_seq=entry["seq"],
+                                                sha256=entry["sha256"], size=entry["size"]), body.payload)
         return manifest
+
+    def history(self):
+        return json.loads((self.fx.out / publish_v3.HISTORY_FILE).read_text(encoding="utf-8"))
+
+    def retired(self):
+        path = self.fx.out / publish_v3.RETIRED_FILE
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
 class FirstPublishTest(PublishTestCase):
@@ -113,14 +140,15 @@ class FirstPublishTest(PublishTestCase):
         self.assertEqual((manifest["format"], manifest["rev"], manifest["published_at"], manifest["requires"]),
                          (3, NOW, NOW, []))
         self.assertEqual(sorted(manifest["files"]), sorted(NAMES))
-        for name, entry in manifest["files"].items():
-            with self.subTest(name=name):
-                expected = dict(example["files"][name])
-                if name == "common":  # common は本体の日付（2026-11-30）の 0 時（日本時間）
-                    expected["checked_at"] = int(datetime(2026, 11, 30, tzinfo=timezone(timedelta(hours=9))).timestamp())
-                self.assertEqual(entry, {**expected, "seq": NOW})
+        # 例の manifest は、この固定データを公開したもの（common は本体の日付 2026-11-30 の 0 時（日本時間））
+        self.assertEqual(manifest, example)
+        self.assertEqual(manifest["files"]["common"]["checked_at"],
+                         int(datetime(2026, 11, 30, tzinfo=timezone(timedelta(hours=9))).timestamp()))
+        # 4 番は 11-30、9999 番は 11-29 に確かめた（1 日前）
+        self.assertEqual(manifest["files"]["jankara"]["fresh"], "01")
         self.assertEqual(self.fx.files(), sorted(f"{name}.{NOW}.jsonl.xz" for name in NAMES))
         self.assertFalse((self.fx.out / publish_v3.RETIRED_FILE).exists())
+        self.assertEqual(self.history(), {name: [NOW] for name in NAMES})
 
     def test_does_not_touch_v2(self):
         before = {key: value for key, value in self.fx.snapshot().items() if not key.startswith("dist\\v3")
@@ -168,33 +196,123 @@ class RepublishTest(PublishTestCase):
         manifest = self.assertPublished(self.fx.publish(NOW + 3600))
         self.assertEqual(manifest["rev"], NOW + 3600)
         entry = manifest["files"]["bigecho"]
-        self.assertEqual((entry["seq"], entry["checked_at"], entry["fresh"]), (NOW, 1796001911 + 600, {"be-example": 600}))
+        self.assertEqual((entry["seq"], entry["checked_at"], entry["fresh"]), (NOW, 1796001911 + 600, "00"))
         self.assertEqual(len(self.fx.files()), len(NAMES))  # 本体は書き直さない
 
-    def test_changed_body_gets_a_new_path_and_old_one_is_kept_for_a_day(self):
+    def test_changed_body_gets_a_new_path_and_a_delta_from_the_previous_version(self):
         self.fx.publish()
-        header, rows = read_lines(self.fx.build / "bigecho.jsonl")
-        write_lines(self.fx.build / "bigecho.jsonl", header, rows[:1])  # be-example2 を外す
+        change_jankara(self.fx, "v1")
         later = NOW + 3600
         manifest = self.assertPublished(self.fx.publish(later))
         self.assertEqual(manifest["rev"], later)
-        self.assertEqual(manifest["files"]["bigecho"]["seq"], later)
-        self.assertEqual(manifest["files"]["bigecho"]["count"], 1)
-        self.assertEqual({name: entry["seq"] for name, entry in manifest["files"].items() if name != "bigecho"},
-                         {name: NOW for name in NAMES if name != "bigecho"})
-        old = f"bigecho.{NOW}.jsonl.xz"
+        entry = manifest["files"]["jankara"]
+        self.assertEqual(entry["seq"], later)
+        self.assertEqual(sorted(entry["d"]), [str(NOW)])
+        self.assertEqual({name: entry["seq"] for name, entry in manifest["files"].items() if name != "jankara"},
+                         {name: NOW for name in NAMES if name != "jankara"})
+        self.assertNotIn("d", manifest["files"]["bigecho"])
+        # 差分の中身: 1 行目と、変わった 9999 番の行だけ
+        delta = v3.decompress((self.fx.out / publish_v3.delta_path("jankara", NOW, later)).read_bytes())
+        meta, *rows = [json.loads(line) for line in delta.decode("utf-8").splitlines()]
+        self.assertEqual((meta["jkd"], meta["name"], meta["from"], meta["to"], meta["remove"], meta["to_sha256"]),
+                         (1, "jankara", NOW, later, [], entry["sha256"]))
+        self.assertEqual([row["id"] for row in rows], [9999])
+        # 前の版の本体は差分の基点として残す（片付けの対象にしない）
+        old = f"jankara.{NOW}.jsonl.xz"
         self.assertIn(old, self.fx.files())
-        retired = json.loads((self.fx.out / "retired.json").read_text(encoding="utf-8"))
-        self.assertEqual(retired, {f"f/{old}": later})
-        # 24 時間たつ前は残す（取得中の端末のため）。たったら消す
-        result = self.fx.publish(later + DAY - 1)
+        self.assertEqual(self.retired(), {})
+        self.assertEqual(self.history()["jankara"], [NOW, later])
+        result = self.fx.publish(later + 2 * DAY)
         self.assertFalse(result.written)
+        self.assertEqual(result.deleted, [])
         self.assertIn(old, self.fx.files())
-        result = self.fx.publish(later + DAY)
-        self.assertEqual(result.deleted, [f"f/{old}"])
-        self.assertNotIn(old, self.fx.files())
-        self.assertEqual(json.loads((self.fx.out / "retired.json").read_text(encoding="utf-8")), {})
-        self.assertEqual(len(self.fx.files()), len(NAMES))
+
+    def test_unchanged_body_keeps_its_deltas(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        entry = self.assertPublished(self.fx.publish(NOW + 60))["files"]["jankara"]
+        seen = json.loads((self.fx.root / "source/seen.json").read_text(encoding="utf-8"))
+        seen["files"]["source/prices.json"]["4"] += 3600  # 確認日時だけ変わる
+        self.fx.write_json("source/seen.json", seen)
+        manifest = self.assertPublished(self.fx.publish(NOW + 120))
+        self.assertEqual(manifest["rev"], NOW + 120)
+        self.assertEqual({**manifest["files"]["jankara"], "checked_at": entry["checked_at"]}, entry)
+
+    def test_big_change_has_no_delta(self):
+        self.fx.publish()
+        header, rows = read_lines(self.fx.build / "bigecho.jsonl")
+        rows = [{**row, "id": row["id"] + "-new"} for row in rows]  # 全部の店が入れ替わる
+        write_lines(self.fx.build / "bigecho.jsonl", header, rows)
+        seen = json.loads((self.fx.root / "source/seen.json").read_text(encoding="utf-8"))
+        files = seen["files"]["source/chain_prices.json"]
+        files.update({f"{key}-new": value for key, value in list(files.items())})
+        self.fx.write_json("source/seen.json", seen)
+        entry = self.assertPublished(self.fx.publish(NOW + 60))["files"]["bigecho"]
+        self.assertEqual(entry["seq"], NOW + 60)
+        self.assertNotIn("d", entry)
+        self.assertFalse(any(name.endswith(".d.xz") for name in self.fx.files()))
+        self.assertEqual(self.history()["bigecho"], [NOW, NOW + 60])
+
+    def test_deltas_come_from_the_last_seven_versions(self):
+        seqs = []
+        for i in range(10):
+            change_jankara(self.fx, f"v{i}")
+            now = NOW + i * 60
+            entry = self.assertPublished(self.fx.publish(now))["files"]["jankara"]
+            seqs.append(now)
+            self.assertEqual(sorted(map(int, entry.get("d", {}))), seqs[-8:-1])
+        self.assertEqual(self.history()["jankara"], seqs[-8:])
+        # 直近 7 つから外れた版の本体と、前の版への差分は、manifest から外れてから 24 時間で消す
+        retired = self.retired()
+        dropped_bodies = {f"f/jankara.{seq}.jsonl.xz" for seq in seqs[:2]}
+        self.assertTrue(dropped_bodies <= set(retired), retired)
+        old_deltas = {path for path in retired if path.endswith(".d.xz")}
+        self.assertTrue(old_deltas)
+        self.assertTrue(all(not path.endswith(f"-{seqs[-1]}.d.xz") for path in old_deltas))
+        result = self.fx.publish(seqs[-1] + DAY)
+        self.assertEqual(set(result.deleted), set(retired))
+        names = self.fx.files()
+        self.assertEqual(sorted(name for name in names if name.startswith("jankara.") and name.endswith(".jsonl.xz")),
+                         sorted(f"jankara.{seq}.jsonl.xz" for seq in seqs[-8:]))
+        self.assertEqual(sorted(name for name in names if name.endswith(".d.xz")),
+                         sorted(f"jankara.{seq}-{seqs[-1]}.d.xz" for seq in seqs[-8:-1]))
+        self.assertPublished(publish_v3.Result(manifest=self.fx.manifest()))
+
+    def test_missing_base_body_gives_no_delta_from_it(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        self.fx.publish(NOW + 60)
+        (self.fx.out / "f" / f"jankara.{NOW}.jsonl.xz").unlink()
+        change_jankara(self.fx, "v2")
+        entry = self.assertPublished(self.fx.publish(NOW + 120))["files"]["jankara"]
+        self.assertEqual(sorted(entry["d"]), [str(NOW + 60)])
+
+    def test_unreadable_history_falls_back_to_the_manifest(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        self.fx.publish(NOW + 60)
+        (self.fx.out / publish_v3.HISTORY_FILE).write_text("{", encoding="utf-8")
+        change_jankara(self.fx, "v2")
+        result = self.fx.publish(NOW + 120)
+        entry = self.assertPublished(result)["files"]["jankara"]
+        # 前の manifest の seq と d から分かる版（NOW+60 と、その差分の基点 NOW）
+        self.assertEqual(sorted(entry["d"]), [str(NOW), str(NOW + 60)])
+        self.assertTrue(any(publish_v3.HISTORY_FILE in message for message in result.warnings), result.warnings)
+        self.assertEqual(self.history()["jankara"], [NOW, NOW + 60, NOW + 120])
+        # 読めない記録は書き直す（ほかの名前は今の seq から始め直す）
+        self.assertEqual(self.history()["bigecho"], [NOW])
+
+    def test_delta_path_with_different_bytes_stops(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        path = self.fx.out / publish_v3.delta_path("jankara", NOW, NOW + 60)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"other bytes")
+        before = self.fx.snapshot()
+        result = self.fx.publish(NOW + 60)
+        self.assertEqual(result.code, 1)
+        self.assertIn("違う中身が既にあります", result.errors[0])
+        self.assertEqual(self.fx.snapshot(), before)
 
     def test_rev_does_not_go_down(self):
         self.fx.publish()
@@ -232,6 +350,7 @@ class NamesTest(PublishTestCase):
         self.assertNotIn("kan", manifest["files"])
         self.assertEqual(result.dropped, ["kan"])
         self.assertIn(f"kan.{NOW}.jsonl.xz", self.fx.files())
+        self.assertNotIn("kan", self.history())
         result = self.fx.publish(NOW + 60 + DAY)
         self.assertEqual(result.deleted, [f"f/kan.{NOW}.jsonl.xz"])
 
@@ -259,6 +378,19 @@ class NamesTest(PublishTestCase):
         manifest = self.assertPublished(result)
         self.assertNotIn("kan", manifest["files"])
         self.assertTrue(any(m.startswith("kan: 変換に失敗しました") for m in result.errors), result.errors)
+
+    def test_kept_entry_keeps_its_deltas_and_files(self):
+        self.fx.publish()
+        change_jankara(self.fx, "v1")
+        old = self.assertPublished(self.fx.publish(NOW + 60))["files"]["jankara"]
+        self.assertIn("d", old)
+        change_jankara(self.fx, "v2")
+        self.fx.write_json("build/v3/hold.json", {"jankara": "行の数が急に減りました"})
+        result = self.fx.publish(NOW + 120 + 2 * DAY)
+        manifest = self.assertPublished(result)
+        self.assertEqual(manifest["files"]["jankara"], old)
+        self.assertEqual(result.deleted, [])
+        self.assertIn(publish_v3.delta_path("jankara", NOW, NOW + 60)[2:], self.fx.files())
 
     def test_held_name_keeps_previous_entry(self):
         # PIPE-04: validate_data --stage v3 --repair が hold.json に書いた名前は、本体が検査に通っても前回の項目を残す
@@ -397,15 +529,19 @@ class InterruptionTest(PublishTestCase):
     def test_interrupted_before_manifest_keeps_the_old_set(self):
         self.fx.publish()
         old_manifest = (self.fx.out / "manifest.json").read_bytes()
-        self.change_bigecho()
+        old_history = (self.fx.out / publish_v3.HISTORY_FILE).read_bytes()
+        change_jankara(self.fx, "v1")
         self.interrupt_at_manifest(NOW + 60)
-        # manifest は前のまま。前の manifest が指すファイルはすべて残っている
+        # manifest と記録は前のまま。前の manifest が指すファイルはすべて残っている
         self.assertEqual((self.fx.out / "manifest.json").read_bytes(), old_manifest)
+        self.assertEqual((self.fx.out / publish_v3.HISTORY_FILE).read_bytes(), old_history)
+        self.assertIn(publish_v3.delta_path("jankara", NOW, NOW + 60)[2:], self.fx.files())
         self.assertPublished(publish_v3.Result(manifest=self.fx.manifest()))
-        self.assertIn(f"bigecho.{NOW + 60}.jsonl.xz", self.fx.files())
+        self.assertIn(f"jankara.{NOW + 60}.jsonl.xz", self.fx.files())
         # 同じ時刻でやり直すと、同じパスの同じ中身をそのまま使う
         manifest = self.assertPublished(self.fx.publish(NOW + 60))
-        self.assertEqual(manifest["files"]["bigecho"]["seq"], NOW + 60)
+        self.assertEqual(manifest["files"]["jankara"]["seq"], NOW + 60)
+        self.assertEqual(sorted(manifest["files"]["jankara"]["d"]), [str(NOW)])
 
     def test_orphan_from_interrupted_publish_is_cleaned_after_a_day(self):
         self.fx.publish()
@@ -416,10 +552,12 @@ class InterruptionTest(PublishTestCase):
         manifest = self.assertPublished(self.fx.publish(NOW + 120))
         self.assertEqual(manifest["files"]["bigecho"]["seq"], NOW + 120)
         self.assertNotIn("jankara.1.jsonl.xz.tmp", self.fx.files())  # 書きかけは消す
-        retired = json.loads((self.fx.out / "retired.json").read_text(encoding="utf-8"))
-        self.assertEqual(retired, {orphan: NOW + 120, f"f/bigecho.{NOW}.jsonl.xz": NOW + 120})
+        orphans = {orphan, *(f"f/{name}" for name in self.fx.files() if name.endswith(f"-{NOW + 60}.d.xz"))}
+        self.assertEqual(self.retired(), {path: NOW + 120 for path in orphans})
+        self.assertEqual(self.history()["bigecho"], [NOW, NOW + 120])  # 出していない NOW+60 は基点にしない
+        self.assertNotIn(str(NOW + 60), manifest["files"]["bigecho"].get("d", {}))
         result = self.fx.publish(NOW + 120 + DAY)
-        self.assertEqual(sorted(result.deleted), sorted([orphan, f"f/bigecho.{NOW}.jsonl.xz"]))
+        self.assertEqual(sorted(result.deleted), sorted(orphans))
 
     def test_same_path_with_different_bytes_stops(self):
         self.fx.publish()
@@ -443,7 +581,7 @@ class FreshnessTest(PublishTestCase):
         self.fx.write_json("source/prices.json", {"schema_version": 1, "updated_at": 1, "shops": [
             {"id": 4, "checked_at": 1796001566 + 100}, {"id": 9999, "checked_at": 1}]})
         entry = self.assertPublished(self.fx.publish())["files"]["jankara"]
-        self.assertEqual((entry["checked_at"], entry["fresh"]), (1796001566 + 100, {"9999": 86500}))
+        self.assertEqual((entry["checked_at"], entry["fresh"]), (1796001566 + 100, "01"))
 
     def test_undated_priced_shop_is_treated_as_never_checked(self):
         seen = json.loads((self.fx.root / "source/seen.json").read_text(encoding="utf-8"))
@@ -451,8 +589,7 @@ class FreshnessTest(PublishTestCase):
         self.fx.write_json("source/seen.json", seen)
         result = self.fx.publish()
         entry = self.assertPublished(result)["files"]["bigecho"]
-        checked_at = 1796001911 - 10800
-        self.assertEqual((entry["checked_at"], entry["fresh"]), (checked_at, {"be-example": checked_at}))
+        self.assertEqual((entry["checked_at"], entry["fresh"]), (1796001911 - 10800, "-0"))
         self.assertTrue(any("確認日時の分からない 1 店" in message for message in result.warnings))
 
     def test_no_dated_shop_at_all_is_an_error(self):
@@ -472,7 +609,19 @@ class FreshnessTest(PublishTestCase):
         seen["files"]["source/chain_prices.json"]["be-zz"] = 1796001911 + 999  # 取得していない店の日時は使わない
         self.fx.write_json("source/seen.json", seen)
         entry = self.assertPublished(self.fx.publish())["files"]["bigecho"]
-        self.assertEqual((entry["checked_at"], entry["fresh"]), (1796001911, {"be-example2": 10800}))
+        self.assertEqual((entry["checked_at"], entry["fresh"]), (1796001911, "00--"))
+
+    def test_fresh_counts_days_in_japan_time_and_stops_at_z(self):
+        midnight = int(datetime(2026, 11, 30, tzinfo=timezone(timedelta(hours=9))).timestamp())
+        seen = json.loads((self.fx.root / "source/seen.json").read_text(encoding="utf-8"))
+        for be2, expected in ((midnight - 1, "01"), (midnight, "00"), (midnight - 34 * DAY, "0y"),
+                              (midnight - 35 * DAY, "0z"), (midnight - 400 * DAY, "0z")):
+            with self.subTest(expected=expected):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.temp.name)))
+                seen["files"]["source/chain_prices.json"] = {"be-example": midnight + 600, "be-example2": be2}
+                fx.write_json("source/seen.json", seen)
+                entry = fx.publish().manifest["files"]["bigecho"]
+                self.assertEqual((entry["checked_at"], entry["fresh"]), (midnight + 600, expected))
 
     def test_kan_reads_like_ocr_js(self):
         self.assertEqual(publish_v3.kan_last_seen({"verified_at": 5, "checked_at": 7}), 7)

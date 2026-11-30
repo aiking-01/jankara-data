@@ -2,7 +2,7 @@
 // 実行: node --test tests/v3_bigecho.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,6 +15,11 @@ import * as V from '../scripts/v3/bigecho.mjs';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const { shops } = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url), 'utf8'));
 const TODAY = '2026-11-30';
+// 書き出しの検査に使う優先: ビッグエコーの common の規則は unknown（POLICIES.md 2.2）なので lib の既定（祝日 > 曜日）
+const PREC = L.DEFAULT_PRECEDENCE;
+// 2026-11-30 の写し（tests/fixtures/v3/policies_fixed.json）にある、前の確定値（祝前 > 祝日 > 曜日。v2 の並べ方）
+const FIXED_POLICIES = fileURLToPath(new URL('./fixtures/v3/policies_fixed.json', import.meta.url));
+const OLD_PREC = [['pre_hol'], ['hol'], ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']];
 const rows = new Map(V.convertAll({ shops }, { today: TODAY }).map((row) => [row.id, row]));
 const row = (id) => rows.get(id);
 const periodsOf = (r, part = 'regular') => r.schedule[part].periods.map((p) => [p.from, p.to, p.table]);
@@ -324,7 +329,7 @@ test('v2 の読みで金額がある行は、祝日・祝前日でない日は v
           && (p.drink ?? '') === plan.drink);
         assert.ok(found, `${id} ${plan.name} ${plan.hours}`);
         for (const attrs of L.attrCombos()) {
-          const chosen = L.pickRows(found.rows, attrs, V.PRECEDENCE).chosen[0];
+          const chosen = L.pickRows(found.rows, attrs, PREC).chosen[0];
           // 祝日・祝前日は、v2 が「平日」にまとめた列の祝前・祝を v3 が残すので、宣言した優先で選ぶ列が v2 と違いうる（ILIFE-02）。
           // その日も、金額は v2 の同じプランのどれかの列の金額
           const holiday = attrs.includes('hol') || attrs.includes('pre_hol');
@@ -371,13 +376,13 @@ test('全店を writeLines で書いて検査に通る。id の順。見出し�
   try {
     const out = join(dir, 'bigecho.jsonl');
     // strict: 検査に通らない店を置き換えずに例外にする（置き換えで黙って通さない）
-    const result = L.writeLines(out, 'bigecho', [...rows.values()], { precedence: V.PRECEDENCE, strict: true });
+    const result = L.writeLines(out, 'bigecho', [...rows.values()], { precedence: PREC, strict: true });
     assert.equal(result.count, rows.size);
-    assert.deepEqual(L.writeLines(out, 'bigecho', [...rows.values()], { precedence: V.PRECEDENCE }).replaced ?? [], []);
-    const back = L.readLines(out, { name: 'bigecho', precedence: V.PRECEDENCE });
+    assert.deepEqual(L.writeLines(out, 'bigecho', [...rows.values()], { precedence: PREC }).replaced ?? [], []);
+    const back = L.readLines(out, { name: 'bigecho', precedence: PREC });
     assert.deepEqual(back.header, { format: 3, id_type: 'str', kind: 'prices', name: 'bigecho', schema: 1 });
     assert.deepEqual(back.rows.map((r) => r.id), [...rows.keys()].sort((a, b) => L.compareIds(a, b)));
-    assert.equal(L.checkLines(readFileSync(out, 'utf8'), { name: 'bigecho', precedence: V.PRECEDENCE }).errors.length, 0);
+    assert.equal(L.checkLines(readFileSync(out, 'utf8'), { name: 'bigecho', precedence: PREC }).errors.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -414,7 +419,7 @@ test('飲み物: 「ドリンクバー付」は drink_bar true・義務なし、
   const seen = { true: 0, false: 0, '?': 0 };
   for (const r of rows.values()) {
     if (r.status !== 'priced') continue;
-    assert.deepEqual(L.validateRow(r, { name: 'bigecho', idType: 'str', precedence: V.PRECEDENCE }), [], r.id);
+    assert.deepEqual(L.validateRow(r, { name: 'bigecho', idType: 'str', precedence: PREC }), [], r.id);
     assert.equal(r.drink_bar, undefined, r.id); // プランごとに書く
     for (const table of r.tables) {
       for (const plan of table.plans) {
@@ -482,13 +487,16 @@ test('ILIFE-01: 「～」が前の行の終わり・次の行の始まりにあ�
 
 // 2027-01-10（日）は翌日が成人の日、2027-03-20（土）は翌日が春分の日、2027-01-11（月）は祝日
 const HOLIDAYS = new Set(['2027-01-01', '2027-01-11', '2027-02-11', '2027-03-21', '2027-03-22']);
-const priceOn = (plan, customers, date, customer = '会員') => {
-  const { chosen } = L.pickRows(plan.rows, L.dateAttrs(date, HOLIDAYS), V.PRECEDENCE);
+// 優先 precedence でその日に選ぶ行の金額。chosen が 1 つで extra の金額が同じなら数、extra の金額が違えば [chosen, ...extra]（幅）
+const priceOn = (plan, customers, date, precedence = PREC, customer = '会員') => {
+  const { chosen, extra } = L.pickRows(plan.rows, L.dateAttrs(date, HOLIDAYS), precedence);
   assert.equal(chosen.length, 1, `${plan.name} ${date}`);
-  return chosen[0].prices[(plan.customers ?? customers).indexOf(customer)];
+  const at = (x) => x.prices[(plan.customers ?? customers).indexOf(customer)];
+  const others = [...new Set(extra.map(at))].filter((value) => value !== at(chosen[0]));
+  return others.length ? [at(chosen[0]), ...others] : at(chosen[0]);
 };
 
-test('ILIFE-02/CONVA-11: 「月～金・祝前日」「日～木・祝日」の列は祝前・祝を残し、宣言した優先（祝前→祝→曜日）で選ぶ（be-1457）', () => {
+test('ILIFE-02/CONVA-11: 「月～金・祝前日」「日～木・祝日」の列は祝前・祝を残す。common の優先が unknown（既定）なら祝前の日は幅（be-1457）', () => {
   const r = row('be-1457');
   const table = r.tables[r.schedule.regular.base];
   const day = table.plans.find((plan) => plan.kind === 'unit' && plan.band === 0 && plan.drink === '1ドリンク別');
@@ -497,18 +505,62 @@ test('ILIFE-02/CONVA-11: 「月～金・祝前日」「日～木・祝日」の�
   assert.ok(day.rows.some((x) => x.days.includes('pre_hol') && x.days.includes('mon')), JSON.stringify(day.rows));
   assert.ok(night.rows.some((x) => x.days.includes('hol') && x.days.includes('sun')), JSON.stringify(night.rows));
   assert.ok(day.rows.every((x) => !x.days.includes('rest')));
-  // 祝前の日曜（2027-01-10）: 昼も夜も祝前日の列。昼が「土日祝」、夜が「金土祝前」の食い違った組み合わせにしない
-  assert.equal(priceOn(day, table.customers, '2027-01-10'), 100);
-  assert.equal(priceOn(night, table.customers, '2027-01-10'), 560);
-  // 祝前の土曜（2027-03-20）も祝前日の列。祝日の月曜（2027-01-11）は祝日の列
-  assert.equal(priceOn(day, table.customers, '2027-03-20'), 100);
+  // 既定の優先（祝日 > 曜日）: 祝前の日曜（2027-01-10）・祝前の土曜（2027-03-20）は、曜日の列と祝前の列の金額が違うので幅。片方を確定にしない
+  assert.deepEqual(priceOn(day, table.customers, '2027-01-10'), [130, 100]);
+  assert.deepEqual(priceOn(night, table.customers, '2027-01-10'), [490, 560]);
+  assert.deepEqual(priceOn(day, table.customers, '2027-03-20'), [130, 100]);
+  // 祝日の月曜（2027-01-11）は祝日の列
   assert.equal(priceOn(night, table.customers, '2027-01-11'), 490);
   assert.equal(priceOn(day, table.customers, '2027-01-11'), 130);
-  // ふつうの日は今までどおり
-  assert.equal(priceOn(day, table.customers, '2027-01-13'), 100);
-  assert.equal(priceOn(day, table.customers, '2027-01-16'), 130);
-  assert.equal(priceOn(night, table.customers, '2027-01-15'), 560);
-  assert.equal(priceOn(night, table.customers, '2027-01-14'), 490);
+  // ふつうの日は優先に依らない
+  for (const precedence of [PREC, OLD_PREC]) {
+    assert.equal(priceOn(day, table.customers, '2027-01-13', precedence), 100);
+    assert.equal(priceOn(day, table.customers, '2027-01-16', precedence), 130);
+    assert.equal(priceOn(night, table.customers, '2027-01-15', precedence), 560);
+    assert.equal(priceOn(night, table.customers, '2027-01-14', precedence), 490);
+  }
+  // 2026-11-30 の写しの値（祝前 > 祝日 > 曜日）なら、祝前の日は祝前日の列で確定（昼も夜も祝前の列。食い違った組み合わせにしない）
+  assert.equal(priceOn(day, table.customers, '2027-01-10', OLD_PREC), 100);
+  assert.equal(priceOn(night, table.customers, '2027-01-10', OLD_PREC), 560);
+  assert.equal(priceOn(day, table.customers, '2027-03-20', OLD_PREC), 100);
+  // 書き出しの検査はどちらの優先でも通る
+  for (const precedence of [PREC, OLD_PREC]) assert.deepEqual(L.validateRow(r, { name: 'bigecho', idType: 'str', precedence }), []);
+});
+
+test('書き出しの検査の優先は common の規則と同じ（policies.json → common の作り方。unknown・期限切れは lib の既定）', () => {
+  assert.equal(V.PRECEDENCE, undefined, '固定の優先（祝前 > 祝日 > 曜日）を書き出しの検査に渡さない');
+  const fixed = JSON.parse(readFileSync(FIXED_POLICIES, 'utf8'));
+  // 写しの値（確定）ならその値、unknown なら undefined（lib の既定 = publish_v3 の precedences と同じ）
+  assert.deepEqual(V.commonPrecedence('bigecho', { today: TODAY, policies: fixed }), OLD_PREC);
+  const unknown = structuredClone(fixed);
+  unknown.chains.bigecho.rules.day_precedence = 'unknown';
+  assert.equal(V.commonPrecedence('bigecho', { today: TODAY, policies: unknown }), undefined);
+  // 根拠の期限を過ぎた規則は common と同じく unknown
+  assert.equal(V.commonPrecedence('bigecho', { today: '2027-06-01', policies: fixed }), undefined);
+  // 優先は検査に渡る: 祝前と土曜を同じ段にした優先では、be-1457 の昼の 2 列が祝前の土曜に同じ段で当たり、検査に通らない
+  const shop = shops['be-1457'];
+  assert.equal(V.convertShop('be-1457', shop, { today: TODAY }).status, 'priced');
+  const bad = V.convertShop('be-1457', shop, { today: TODAY, precedence: [['pre_hol', 'sat'], ['mon', 'tue', 'wed', 'thu', 'fri', 'sun']] });
+  assert.deepEqual([bad.status, bad.reason], ['unknown', 'unreadable']);
+  assert.match(bad.detail, /^v3:/);
+  assert.equal(V.convertAll({ shops: { 'be-1457': shop } }, { today: TODAY, precedence: [['pre_hol', 'sat'], ['mon', 'tue', 'wed', 'thu', 'fri', 'sun']] })[0].reason, 'unreadable');
+});
+
+test('コマンド: 書き出しの検査に使う優先（common の規則）を知らせる。--policies で元の規則を選べる', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'v3-bigecho-prec-'));
+  try {
+    const out = join(dir, 'bigecho.jsonl');
+    const run = (...extra) => execFileSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'bigecho.mjs'), '--today', TODAY,
+      '--source', fileURLToPath(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url)), '--out', out, ...extra], { encoding: 'utf8' });
+    assert.match(run('--policies', FIXED_POLICIES), /day_precedence=\[\["pre_hol"\],\["hol"\],/);
+    const unknown = JSON.parse(readFileSync(FIXED_POLICIES, 'utf8'));
+    unknown.chains.bigecho.rules.day_precedence = 'unknown';
+    const path = join(dir, 'policies.json');
+    writeFileSync(path, JSON.stringify(unknown));
+    assert.match(run('--policies', path), /day_precedence=unknown（lib の既定）/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('ILIFE-04/CONVA-02: 1ドリンク別と同じ時間帯・曜日のドリンクバー付の 30 分料金も、コースで分けて残す（be-1116, be-1457）', () => {
@@ -559,4 +611,24 @@ test('ILIFE-02: 祝前日が 2 つの列にある表（「月〜金・祝前日�
   // 祝日の記載が 1 つの列にだけある夜の表は、祝・祝前をそのまま残す
   const night = r.tables[0].plans.find((plan) => plan.kind === 'unit' && plan.band === 1);
   assert.deepEqual(night.rows.map((x) => x.days.join(',')), ['fri,sat,sun,hol,pre_hol', 'mon,tue,wed,thu']);
+});
+
+test('告知を上限（64 件）で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error', () => {
+  const day = (date) => L.dayNumber(date);
+  const items = Array.from({ length: 65 }, (_, i) => ({
+    from: day('2026-12-01') + i * 2, to: day('2026-12-01') + i * 2, text: `特別料金の日（その${i + 1}）`, tense: null,
+  }));
+  const { notices } = V.arrangeAnnouncements(items, day('2026-11-30'));
+  assert.equal(notices.length, 65, '65 件のまま');
+  const r = { ...structuredClone(row('be-0117')), notices };
+  const dir = mkdtempSync(join(tmpdir(), 'v3-bigecho-notices-'));
+  try {
+    const out = join(dir, 'bigecho.jsonl');
+    const result = L.writeLines(out, 'bigecho', [r], { log: () => {} });
+    assert.deepEqual(result.replaced, ['be-0117']);
+    const [back] = L.readLines(out, { name: 'bigecho' }).rows;
+    assert.deepEqual([back.status, back.reason], ['unknown', 'conversion_error']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -124,6 +124,8 @@ V3_REQUIRED = ("common", "chains", "jankara")
 V3_NAME = re.compile(r"^[a-z0-9_]{1,32}$")
 V3_MAX_SIZE = 32 << 20
 V3_MAX_XZ = 8 << 20
+# manifest の fresh: 店の行に 1 文字ずつ（schema/v3/SPEC.md 2.3。common・chains は空）
+V3_FRESH = re.compile(r"^[0-9a-z-]*$")
 # 配っている料金の本体が金額なしに崩れていないか（M1SILENT-01。validate_data.py の V3_PRICED_FLOOR・V3_EXPECTED_UNKNOWN と同じ）。
 # 前日の公開とは比べない（崩れた翌日から知らせが消えるため）。比べる元は v2 の公開の店数
 V3_PRICED_FLOOR = (0.5, 5)
@@ -205,9 +207,12 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS) -> lis
         if not (_int(seq) and 0 < seq <= rev and isinstance(sha, str) and len(sha) == 64
                 and all(c in "0123456789abcdef" for c in sha) and _int(size) and 0 < size <= V3_MAX_SIZE
                 and _int(xz) and 0 < xz <= V3_MAX_XZ and _int(count) and count >= 1 and entry.get("schema") == 1
-                and isinstance(entry.get("fresh"), dict)):
+                and isinstance(entry.get("fresh"), str) and V3_FRESH.match(entry["fresh"])):
             issues.append(f"v3/{name}: manifest の項目が不正（seq・sha256・size・xz・count・schema・fresh）")
             continue
+        if len(entry["fresh"]) != (0 if name in ("common", "chains") else count):
+            issues.append(f"v3/{name}: fresh の長さ {len(entry['fresh'])} が店の行の数と不一致"
+                          f"（{'common・chains は 0' if name in ('common', 'chains') else f'count {count}'}）")
         if not _int(checked_at) or checked_at < 0 or checked_at > now + 3600:
             issues.append(f"v3/{name}: checked_at が不正または未来")
         file = folder / "f" / f"{name}.{seq}.jsonl.xz"

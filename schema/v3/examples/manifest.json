@@ -3,9 +3,7 @@
     "bigecho": {
       "checked_at": 1796001911,
       "count": 2,
-      "fresh": {
-        "be-example2": 10800
-      },
+      "fresh": "00",
       "schema": 1,
       "seq": 1796012345,
       "sha256": "f2054b3ed30608f4de61a1c6bf625eaf8cdd4d0e6fae1000e2bcfb578905352f",
@@ -15,19 +13,19 @@
     "chains": {
       "checked_at": 1795912317,
       "count": 5,
-      "fresh": {},
+      "fresh": "",
       "schema": 1,
-      "seq": 1795912400,
+      "seq": 1796012345,
       "sha256": "ab8071ec7f48c804ec0c44fc3b0d8c1b70ca2e79f76b2f1ea3b24a41141a1108",
       "size": 1354,
       "xz": 444
     },
     "common": {
-      "checked_at": 1795990000,
+      "checked_at": 1795964400,
       "count": 9,
-      "fresh": {},
+      "fresh": "",
       "schema": 1,
-      "seq": 1795990000,
+      "seq": 1796012345,
       "sha256": "a495a78e45e14db053e90deb184dbb37dc9a8aeceb90985f906f531e79554ab9",
       "size": 3313,
       "xz": 1108
@@ -35,19 +33,17 @@
     "cotedazur": {
       "checked_at": 1796004683,
       "count": 1,
-      "fresh": {},
+      "fresh": "0",
       "schema": 1,
       "seq": 1796012345,
-      "sha256": "eb3d19b856f39b847a311c7fc79b5a14984ec36d94c1e5f8da795c898fa733dc",
-      "size": 2557,
-      "xz": 728
+      "sha256": "2ed30b814c48b8e6e25a9b5123fe8c7cafadc088dbbec23b1de6a270b630368e",
+      "size": 2549,
+      "xz": 732
     },
     "jankara": {
       "checked_at": 1796001566,
       "count": 2,
-      "fresh": {
-        "9999": 86400
-      },
+      "fresh": "01",
       "schema": 1,
       "seq": 1796012345,
       "sha256": "d4c10a650c7ce37ecfc0f74478de9a5292869a4f573e757e99d4ba92f48eef6d",
@@ -57,7 +53,7 @@
     "kan": {
       "checked_at": 1795980000,
       "count": 1,
-      "fresh": {},
+      "fresh": "0",
       "schema": 1,
       "seq": 1796012345,
       "sha256": "7bf30fdd9314b37134385c8f71814c61f4d7f63e929b7271e0849e05d76d12a6",
@@ -67,7 +63,7 @@
     "maneki": {
       "checked_at": 1796003000,
       "count": 1,
-      "fresh": {},
+      "fresh": "0",
       "schema": 1,
       "seq": 1796012345,
       "sha256": "d008dbd124167cc83f4c0e53c8189f957ce37e5d5b5e31e7c0c2dba102f36aa9",

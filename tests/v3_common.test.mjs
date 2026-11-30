@@ -340,7 +340,8 @@ test('注文の義務の最低額（order_min_yen）: まねきねこだけ 451 
   assert.equal(late.rules.order_min_yen, 'unknown');
 });
 
-test('照合済みの規則: ジャンカラ solo=overlay、ビッグエコーの優先は祝前→祝→曜日、まねきねこ・カラオケ館 solo=same', () => {
+test('2026-11-30 の写し（policies_fixed.json）の値: ジャンカラ solo=overlay、ビッグエコーの優先は祝前→祝→曜日、まねきねこ・カラオケ館 solo=same', () => {
+  // 写しの値を読む試験（実ファイルの今の値ではない。実ファイルではビッグエコー・メガビッグ・まねきねこ・カラオケ館の優先は unknown。POLICIES.md 2.2・2.3）
   assert.equal(rulesOf('jankara').solo.v, 'overlay');
   assert.deepEqual(rulesOf('bigecho').day_precedence.v, [['pre_hol'], ['hol'], WEEK]);
   assert.equal(rulesOf('maneki').solo.v, 'same');
@@ -371,7 +372,7 @@ test('確定の規則はすべて、根拠・出どころ・確かめた日・�
   assert.ok(confirmed >= 10);
 });
 
-test('優先 [["hol"], 曜日] と [["pre_hol"], ["hol"], 曜日] の宣言で、lib の pickRows が祝日・祝前日の行を選ぶ', () => {
+test('優先 [["hol"], 曜日] と [["pre_hol"], ["hol"], 曜日] の宣言（2026-11-30 の写しの値）で、lib の pickRows が祝日・祝前日の行を選ぶ', () => {
   const rows = [
     { days: ['sat', 'sun', 'hol'] },
     { days: ['rest'] },

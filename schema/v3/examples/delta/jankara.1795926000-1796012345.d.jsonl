@@ -1,0 +1,2 @@
+{"from":1795926000,"from_sha256":"d4b8b13becca473b1335b84ba9720dc3caf6689ed635778d815b19e058599408","header":{"format":3,"id_type":"int","kind":"prices","name":"jankara","schema":1},"jkd":1,"name":"jankara","remove":[8],"to":1796012345,"to_sha256":"d4c10a650c7ce37ecfc0f74478de9a5292869a4f573e757e99d4ba92f48eef6d"}
+{"address":"（例）","detail":"example: no price table on the page","id":9999,"lat":34.7,"lng":135.5,"name":"（例）読めない店","prefecture":"大阪府","reason":"unreadable","status":"unknown","url":"https://jankara.ne.jp/shop/9999/"}

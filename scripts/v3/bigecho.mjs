@@ -11,7 +11,8 @@
 //     日付つきの表そのものを、その日の期間の表にする読み方は作っていない（表ごとに日付の区切りが違い、読み違えると誤った金額が出る。
 //     公式に載る日付つきの表の読み方を店ごとに確かめてから足す。docs の「確かめていないこと」に書いた）。
 //
-// 使い方: node scripts/v3/bigecho.mjs [--today YYYY-MM-DD] [--source <chain_prices.json>] [--out <本体.jsonl>]
+// 使い方: node scripts/v3/bigecho.mjs [--today YYYY-MM-DD] [--source <chain_prices.json>] [--out <本体.jsonl>] [--policies <policies.json>]
+//   書き出しの検査の日の優先は、policies の chain/bigecho の day_precedence（common と同じ。unknown は lib の既定）。
 //   today は日本時間の今日（省略時は CONVERT_TODAY、無ければ現在）。
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -21,13 +22,19 @@ import {
   CUSTOMERS, addDays, categoryOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, labelToDays, minutesToClock,
   parseLastEntry, parseWindow, periodsFromDays, pickRows, presentCustomers, pricesArray, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
+import { buildCommonRows, loadPolicies } from './common.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
 
-// チェーンの day_precedence（common の規則。D2 が公式で確かめて決める想定の値）: 祝前日 > 祝日 > 曜日（v2 の engine と同じ並べ方）
-export const PRECEDENCE = Object.freeze([Object.freeze(['pre_hol']), Object.freeze(['hol']),
-  Object.freeze(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'])]);
+// 書き出しの検査に使う日の優先は、公開する common と同じ規則（data/v3/policies.json の chain/bigecho の day_precedence を
+// common.mjs と同じ作り方で読む。期限切れは unknown）。unknown なら undefined（lib の既定 = publish_v3 の precedences と同じ扱い）。
+// 固定の優先（祝前 > 祝日 > 曜日）は持たない（2026-11-30 に unknown にした。POLICIES.md 2.2）
+export function commonPrecedence(name, { today, policies = loadPolicies() } = {}) {
+  const { rows } = buildCommonRows(policies, { today });
+  const rule = rows.find((line) => line.kind === 'chain' && line.name === name)?.rules?.day_precedence;
+  return rule && rule !== 'unknown' ? rule.v : undefined;
+}
 
 const DAY_MS = 86400000;
 const ONE_DRINK_TEXT = '1ドリンク別（ワンドリンクの注文が必要）';
@@ -254,7 +261,8 @@ export function arrangeAnnouncements(items, fetchDay) {
     seenText.add(note.text);
     uniqueNotices.push(note);
   }
-  return { periods, notices: uniqueNotices.slice(0, 32) };
+  // 32 件で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる
+  return { periods, notices: uniqueNotices };
 }
 
 // ---- v2 の変換結果 → v3 の表 ----
@@ -458,7 +466,7 @@ function scheduleOf(base, periods) {
 }
 
 // 1 店を v3 の行にする。年と「期間の中で取った表か」は、店ページを取った日（checked_at。日本時間）で決める。today は取った日が無いときだけ使う
-export function convertShop(id, shop, { today }) {
+export function convertShop(id, shop, { today, precedence }) {
   const fetchDate = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : today;
   const refDay = dayNumber(fetchDate);
   let announcements;
@@ -516,18 +524,19 @@ export function convertShop(id, shop, { today }) {
     ...hours, ...noticeField,
   };
   if (droppedFixed(shop)) row.notes = [UNREAD_PLAN_NOTE];
-  const errors = validateRow(row, { name: 'bigecho', idType: 'str', precedence: PRECEDENCE });
+  const errors = validateRow(row, { name: 'bigecho', idType: 'str', precedence });
   if (errors.length) return unknownRow(id, 'unreadable', `v3:${errors[0]}`, { ...hours, ...noticeField });
   return row;
 }
 
 // ---- 全店 ----
 
-export function convertAll(source, { today }) {
+// precedence: 書き出しの検査に使う日の優先（commonPrecedence の値。省略は lib の既定）
+export function convertAll(source, { today, precedence }) {
   const rows = [];
   for (const [id, shop] of Object.entries(source.shops)) {
     try {
-      rows.push(convertShop(id, shop, { today }));
+      rows.push(convertShop(id, shop, { today, precedence }));
     } catch (error) {
       rows.push(unknownRow(id, 'conversion_error', error.message));
     }
@@ -582,12 +591,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const out = args.out ?? join(ROOT, 'build', 'v3', 'bigecho.jsonl');
   if (!existsSync(sourcePath)) throw new Error(`元データがありません: ${sourcePath}`);
   const source = JSON.parse(readFileSync(sourcePath, 'utf8'));
-  const rows = convertAll(source, { today });
+  const policies = args.policies ? loadPolicies(args.policies) : loadPolicies();
+  const precedence = commonPrecedence('bigecho', { today, policies });
+  const rows = convertAll(source, { today, precedence });
   const reasons = {};
   for (const row of rows) {
     const key = row.status === 'priced' ? 'priced' : `${row.reason}`;
     reasons[key] = (reasons[key] ?? 0) + 1;
   }
-  const { count, bytes } = writeLines(out, 'bigecho', rows, { precedence: PRECEDENCE });
+  const { count, bytes } = writeLines(out, 'bigecho', rows, { precedence });
   console.log(`bigecho v3: ${count} 店 ${bytes} バイト（today=${today}）`, JSON.stringify(reasons));
+  console.log(`  書き出しの検査の day_precedence=${precedence ? JSON.stringify(precedence) : 'unknown（lib の既定）'}`);
 }

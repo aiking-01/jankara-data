@@ -87,13 +87,7 @@
         "unit_boundary": "unknown",
         "overnight_day": "unknown",
         "period_day": "unknown",
-        "day_precedence": {
-          "v": [["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
-          "basis": "5 店の全 35 プランの曜日の行は『平日』と 1 つの明記行（土日祝・金土日祝祝前・金土祝前）の 2 行だけで、どの優先でも選ぶ行は同じ（lib の pickRows で 56 通りを試した）。表の形が増えたら成り立たないので再確認する。メガビッグは公式の表との照合記録が無いので、この規則は表の形だけを根拠にする。",
-          "src": "build/megabig.json を scripts/v3/lib.mjs の labelToDays と pickRows で数えた",
-          "checked": "2026-11-30",
-          "expires": "2027-05-31"
-        },
+        "day_precedence": "unknown",
         "after_plan": "unknown",
         "order_min_yen": {
           "v": null,
@@ -118,13 +112,7 @@
         "unit_boundary": "unknown",
         "overnight_day": "unknown",
         "period_day": "unknown",
-        "day_precedence": {
-          "v": [["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
-          "basis": "171 店の全 368 プラン（通常 342・1 名様 26）の曜日の行は『平日』と 1 つの明記行（土日祝・金土日祝祝前・金土祝前）の 2 行だけで、どの優先でも選ぶ行は同じ（lib の pickRows で 56 通りを試した）。変換は祝前→祝→曜日の順に行を並べる（scripts/web/maneki.js）。表の形が増えたら成り立たないので再確認する。",
-          "src": "build/maneki.json を scripts/v3/lib.mjs の labelToDays と pickRows で数えた",
-          "checked": "2026-11-30",
-          "expires": "2027-05-31"
-        },
+        "day_precedence": "unknown",
         "after_plan": "unknown",
         "order_min_yen": {
           "v": 451,
@@ -155,13 +143,7 @@
         "unit_boundary": "unknown",
         "overnight_day": "unknown",
         "period_day": "unknown",
-        "day_precedence": {
-          "v": [["hol"], ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]],
-          "basis": "v3 の行（146 店・451 プラン）はどれも 2 行で、『祝』は片方の行にだけある（月~金｜土・日・祝 226、月~木｜金・土・日祝・祝前日 177、日~木・祝｜金・土祝前日 28、月~金祝前日｜土・日・祝 10、土~木・祝｜金・祝前日 1）。442 プランで優先が選ぶ行を決める。『祝』の行は、もう一方の行にある曜日の祝日にしか意味を持たないので、祝日を先に選ぶ読み方だけが表記と合う（表の表記が根拠。公式の文言・照合ではない）。金曜の祝日を『祝』の行にする 29 プラン（日~木・祝、土~木・祝の表）は公式で確かめる。表の形が増えたら数え直す。",
-          "src": "build/v3/kan.jsonl を scripts/v3/lib.mjs の pickRows で数えた（[[hol],曜日] と [曜日,[hol]] で chosen・extra を 56 通り比べた。POLICIES.md 5 章）",
-          "checked": "2026-11-30",
-          "expires": "2027-05-31"
-        },
+        "day_precedence": "unknown",
         "after_plan": "unknown",
         "order_min_yen": {
           "v": null,

@@ -20,9 +20,12 @@
 //          週末側にも金額があって平日側と違う項目（cd-10231 の 1 名様の昼）は、どちらの側か決まらないので、
 //          平日側の金額の表と週末側の金額の表の 2 つを作り、期間の table を配列（幅）にする。
 //          この読み方は公式の pricelist.js で確かめていない（SPEC.md 12 章の 4）。
-// - 曜日の区分（昼: 土日祝／月火水木金祝前、夜: 金土日祝祝前／月火水木）は、同じ日に両方当たる日（土日が祝前日など）を
-//   避けるため、土日祝・金土日祝祝前を明記し、もう片方は rest（ほかのすべての日）にする。公式の表記と同じ結果になる
-//   （土日が祝前日のとき、昼は土日祝＝週末側が先。v2 のコメントと同じ判断）。
+// - 曜日の区分（昼: 土日祝／月火水木金祝前、夜: 金土日祝祝前／月火水木。v2 の scripts/web/cotedazur.js の見出し）は、
+//   両方の行を見出しどおりの曜日で明記する（rest にしない）。公式の JSON は列を weekday・weekend と呼ぶだけで、祝前日・祝日が
+//   どちらの列かを書いていない。2 つの列に当たる日（昼の祝前日の土日、夜の祝前日の月～木）を片方に倒さず、日の優先
+//   （common の day_precedence。今は unknown＝lib の既定）に任せる。既定では祝前は優先の段に無いので、もう一方の列が extra に
+//   残り、金額が違えばエンジンは幅（day_rule_ambiguous）にする（2026-11-30 まで、週末側の列を明記して平日側を rest にし、
+//   祝前日を週末側に確定させていた。推測なのでやめた）。祝日（平日の祝日）は既定の優先で祝日の列（週末側）。
 // - 持たないもの: 飲み放題付きフリータイム（ftfd_*。窓と内容が公式の表に書かれていない）。店の notes に書く。
 //   題名の読めないフリータイム・題名の無い金額も、店の notes に書く（黙って落とさない。IINTENT-06）。数は report.skipped に出す。
 // - 学生グループ限定のフリータイム（student_only_*）は、学生会員の列だけ金額 "?" のプランにする（ほかの区分は null）。
@@ -296,6 +299,8 @@ function allStrings(value, found = []) {
 
 const WEEKEND_NOON = ['sat', 'sun', 'hol'];
 const WEEKEND_NIGHT = ['fri', 'sat', 'sun', 'hol', 'pre_hol'];
+const WEEKDAY_NOON = ['mon', 'tue', 'wed', 'thu', 'fri', 'pre_hol'];
+const WEEKDAY_NIGHT = ['mon', 'tue', 'wed', 'thu'];
 
 const groupOf = (plan, prefix, key, side) => {
   const value = plan[`${prefix}${key}_${side}`]?.[0];
@@ -335,11 +340,11 @@ function variantsOf(plan, prefix) {
       specs: {
         noon: [
           { label: '土日祝', days: WEEKEND_NOON, g: groupOf(plan, prefix, 'noon', 'weekend') },
-          { label: '月火水木金祝前', days: ['rest'], g: groupOf(plan, prefix, 'noon', 'weekday') },
+          { label: '月火水木金祝前', days: WEEKDAY_NOON, g: groupOf(plan, prefix, 'noon', 'weekday') },
         ],
         night: [
           { label: '金土日祝祝前', days: WEEKEND_NIGHT, g: groupOf(plan, prefix, 'night', 'weekend') },
-          { label: '月火水木', days: ['rest'], g: groupOf(plan, prefix, 'night', 'weekday') },
+          { label: '月火水木', days: WEEKDAY_NIGHT, g: groupOf(plan, prefix, 'night', 'weekday') },
         ],
       },
       ambiguous: false,
@@ -561,7 +566,8 @@ function tablesFor(plan, prefix, tally) {
         ? '公式の金額に平日側と週末側があり、どちらを使うか公式で決まらないため、週末側の金額で全曜日を計算した表（もう一方は平日側）'
         : '公式の金額に平日側と週末側があり、どちらを使うか公式で決まらないため、平日側の金額で全曜日を計算した表（もう一方は週末側）');
     }
-    if (tableNotes.length) table.notes = tableNotes.slice(0, 32).map((line) => clip(line, 2000));
+    // 32 件で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる
+    if (tableNotes.length) table.notes = tableNotes.map((line) => clip(line, 2000));
     tables.push(table);
   }
   if (variants.some((variant) => variant.ambiguous)) tally.ambiguousItems += 1;
@@ -750,7 +756,7 @@ export function convertShop(id, shop, { today, ref } = {}) {
   }
   const finalTables = unique.filter((_, n) => used.has(n));
   const row = { id, status: 'priced', tables: finalTables, schedule };
-  if (tally.notes.length) row.notes = tally.notes.slice(0, 32);
+  if (tally.notes.length) row.notes = [...tally.notes]; // 32 件で切らない（上と同じ）
   return { row, tally, items: kept.length };
 }
 

@@ -613,17 +613,37 @@ test('manifest の検査', () => {
   m.files.kan.seq = m.rev + 1;
   assert.ok(hasError(L.validateManifest(m), /rev 以下/));
   m = structuredClone(manifest);
-  m.files.kan.d = {};
-  assert.ok(hasError(L.validateManifest(m), /差分の一覧を書きません/));
+  m.files.kan.d = { [String(m.files.kan.seq - 1)]: { xz: Math.floor((m.files.kan.xz - 1) / 2), size: 300 } };
+  assert.deepEqual(L.validateManifest(m), [], '差分の一覧');
+  m.files.kan.d = { [String(m.files.kan.seq)]: { xz: 10, size: 300 } };
+  assert.ok(hasError(L.validateManifest(m), /seq より前の版/));
+  m.files.kan.d = { [String(m.files.kan.seq - 1)]: { xz: Math.ceil(m.files.kan.xz / 2), size: 300 } };
+  assert.ok(hasError(L.validateManifest(m), /半分未満/));
+  for (const d of [{ '01': { xz: 1, size: 1 } }, { 5: { xz: 1 } }, { 5: { xz: 1, size: 1, extra: 1 } }, { 5: [] },
+    Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8].map((seq) => [String(seq), { xz: 1, size: 1 }]))]) {
+    m.files.kan.d = d;
+    assert.ok(L.validateManifest(m).length > 0, JSON.stringify(d));
+  }
   m = structuredClone(manifest);
   delete m.files.jankara;
   assert.ok(hasError(L.validateManifest(m), /jankara: 欠けています/));
+  // fresh: 店の行に 1 文字ずつ。common・chains は空
   m = structuredClone(manifest);
-  m.files.bigecho.fresh['be-example'] = 0;
-  assert.ok(L.validateManifest(m).length > 0, '0 秒は書かない');
+  m.files.bigecho.fresh = '0';
+  assert.ok(hasError(L.validateManifest(m), /長さ 1 が count 2/));
+  m.files.bigecho.fresh = '0z-';
+  assert.ok(hasError(L.validateManifest(m), /長さ 3 が count 2/));
+  for (const fresh of ['0A', '0 ', '0.', { 'be-example': 1 }, 12]) {
+    m.files.bigecho.fresh = fresh;
+    assert.ok(L.validateManifest(m).length > 0, JSON.stringify(fresh));
+  }
+  m.files.bigecho.fresh = 'z-';
+  assert.deepEqual(L.validateManifest(m), []);
   m = structuredClone(manifest);
-  m.files.bigecho.fresh['be-example'] = m.files.bigecho.checked_at + 1;
-  assert.ok(hasError(L.validateManifest(m), /checked_at より大きい/));
+  m.files.common.fresh = '0';
+  assert.ok(hasError(L.validateManifest(m), /common・chains は ""/));
+  assert.deepEqual(L.freshDays('09az-'), [0, 9, 10, 35, null]);
+  assert.throws(() => L.freshDays('A'));
   m = structuredClone(manifest);
   m.files['Bad-Name'] = m.files.kan;
   assert.ok(L.validateManifest(m).length > 0);

@@ -833,19 +833,31 @@ export function validateCommonLine(line) {
   return errors;
 }
 
-// manifest を確かめる（第 1 段の配信が書く形）
+// manifest を確かめる（SPEC 2 章）
 export function validateManifest(manifest) {
   const errors = schemaErrors('manifest', manifest);
   if (errors.length) return errors;
   if (manifest.rev < manifest.published_at) errors.push('rev: published_at 以上です（max(前の rev + 1, published_at)）');
   for (const [name, entry] of Object.entries(manifest.files)) {
     if (entry.seq > manifest.rev) errors.push(`files.${name}.seq: rev 以下です`);
-    if (Object.hasOwn(entry, 'd')) errors.push(`files.${name}.d: 第 1 段の配信は差分の一覧を書きません`);
-    for (const [id, age] of Object.entries(entry.fresh)) {
-      if (age > entry.checked_at) errors.push(`files.${name}.fresh.${id}: checked_at より大きい値です`);
+    // fresh は本体の店の行に 1 文字ずつ（common・chains は空）。長さが違えば、どの文字がどの店か分からない
+    if (kindOf(name) !== 'prices') {
+      if (entry.fresh !== '') errors.push(`files.${name}.fresh: common・chains は "" です`);
+    } else if (entry.fresh.length !== entry.count) {
+      errors.push(`files.${name}.fresh: 長さ ${entry.fresh.length} が count ${entry.count} と違います（店の行に 1 文字ずつ）`);
+    }
+    for (const [base, info] of Object.entries(entry.d ?? {})) {
+      if (Number(base) >= entry.seq) errors.push(`files.${name}.d.${base}: seq より前の版です`);
+      if (info.xz * 2 >= entry.xz) errors.push(`files.${name}.d.${base}: 差分の xz は本体の xz の半分未満です`);
     }
   }
   return errors;
+}
+
+// manifest の fresh → 行ごとの「checked_at の日から何日前か」（"-" は null）。読む側の手本（SPEC 2.3）
+export function freshDays(fresh) {
+  if (typeof fresh !== 'string' || !/^[0-9a-z-]*$/.test(fresh)) throw new TypeError('fresh は 0-9・a-z・- の文字列です');
+  return [...fresh].map((char) => (char === '-' ? null : parseInt(char, 36)));
 }
 
 // ---- 本体（JSON Lines）の読み書き ----

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""v3 の配信物を作る: dist/v3/manifest.json と dist/v3/f/<name>.<seq>.jsonl.xz（schema/v3/SPEC.md 2 章）。
+"""v3 の配信物を作る: dist/v3/manifest.json、dist/v3/f/<name>.<seq>.jsonl.xz（本体）と
+dist/v3/f/<name>.<from>-<to>.d.xz（差分）（schema/v3/SPEC.md 2 章）。
 
 入力は変換の出力 build/v3/<name>.jsonl（common・chains・jankara とチェーン）。v2（dist/manifest.json・dist/*.json.xz）には
 一切触れない。
@@ -15,17 +16,20 @@
      - validate_data.py --stage v3 --repair が残すと決めた名前（build/v3/hold.json。行の数の急な減り・異常な店が多すぎる
        など、そのチェーンだけの異常。v3 全体は止めない）。
    - 必須の common・chains・jankara がそろわなければ、何も書かずに失敗する。
-2. 店ごとの確認日時から checked_at と fresh を決める（2.3）。
+2. 店ごとの確認日時から checked_at と fresh を決める（2.3）。fresh は本体の店の行の順に 1 文字ずつ: 店の確認日（日本時間）が
+   checked_at の日より何日前かを 36 進の 1 文字（35 日以上は z）、確認日時の無い店は "-"。common・chains は ""。
    - source/seen.json で追うチェーン（ジャンカラを含む）は、seen の最終確認日時と元データの checked_at の新しい方
      （scripts/seen.py の last_seen。v2 の publish.py と同じ）。
    - seen の外: カラオケ館は source/ocr.json（scripts/web/ocr.js の convertKanShop と同じ読み方）、BanBan・ROUND1 は元データの checked_at。
-   - 確認日時の分からない、金額のある店は fresh を checked_at と同じにする（最後に確かめた日時を 0 とみなし、読む側で stale になる）。
-   - not_collected の店と、確認日時の分からない unknown の店は fresh に書かない。
+   - 確認日時の分からない店と not_collected の店は "-"（読む側は確認日が無いとみなし、金額のある店は stale になる）。
    - chains は chains.json の updated_at、common は本体に書かれた日付（祝日の retrieved・規則の checked）の最も新しい日の 0 時（日本時間）。
-3. rev = max(前の rev + 1, 公開の時刻)。本体の sha256 が前回と同じ名前は seq を変えず、違えば seq = rev にして f/ に書く。
-   同じパスに違うバイト列があれば、何も書き換えずに失敗する。f/ を書いてから manifest を書く。
+3. rev = max(前の rev + 1, 公開の時刻)。本体の sha256 が前回と同じ名前は seq（と d）を変えず、違えば seq = rev にして f/ に書く。
+   変わった名前は、その名前の前の版（dist/v3/history.json の、manifest が指したことのある seq の新しい 7 つ）それぞれから
+   差分を作り、自分で当てて今の版になることを確かめ、xz が本体の xz の半分未満なら f/<name>.<from>-<rev>.d.xz に書いて
+   項目の d に {"<from>": {"xz", "size"}} を載せる。前の版の本体は dist/v3/f/ に残したものを読む（git の履歴は読まない）。
+   同じパスに違うバイト列があれば、何も書き換えずに失敗する。f/ を書いてから manifest を書き、それから history.json を書く。
    files が前回とまったく同じなら manifest を書き直さない（新しい rev を出さない）。
-4. 古い f/ を片付ける。今の manifest が指すものと、manifest から外れて 24 時間以内のものは残す。
+4. 古い f/ を片付ける。今の manifest が指す本体と差分、history.json の版の本体（差分の基点）、manifest から外れて 24 時間以内のものは残す。
    外れた時刻は dist/v3/retired.json（{"f/<file>": 外れた UNIX 秒}）に残す。記録の無いファイルは、見つけた時刻から数える。
 
 使い方: python scripts/v3/publish_v3.py [--root <jankara-data>] [--now <UNIX 秒>]
@@ -63,7 +67,12 @@ RETIRED_FILE = "retired.json"
 CONVERT_FILE = "convert.json"
 HOLD_FILE = "hold.json"
 FILE_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})\.jsonl\.xz$")
-ENTRY_KEYS = ("seq", "schema", "sha256", "size", "xz", "count", "checked_at", "fresh")
+DELTA_RE = re.compile(r"^([a-z0-9_]{1,32})\.([1-9][0-9]{0,15})-([1-9][0-9]{0,15})\.d\.xz$")
+ENTRY_KEYS = ("seq", "schema", "sha256", "size", "xz", "count", "checked_at", "fresh", "d")
+# 名前ごとに、manifest が指したことのある seq（新しい順に HISTORY_KEEP 個。今の seq を含む）。差分の基点と、残す本体を決める
+HISTORY_FILE = "history.json"
+DELTA_BASES = 7                   # 差分を作る前の版の数
+HISTORY_KEEP = DELTA_BASES + 1
 
 # カラオケ館の確認日時。scripts/web/ocr.js の convertKanShop（438-445 行）と同じ読み方で、定数も同じ
 # （同じことを tests/test_v3_publish.py が ocr.js を読んで確かめる）
@@ -128,6 +137,10 @@ def file_path(name: str, seq: int) -> str:
     return f"f/{name}.{seq}.jsonl.xz"
 
 
+def delta_path(name: str, base: int, seq: int) -> str:
+    return f"f/{name}.{base}-{seq}.d.xz"
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
@@ -156,7 +169,9 @@ def read_previous(path: Path) -> dict | None:
         raise PublishError(f"{path}: 前の manifest の形が違います")
     for name, entry in doc["files"].items():
         if (not isinstance(entry, dict) or not v3.NAME_RE.match(name) or not _is_int(entry.get("seq"))
-                or not _is_int(entry.get("xz")) or not isinstance(entry.get("sha256"), str)):
+                or not _is_int(entry.get("xz")) or not isinstance(entry.get("sha256"), str)
+                or not isinstance(entry.get("d", {}), dict)
+                or not all(isinstance(base, str) and base.isdigit() for base in entry.get("d", {}))):
             raise PublishError(f"{path}: 前の manifest の files.{name} の形が違います")
     return doc
 
@@ -181,25 +196,27 @@ def shop_times(name: str, root: Path, state: dict) -> dict | None:
     return None
 
 
-def shop_freshness(body: v3.Body, times: dict) -> tuple[int, dict, int]:
-    """料金の本体の (checked_at, fresh, 確認日時の分からない金額のある店の数)。"""
-    known, undated = {}, []
+def shop_freshness(body: v3.Body, times: dict) -> tuple[int, str, int]:
+    """料金の本体の (checked_at, fresh, 確認日時の分からない金額のある店の数)。
+
+    fresh は本体の店の行の順に 1 文字: 店の確認日（日本時間）が checked_at の日より何日前か（36 進、35 日以上は z）。
+    取得していない店（not_collected）と確認日時の分からない店は "-"（読む側で確認日が無い＝金額のある店は stale）。
+    """
+    seen_by_row, undated = [], 0
     for row in body.rows:
         if row.get("status") == "unknown" and row.get("reason") == "not_collected":
-            continue  # 取得していない店に確認日時は無い
-        key = str(row["id"])
-        seen = times.get(key, 0)
-        if seen > 0:
-            known[key] = seen
-        elif row.get("status") != "unknown":
-            undated.append(key)
-    checked_at = max(known.values(), default=0)
+            seen_by_row.append(0)  # 取得していない店に確認日時は無い
+            continue
+        seen = times.get(str(row["id"]), 0)
+        seen_by_row.append(seen if seen > 0 else 0)
+        if seen <= 0 and row.get("status") != "unknown":
+            undated += 1
+    checked_at = max(seen_by_row, default=0)
     if undated and checked_at == 0:
         raise PublishError("金額のある店の確認日時が 1 店も分かりません")
-    fresh = {key: checked_at - seen for key, seen in known.items() if checked_at - seen > 0}
-    # 確認日時の分からない店は、最後に確かめた時刻を 0 とみなす（読む側の stale_days で不明になる）
-    fresh.update({key: checked_at for key in undated})
-    return checked_at, fresh, len(undated)
+    latest = v3.jst_day(checked_at) if checked_at else None
+    fresh = "".join(v3.fresh_char((latest - v3.jst_day(seen)).days if seen else None) for seen in seen_by_row)
+    return checked_at, fresh, undated
 
 
 def common_checked_at(body: v3.Body) -> int:
@@ -308,8 +325,93 @@ def _previous_common(out: Path, entry: dict | None) -> v3.Body | None:
         return None
 
 
-def collect_garbage(out: Path, files: dict, previous_files: dict, now: int, result: Result) -> None:
-    """今の manifest が指さない f/ のファイルを、外れてから 24 時間たったら消す。"""
+def read_history(out: Path, previous_files: dict, result: Result) -> dict:
+    """名前 → manifest が指したことのある seq（古い順、HISTORY_KEEP 個まで）。前の manifest の seq と d の基点も足す
+    （history.json を書く前に止まった公開の分）。読めなければ前の manifest だけから作り、::warning:: で知らせる。"""
+    path = out / HISTORY_FILE
+    loaded: dict = {}
+    if path.exists():
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict) or not all(
+                    isinstance(seqs, list) and all(_is_int(seq) and seq > 0 for seq in seqs) for seqs in doc.values()):
+                raise ValueError("名前 → seq の配列ではありません")
+            loaded = doc
+        except (OSError, ValueError) as error:
+            result.warnings.append(f"{HISTORY_FILE} を読めないので、前の manifest の seq と d から作り直します（{error}）")
+    history = {}
+    for name, entry in previous_files.items():
+        seqs = set(loaded.get(name, [])) | {entry["seq"]} | {int(base) for base in entry.get("d", {})}
+        history[name] = sorted(seq for seq in seqs if seq <= entry["seq"])[-HISTORY_KEEP:]
+    return history
+
+
+def next_history(history: dict, files: dict) -> dict:
+    """公開した files を足した記録。manifest に無い名前は消す（端末から消えるので基点は要らない）。"""
+    return {name: sorted(set(history.get(name, [])) | {entry["seq"]})[-HISTORY_KEEP:] for name, entry in files.items()}
+
+
+def referenced(files: dict, history: dict) -> set:
+    """片付けない f/ のパス: manifest が指す本体と差分、記録にある版の本体（差分の基点）。"""
+    paths = set()
+    for name, entry in files.items():
+        paths.add(file_path(name, entry["seq"]))
+        paths.update(delta_path(name, int(base), entry["seq"]) for base in entry.get("d", {}))
+        paths.update(file_path(name, seq) for seq in history.get(name, []))
+    return paths
+
+
+def _write_history(out: Path, history: dict) -> None:
+    data = _json_bytes(history)
+    path = out / HISTORY_FILE
+    if not path.exists() or path.read_bytes() != data:
+        _atomic_write(path, data)
+
+
+def _existing_deltas(out: Path, name: str, entry: dict) -> dict:
+    """項目の d のうち、差分のファイルがあり大きさの合うもの。"""
+    kept = {}
+    for base, info in entry.get("d", {}).items():
+        path = out / delta_path(name, int(base), entry["seq"])
+        if isinstance(info, dict) and path.is_file() and path.stat().st_size == info.get("xz"):
+            kept[base] = info
+    return kept
+
+
+def _with_deltas(entry: dict, deltas: dict) -> dict:
+    fixed = {key: value for key, value in entry.items() if key != "d"}
+    if deltas:
+        fixed["d"] = deltas
+    return fixed
+
+
+def make_deltas(out: Path, name: str, body: v3.Body, body_xz: int, seq: int, bases: list) -> tuple[dict, dict]:
+    """前の版 bases から今の版（seq）への差分。(d, {パス: xz のバイト列})。
+
+    前の版の本体が無い・読めない組、差分の xz が本体の xz の半分以上になる組は作らない（端末は本体を丸ごと取る）。
+    作った差分は参照実装で当て、今の版の sha256 になることを確かめる。
+    """
+    d, writes = {}, {}
+    for base in sorted(bases):
+        path = out / file_path(name, base)
+        if base >= seq or not path.is_file():
+            continue
+        try:
+            old = v3.decompress(path.read_bytes())
+            delta = v3.make_delta(old, body.payload, name=name, from_seq=base, to_seq=seq)
+            v3.apply_delta(old, delta, name=name, from_seq=base, to_seq=seq, sha256=body.sha256, size=body.size)
+        except (OSError, v3.FormatError):
+            continue
+        data = v3.compress(delta)
+        if len(data) * 2 >= body_xz:
+            continue
+        d[str(base)] = {"size": len(delta), "xz": len(data)}
+        writes[delta_path(name, base, seq)] = data
+    return d, writes
+
+
+def collect_garbage(out: Path, current: set, previous: set, now: int, result: Result) -> None:
+    """current（referenced）に無い f/ の本体と差分を、外れてから 24 時間たったら消す。"""
     retired_path = out / RETIRED_FILE
     retired: dict = {}
     broken = False
@@ -322,8 +424,7 @@ def collect_garbage(out: Path, files: dict, previous_files: dict, now: int, resu
             broken = True
             result.warnings.append(f"{RETIRED_FILE} を読めないので、manifest の外のファイルは今から 24 時間残します")
     before = dict(retired)
-    current = {file_path(name, entry["seq"]) for name, entry in files.items()}
-    for path in {file_path(name, entry["seq"]) for name, entry in previous_files.items()} - current:
+    for path in previous - current:
         retired.setdefault(path, now)
     for path in current:
         retired.pop(path, None)
@@ -334,7 +435,7 @@ def collect_garbage(out: Path, files: dict, previous_files: dict, now: int, resu
             if file.name.endswith(".tmp") and file.is_file():
                 file.unlink()  # 中断した書き込みの残り（公開は 1 つずつ動く）
                 continue
-            if not FILE_RE.match(file.name) or rel in current:
+            if not (FILE_RE.match(file.name) or DELTA_RE.match(file.name)) or rel in current:
                 continue
             since = retired.setdefault(rel, now)  # 記録の無いファイル（中断した公開の残りなど）は今から数える
             if now - since >= RETIRE_SECONDS:
@@ -366,6 +467,7 @@ def publish(root: Path = ROOT, *, now: int | None = None, node: str = "node", li
 
 def _publish(root, build, out, manifest_path, previous, now, node, lib, work, result) -> None:
     previous_files = previous["files"] if previous else {}
+    history = read_history(out, previous_files, result)
     convert_failed, hold = held_names(build)
     names = []
     for path in sorted(build.glob("*.jsonl")) if build.is_dir() else []:
@@ -411,9 +513,9 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
     for name, body in list(bodies.items()):
         try:
             if name == "common":
-                times[name] = (common_checked_at(body), {})
+                times[name] = (common_checked_at(body), "")
             elif name == "chains":
-                times[name] = (chains_checked_at(root), {})
+                times[name] = (chains_checked_at(root), "")
             else:
                 shops = shop_times(name, root, state)
                 if shops is None:
@@ -438,6 +540,7 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
                      "checked_at": checked_at, "fresh": fresh}
             if prev_ok and prev["sha256"] == body.sha256:
                 entry.update(seq=prev["seq"], xz=prev["xz"])
+                entry = _with_deltas(entry, _existing_deltas(out, name, prev))
             else:
                 data = v3.compress(body.payload)
                 if len(data) > v3.MAX_XZ:
@@ -458,7 +561,7 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
             result.errors.append(f"{name}: 検査に通りません（{len(failed[name])} 件）\n  {shown}")
         if name in failed:
             if prev_ok:
-                files[name] = prev
+                files[name] = _with_deltas(prev, _existing_deltas(out, name, prev))
                 result.kept.append(name)
                 result.errors.append(f"{name}: 前回の項目（seq {prev['seq']}）をそのまま残します{_kept_age(prev, now)}")
             elif prev is not None:
@@ -476,24 +579,32 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
         raise PublishError(f"必須の {', '.join(missing)} を配れないので、公開しません")
 
     # 4. 変わっていなければ manifest を書き直さない
+    previous_paths = referenced(previous_files, history)
     if previous and not changed and files == previous_files and previous.get("requires") == []:
         result.manifest = previous
-        collect_garbage(out, files, previous_files, now, result)
+        new_history = next_history(history, files)
+        _write_history(out, new_history)
+        collect_garbage(out, referenced(files, new_history), previous_paths, now, result)
         return
     rev = max((previous["rev"] if previous else 0) + 1, now)
-    writes = {}
+    writes, delta_writes = {}, {}
     for name, data in changed.items():
         files[name]["seq"] = rev
-        path = out / file_path(name, rev)
+        bases = [seq for seq in history.get(name, []) if seq < rev][-DELTA_BASES:]
+        deltas, found = make_deltas(out, name, bodies[name], len(data), rev, bases)
+        files[name] = _with_deltas(files[name], deltas)
+        for rel, delta in sorted(found.items()):
+            delta_writes[out / rel] = (name, delta)
+        writes[out / file_path(name, rev)] = (name, data)
+    for path, (_, data) in [*writes.items(), *delta_writes.items()]:
         if path.exists() and path.read_bytes() != data:
-            raise PublishError(f"{file_path(name, rev)} に違う中身が既にあります（同じパスは書き換えません）")
-        writes[path] = (name, data)
+            raise PublishError(f"f/{path.name} に違う中身が既にあります（同じパスは書き換えません）")
     manifest = {"format": v3.FORMAT, "rev": rev, "published_at": now, "requires": [], "files": files}
     errors = run_lib({"manifest": manifest}, node=node, lib=lib, work=work)["manifest"]
     if errors:
         raise PublishError("manifest が lib の validateManifest に通りません: " + " / ".join(errors[:20]))
 
-    # 5. f/ を書いて読み直し、それから manifest を書く
+    # 5. f/ の本体と差分を書いて読み直し、それから manifest、最後に記録を書く
     for path, (name, data) in writes.items():
         if not path.exists():
             _atomic_write(path, data)
@@ -502,9 +613,23 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
             v3.load(path.read_bytes(), name, sha256=entry["sha256"], size=entry["size"])
         except v3.FormatError as error:
             raise PublishError(f"{path.name}: 書いたファイルを読み直せません（{error}）") from None
+    for path, (name, data) in delta_writes.items():
+        if not path.exists():
+            _atomic_write(path, data)
+        entry = files[name]
+        base = int(DELTA_RE.match(path.name).group(2))
+        try:
+            delta = v3.decompress(path.read_bytes())
+            old = v3.decompress((out / file_path(name, base)).read_bytes())
+            v3.apply_delta(old, delta, name=name, from_seq=base, to_seq=entry["seq"], sha256=entry["sha256"],
+                           size=entry["size"])
+        except (OSError, v3.FormatError) as error:
+            raise PublishError(f"{path.name}: 書いた差分を当てても今の版になりません（{error}）") from None
     _atomic_write(manifest_path, _json_bytes(manifest))
     result.manifest, result.written = manifest, True
-    collect_garbage(out, files, previous_files, now, result)
+    new_history = next_history(history, files)
+    _write_history(out, new_history)
+    collect_garbage(out, referenced(files, new_history), previous_paths, now, result)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -526,6 +651,8 @@ def main(argv: list[str] | None = None) -> int:
         files = result.manifest["files"]
         state = "書き直しました" if result.written else "変わっていないので書き直しません"
         print(f"v3: rev {result.manifest['rev']}、{len(files)} 本（{', '.join(sorted(files))}）。manifest を{state}", flush=True)
+        deltas = sum(len(entry.get("d", {})) for entry in files.values())
+        print(f"v3: 差分 {deltas} 本（{', '.join(sorted(name for name, entry in files.items() if entry.get('d')))}）", flush=True)
         for rel in result.deleted:
             print(f"v3: 古い {rel} を消しました", flush=True)
     return result.code

@@ -227,26 +227,30 @@ test('同じ日が 2 つの項目に入っていて表が違えば、期間の t
 
 // ---- 曜日の区分 ----
 
-test('曜日で分ける項目: 昼は土日祝／ほか、夜は金土日祝祝前／ほか。同じ日に 2 つ当たらない', () => {
+test('曜日で分ける項目: 行の曜日は列の見出しどおり（昼 土日祝／月火水木金祝前、夜 金土日祝祝前／月火水木）。rest にしない', () => {
   const row = rowOf(shopOf(CALENDAR()));
   const table = row.tables[row.schedule.regular.periods[0].table];
   const [noon, , night] = [table.plans[0], null, table.plans.find((plan) => plan.group === '夜' && plan.kind === 'unit')];
   assert.deepEqual(noon.rows.map((r) => [r.label, r.days, r.prices]), [
-    ['土日祝', ['sat', 'sun', 'hol'], [300, 400, 500]], ['月火水木金祝前', ['rest'], [250, 350, 450]]]);
+    ['土日祝', ['sat', 'sun', 'hol'], [300, 400, 500]], ['月火水木金祝前', ['mon', 'tue', 'wed', 'thu', 'fri', 'pre_hol'], [250, 350, 450]]]);
   assert.deepEqual(night.rows.map((r) => [r.label, r.days, r.prices]), [
-    ['金土日祝祝前', ['fri', 'sat', 'sun', 'hol', 'pre_hol'], [400, 500, 600]], ['月火水木', ['rest'], [330, 430, 530]]]);
-  const hol = L.dateAttrs;
-  const pick = (plan, date) => L.pickRows(plan.rows, hol(date, holidays)).chosen.map((r) => r.label);
-  assert.deepEqual(pick(noon, '2026-12-05'), ['土日祝']); // 土
-  assert.deepEqual(pick(noon, '2026-12-23'), ['土日祝']); // 祝日（水）
-  assert.deepEqual(pick(noon, '2026-12-22'), ['月火水木金祝前']); // 祝前日の火
-  assert.deepEqual(pick(night, '2026-12-22'), ['金土日祝祝前']); // 夜は祝前日が週末側
-  assert.deepEqual(pick(night, '2026-12-03'), ['月火水木']); // 木
-  assert.deepEqual(pick(night, '2026-12-04'), ['金土日祝祝前']); // 金
-  // 土曜が祝前日（日曜が祝日）でも、昼の候補は土日祝の 1 行だけ
-  const sat = L.pickRows(noon.rows, L.dateAttrs('2026-12-05', new Set(['2026-12-06'])));
-  assert.equal(sat.chosen.length, 1);
-  assert.deepEqual(sat.extra, []);
+    ['金土日祝祝前', ['fri', 'sat', 'sun', 'hol', 'pre_hol'], [400, 500, 600]], ['月火水木', ['mon', 'tue', 'wed', 'thu'], [330, 430, 530]]]);
+  assert.ok([noon, night].every((plan) => plan.rows.every((r) => !r.days.includes('rest'))));
+  // 日の優先は common の規則（コート・ダジュールは unknown なので lib の既定。祝日 > 曜日）
+  const pick = (plan, date, list = holidays) => {
+    const { chosen, extra } = L.pickRows(plan.rows, L.dateAttrs(date, list));
+    return [chosen.map((r) => r.label), extra.map((r) => r.label)];
+  };
+  assert.deepEqual(pick(noon, '2026-12-05'), [['土日祝'], []]); // 土
+  assert.deepEqual(pick(noon, '2026-12-23'), [['土日祝'], []]); // 祝日（水）
+  assert.deepEqual(pick(noon, '2026-12-22'), [['月火水木金祝前'], []]); // 祝前日の火（昼は平日側の列だけに祝前がある）
+  assert.deepEqual(pick(night, '2026-12-03'), [['月火水木'], []]); // 木
+  assert.deepEqual(pick(night, '2026-12-04'), [['金土日祝祝前'], []]); // 金
+  // 公式の JSON は祝前日の扱いを書いていない（列の名前は weekday・weekend だけ）。2 つの列に当たる祝前日は片方に倒さず、
+  // もう一方を extra に残す（金額が違えばエンジンは幅 day_rule_ambiguous）
+  assert.deepEqual(pick(night, '2026-12-22'), [['月火水木'], ['金土日祝祝前']]); // 祝前日の火の夜
+  assert.deepEqual(pick(noon, '2026-12-05', new Set(['2026-12-06'])), [['土日祝'], ['月火水木金祝前']]); // 祝前日の土の昼
+  assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
 });
 
 test('曜日で分けない項目（空文字・false）: 週末側が空なら、平日側の金額を全日に使う', () => {
@@ -667,4 +671,20 @@ test('今の元データ: 78 店すべてが検査に通り、カレンダーの
   }
   // 公式の JSON が読めない店は 1 店（高砂店）だけで、理由は not_collected
   assert.deepEqual(report.unknown, { not_collected: 1 });
+});
+
+test('注記を 32 件で黙って切らない（表の notes も店の notes も。多すぎる店は lib の検査でその店だけ conversion_error）', () => {
+  const many = `${NOTE}\n${Array.from({ length: 31 }, (_, i) => `・ご来店の際は会員証をご提示ください（その${i + 1}）`).join('\n')}`;
+  const row = rowOf(shopOf([item('12月4日', { note: many })]));
+  assert.equal(row.tables[0].notes.length, 34, '34 件のまま');
+  const dir = mkdtempSync(join(tmpdir(), 'v3-cotedazur-notes-'));
+  try {
+    const out = join(dir, 'cotedazur.jsonl');
+    const result = L.writeLines(out, 'cotedazur', [row], { log: () => {} });
+    assert.deepEqual(result.replaced, [row.id]);
+    const [back] = L.readLines(out, { name: 'cotedazur' }).rows;
+    assert.deepEqual([back.status, back.reason], ['unknown', 'conversion_error']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

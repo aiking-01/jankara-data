@@ -435,7 +435,7 @@
       "description": "期間の告知の原文と、読めた期間（表示用。効き方は schedule に書く）",
       "type": "array",
       "minItems": 1,
-      "maxItems": 32,
+      "maxItems": 64,
       "items": {
         "type": "object",
         "required": ["text", "from", "to"],

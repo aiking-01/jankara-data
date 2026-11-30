@@ -17,6 +17,8 @@
 dist/manifest.json, dist/*.json.xz      v2。中身も作り方も変えない
 dist/v3/manifest.json                   v3 の目録（2 章）
 dist/v3/f/<name>.<seq>.jsonl.xz         本体（3 章）。版ごとのパス。一度出したら変えない
+dist/v3/f/<name>.<from>-<seq>.d.xz      差分（2.6）。前の版 from から seq への行の差分。一度出したら変えない
+dist/v3/history.json, retired.json      公開の記録（2.2）。端末は読まない
 build/v3/<name>.jsonl                   変換の出力（xz にしていない本体）。publish_v3 が読む
 ```
 
@@ -25,9 +27,9 @@ build/v3/<name>.jsonl                   変換の出力（xz にしていない�
 - **必須は `common`・`chains`・`jankara` の 3 つだけ。** ほかは任意。manifest に無い名前は端末から消す（05-MISS-05）。
 - 本体の種類（`kind`）は名前で決まる: `common` → `common`、`chains` → `chains`、それ以外 → `prices`。
 - 書く担当（06 §4）: `common` は D2、チェーンの `prices` は D3、`chains` は D4（か D1）、manifest と `f/` は D1 の `publish_v3`。
-- `meta.json` は作らない。店ごとの確認日時は manifest の `fresh`（2.3）。
+- `meta.json` は作らない。店ごとの確認日は manifest の `fresh`（2.3）。
 
-## 2. manifest（`dist/v3/manifest.json`、`manifest.schema.json`）
+## 2. manifest（`dist/v3/manifest.json`、`manifest.schema.json`）と差分
 
 ### 2.1 形
 
@@ -36,52 +38,75 @@ build/v3/<name>.jsonl                   変換の出力（xz にしていない�
   "format": 3,
   "rev": 1796012345,             // 版。max(前の rev + 1, published_at)。下がらない
   "published_at": 1796012345,    // 公開した時刻（UNIX 秒）
-  "requires": [],                // 読む側が知っていなければならない機能の名前。第 1 段は空
+  "requires": [],                // 読む側が知っていなければならない機能の名前。今は空
   "files": {
     "jankara": {
       "seq": 1796012345,         // 本体が最後に変わった公開の rev。パスに使う
       "schema": 1,               // 本体の形の版（見出し行の schema と同じ）
       "sha256": "…64 桁…",       // xz を解いた本体のバイト列の sha256
-      "size": 5189,              // xz を解いた本体のバイト数（32 MiB まで）
-      "xz": 1200,                // f/jankara.1796012345.jsonl.xz のバイト数（8 MiB まで）
+      "size": 5206,              // xz を解いた本体のバイト数（32 MiB まで）
+      "xz": 1216,                // f/jankara.1796012345.jsonl.xz のバイト数（8 MiB まで）
       "count": 2,                // 本体の行数 − 1（見出しを除いた店の数。1〜100000）
       "checked_at": 1796001566,  // 店の確認日時の最大（2.3）
-      "fresh": {"9999": 86400}   // 店の確認日時が checked_at より何秒前か。0 秒の店は書かない
+      "fresh": "01",             // 店の行の順に 1 文字。確認日が checked_at の日より何日前か（2.3）
+      "d": {                     // 差分の一覧（2.6）。前の版の seq → 差分の大きさ。差分が 1 つも無ければ書かない
+        "1795926000": {"xz": 476, "size": 561}
+      }
     }
     // "common", "chains" と任意のチェーンが続く
   }
 }
 ```
 
-- `d`（第 2 段の差分の一覧）は予約。**第 1 段の配信は書かない**（lib の検査が誤りにする）。読む側は無視する。
 - epoch は無い（05-MISS-C2）。版の比較は `rev` だけで行う。
+- manifest は Python の `json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"))` と改行 1 つ。
 
-### 2.2 rev・seq・パス
+### 2.2 rev・seq・パス・片付け
 
 - `rev = max(前の manifest の rev + 1, published_at)`。
-- 名前ごとに、本体の sha256 が前の manifest と同じなら `seq` を変えない。違えば `seq = rev` にして、`f/<name>.<seq>.jsonl.xz` を書く。
-- `f/` のパスに、違うバイト列を上書きしない（同じパスが既にあり中身が違えば公開を止める）。`f/` を書いてから manifest を書く。
+- 名前ごとに、本体の sha256 が前の manifest と同じなら `seq`・`xz`・`d` を変えない。違えば `seq = rev` にして、
+  `f/<name>.<seq>.jsonl.xz` と差分 `f/<name>.<from>-<seq>.d.xz`（2.6）を書く。
+- `f/` のパス（本体も差分も）に、違うバイト列を上書きしない（同じパスが既にあり中身が違えば公開を止める）。
+  `f/` を書いてから manifest を書き、最後に `dist/v3/history.json` を書く。
 - `files` が前の manifest とまったく同じなら、manifest を書き直さない（新しい rev を出さない。05-MISS-C3）。
-- manifest から外れた `f/` のファイルは、外れてから 24 時間は消さない（取得中の端末のため。外れた時刻の記録の仕方は D1 が決める）。
+- `dist/v3/history.json`（`{"<name>": [seq, …]}`。古い順）: 名前ごとに、manifest が指したことのある `seq` の新しい 8 つ（今の `seq` を含む）。
+  差分の基点（2.6）と、残す本体を決める。読むときは前の manifest の `seq` と `d` の基点も足す（manifest を書いてから
+  history.json を書く前に止まった公開の分）。読めなければ `::warning::` で知らせ、前の manifest だけから作り直す。
+  manifest から外れた名前は消す（端末からも消えるので基点は要らない）。
+- 片付け: 次のものは消さない。今の manifest が指す本体と差分、`history.json` の版の本体（差分の基点）。
+  それ以外の `f/` の本体と差分は、そこから外れてから 24 時間は消さない（取得中の端末のため）。外れた時刻は
+  `dist/v3/retired.json`（`{"f/<file>": 外れた UNIX 秒}`）に残し、記録の無いファイル（中断した公開の残りなど）は見つけた時刻から数える。
+- **前の版の本体は `dist/v3/f/` に残したものを読む。git の履歴は読まない**（公開の作業場は浅い clone のことがあり、
+  上の片付けで基点の本体は残るので要らない）。
 - 取り消しは新しい rev で出し直して行う。`dist/v3` の git revert と削除はしない（06 §1）。
 - xz は v2 と同じ設定: LZMA2、preset 9 | extreme、dict 2 MiB（`1 << 21`）、lc 4・lp 0・pb 0、検査は CRC32（`scripts/publish.py` の `XZ_FILTERS`）。
+  差分の xz も同じ設定。
 
 ### 2.3 checked_at と fresh
 
 - 店ごとの確認日時 `last_seen`（UNIX 秒）の出どころ（06 §1、04-MISS-05）:
-  - `source/seen.json` で追っているチェーン（ジャンカラを含む）: その店の `last_seen`。
+  - `source/seen.json` で追っているチェーン（ジャンカラを含む）: その店の `last_seen`（元データの `checked_at` の新しい方）。
   - カラオケ館など seen の外のチェーン: 元データの確認日時（カラオケ館は `scripts/web/ocr.js:438-445` と同じく `max(verified_at, checked_at)`）。
-  - 確認日時の無い店（`not_collected` など）は `fresh` に書かない。
-- `checked_at` = その本体の店の `last_seen` の最大。`fresh[String(id)] = checked_at − last_seen`（0 なら書かない）。
-- `common`・`chains` は、元データを確かめた時刻を `checked_at` にし、`fresh` は `{}`。
-- 読む側: `last_seen(id) = checked_at − (fresh[String(id)] ?? 0)`。ジャンカラの店 4 のキーは `"4"`。
+- `checked_at` = その本体の店の `last_seen` の最大（秒）。
+- `fresh` は**本体の店の行の順（見出しを除いた 2 行目から）に 1 文字ずつ**の文字列。長さは `count`。
+  - その店の `last_seen` の日本時間の日が、`checked_at` の日本時間の日より何日前かを 36 進の 1 文字にする: `0`〜`9`、`a`（10）〜`z`（35）。
+    **35 日以上はすべて `z`**。
+  - 確認日時の無い店（取得していない `not_collected` の店、確認日時の分からない店）は `-`。
+- `common`・`chains` は、元データを確かめた時刻を `checked_at` にし、`fresh` は `""`。
+- 読む側: i 番目の店（本体の i+2 行目）の確認日 `last_seen の日 = checked_at の日（日本時間） − fresh[i] の日数`。`-` は確認日なし。
+  秒は持たない（古さ `stale_days`（14）と先の日付の上限 `horizon_days`（60）の判定は日単位で足りる。`z` で丸めた店は 35 日以上前なので
+  必ず `stale` になる。`stale_days` を 35 以上にするときは文字を増やす）。
+  - 確認日の無い店で金額のある行は、エンジンが `stale`（不明）にする（9.4）。
+- **`fresh` の長さが本体の店の行の数（`count`）と違えば誤り**（lib の `validateManifest`、`publish_v3`、`monitor_freshness.py`、読む側のどこでも）。
+  読む側はその名前を使わない（必須の名前なら前の完全な組を使い続ける。2.5 の 5）。
+- 例: ジャンカラの例の本体は 4 番・9999 番の順。4 番を 11-30、9999 番を 11-29 に確かめたので `checked_at` は 4 番の時刻、`fresh` は `"01"`。
 
 ### 2.4 公開（publish_v3、D1）の手順
 
 1. `build/v3/<name>.jsonl` を読み、lib の `checkLines(text, { name, precedence })` に通す。`precedence` は、作った common の
    `chain/<name>` の `day_precedence` の `v`（`unknown` なら渡さない＝既定）。コマンドの `node scripts/v3/lib.mjs check <file>` は
    `precedence` を受け取らず既定の優先で確かめるので、公開の検査とは結果が違いうる（人が手で確かめるとき用）。通らない名前は、
-   その名前の項目を前回のまま残し（`seq`・`sha256`・`checked_at`・`fresh` も前回のまま）、`::error::` で知らせる。
+   その名前の項目を前回のまま残し（`seq`・`sha256`・`checked_at`・`fresh`・`d` も前回のまま）、`::error::` で知らせる。
    - 店の行の誤りは、変換が書く時点で `writeLines` が**その店だけ** `status: unknown`・`reason: conversion_error` の行に置き換え
      （`detail` に最初の誤り。金額・表・注文の条件は写さない。店の情報と、検査に通る `hours`・`changed_at`・`price_hint`・`notices`・`notes` だけ写す）、
      ほかの店を書いて `::warning::` で知らせる。1 店の誤りでチェーン全体を端末から消さないため。
@@ -93,9 +118,11 @@ build/v3/<name>.jsonl                   変換の出力（xz にしていない�
      必須の `common`・`chains`・`jankara` の名前だけの異常は、v3 の公開を止める（前回の v3 が残る）。`hold.json` は検査が毎回書き直し、
      `convert_v3` が始めに消す（前の回の名前を残さない）。
    - 本体が検査に通らない名前（`checkLines` の誤り）も、修復ありの検査は止めず、`publish_v3` が前回の項目を残す（必須の名前で前回の公開も無ければ止める）。
+   - 前回の項目を残すとき、`d` のうち差分のファイルが無いものは外す。
 2. 各行を決まった書き方（3.5）で書き直したバイト列から、`sha256`・`size`・`count` を出す。
-3. 2.2 と 2.3 で `seq`・`checked_at`・`fresh` を決める。`schema` は 1、`requires` は `[]`。
-4. 書いた manifest を lib の `validateManifest` と同じ決まりで確かめる。
+3. 2.2 と 2.3 で `seq`・`checked_at`・`fresh` を決める。`schema` は 1、`requires` は `[]`。本体の変わった名前は 2.6 で差分を作り、`d` を書く。
+4. 書く manifest を lib の `validateManifest` と同じ決まりで確かめる（`fresh` の長さ、`d` の基点が `seq` より前、差分の xz が本体の xz の半分未満を含む）。
+5. `f/` の本体を読み直して `sha256`・`size` を確かめ、差分は前の版の本体に当てて今の版の `sha256`・`size` になることを確かめてから manifest を書く。
 
 v3 の段の結果（`scripts/push_data.sh` が GitHub Actions の出力 `v3` に書き、`refresh.yml`・`ocr.yml` が知らせに使う）:
 
@@ -113,15 +140,67 @@ v3 の段は v2 の公開（元データと `dist` の commit・push）が済ん
 1. manifest を `If-None-Match`（ETag）で取る。
 2. 200 のとき: `format` が 3 でない、または `requires` に知らない名前がある → v3 を使わず v2 に戻る。
    `rev` が手元の rev より小さい → 取り込まない（手元のまま）。
-3. 名前ごとに、手元の本体の sha256 と manifest の `sha256` を比べる。違う・無いときだけ `f/<name>.<seq>.jsonl.xz` を取り、
-   xz を解いて `size` と `sha256` を確かめ、見出し行（3.2）を確かめる。
+3. 名前ごとに、手元の本体の sha256 と manifest の `sha256` を比べる。違う・無いときだけ取り直す:
+   手元に本体があり、その `seq`（手元の本体を取ったときの manifest の `seq`）が `d` のキーにあれば、差分を取って当てる（2.6 の端末の手順）。
+   `d` に無い・差分の取得か当て込みか照合に失敗した → `f/<name>.<seq>.jsonl.xz` を丸ごと取り、xz を解いて `size` と `sha256` を確かめる。
+   どちらの道でも、最後に見出し行（3.2）と、`count`（店の行の数）と `fresh` の長さが合うことを確かめる。
 4. **304 のときも、rev が同じときも、保存した remote の manifest と手元の各本体の sha256 を毎回照合する**（05-MISS-07）。
-   合わない・欠けている名前は取り直す。
+   合わない・欠けている名前は取り直す（3 と同じ。手元の本体が壊れているなら差分は使わず丸ごと）。
 5. 必須の 3 つのどれかがそろわなければ、前の完全な組を使い続ける（切り替えは全部そろってから原子的に。05 の `current.json`）。
    任意の名前の失敗は、その名前だけを使わない。
 6. manifest に無い名前は端末から消す。
 7. `files.<name>.schema` が読む側の知っている版より大きい名前は使わない（必須の名前なら v3 を使わない）。
 8. 知らない欄は無視する。
+
+### 2.6 差分（`f/<name>.<from>-<to>.d.xz`）
+
+本体は 1 行目が見出しで、あとは店ごとに 1 行・id の順（3 章）。差分は「消す id の一覧」と「入れ替える・足す行（今の版のバイト列そのまま）」。
+
+**ファイルの形**（xz を解いた後。UTF-8・LF・最後も改行。xz の設定は本体と同じ）:
+
+```jsonc
+// 1 行目（キーは決まった書き方 3.5 の順）
+{"from":1795926000,                    // 前の版の seq（manifest の d のキーと同じ数）
+ "from_sha256":"d4b8…",                 // 前の版の本体の sha256
+ "header":{"format":3,"id_type":"int","kind":"prices","name":"jankara","schema":1},  // 今の版の見出し行
+ "jkd":1,                               // 差分の形の版。1 でなければ使わない
+ "name":"jankara",
+ "remove":[8],                          // 前の版から消す id（前の版の id を型もそのまま。前の版の行の順）
+ "to":1796012345,                       // 今の版の seq
+ "to_sha256":"d4c1…"}                   // 今の版の本体の sha256（manifest の sha256 と同じ）
+// 2 行目から: 前の版と違う行・前の版に無い店の行を、今の版の本体のバイト列のまま、id の順に
+{"address":"（例）","detail":"example: no price table on the page","id":9999,…}
+```
+
+- 1 行目の欄はこの 8 つだけ。行が 1 つも変わらない（見出しだけ変わった）ときは 1 行目だけ。
+- 例: `schema/v3/examples/delta/`（10.6）。
+
+**端末の手順**（手元の版の `seq` を `F`、manifest の項目を `E` とする）:
+
+1. `E.d` に `String(F)` のキーが無ければ丸ごと取る。あれば `f/<name>.<F>-<E.seq>.d.xz` を取る（大きさは `E.d[F].xz`）。
+2. xz を解く（展開後が `E.d[F].size` を超えたら失敗）。1 行目を読み、`jkd == 1`、`name == <name>`、`from == F`、`to == E.seq`、
+   `from_sha256 ==` 手元の本体の sha256、`to_sha256 == E.sha256` を確かめる。
+3. 手元の本体を行に分け、2 行目からを `id → 行のバイト列`（改行まで、そのまま）にする。
+4. `remove` の id を消す（手元に無い id があれば失敗）。差分の 2 行目からの各行の `id` を読み、その id の行をその行のバイト列で
+   入れ替えるか足す（`remove` と同じ id・差分の中で同じ id が 2 回は失敗。id の型は `header.id_type` のとおり）。
+5. id の順（3.3。整数は数の順、文字列は UTF-8 のバイト順）に並べ直し、先頭に `header` を決まった書き方（3.5）にした行を付ける。
+   行の中身は書き直さない（差分の行も手元の行も、本体のバイト列のまま）。
+6. できたバイト列の大きさが `E.size`、sha256 が `E.sha256` と合うことを確かめる。**合わなければ、どこで失敗しても本体を丸ごと取る。**
+   安全の保証はこの照合で、差分の作り方の誤りや取り違えは、ここで丸ごとの取得に落ちる。
+7. 差分を連鎖させて当てない（`F` から直接の差分だけを使う）。
+
+参照実装は `scripts/v3/format.py` の `make_delta`・`apply_delta`（`tests/test_v3_format.py` で、行の追加・削除・変更・見出しの変更・
+整数と文字列の id・全行の入れ替え・空の差分と、壊れた差分・違う版の差分・照合の失敗を試す）。
+
+**公開の側**（`publish_v3`）:
+
+- 本体の変わった名前について、`history.json` のその名前の版のうち新しい 7 つ（今の版より前）それぞれから、今の版への差分を作る。
+- 前の版の本体は `dist/v3/f/<name>.<from>.jsonl.xz` から読む（2.2）。無い・読めない版からは作らない。
+- 作った差分は `apply_delta` で当てて、今の版の sha256 になることを確かめる。
+- **差分の xz が本体の xz の半分以上になる組は作らない**（丸ごと取るほうが単純）。
+- `d` は `{"<from の seq>": {"xz": 差分のファイルのバイト数, "size": 解いた後のバイト数}}`。7 つまで。差分が 1 つも無ければ `d` を書かない。
+- 本体が変わらない名前は `d` も変えない（新しい差分は作らない）。
+- 古い差分（`to` が今の `seq` でないもの、`from` が直近 7 つから外れたもの）は manifest から外れるので、2.2 の片付けで 24 時間後に消える。
 
 ## 3. 本体（JSON Lines）
 
@@ -491,7 +570,8 @@ schema に合う / id の型（見出しの `id_type`）/ ジャンカラだけ�
 - `row`: 本体の 1 行。`common`: common の本体（祝日・時期・settings・そのチェーンの規則）。
 - `ctx`: `{chain, entry, stay, people, customer, plan, today, last_seen}`。`entry` は入店の絶対分（日本時間の 1970-01-01 0:00 からの分。v2 の `toAbs`
   と同じ）、`stay` は分か `null`（未定）、`customer` はアプリの区分、`plan` はプランの種類の絞り込みか `null`、`today` は端末の今日（日本時間）、
-  `last_seen` は 2.3 の店の確認日時。
+  `last_seen` は 2.3 の店の確認日（日本時間の日。`fresh` が `-` の店は無し）。エンジンは日付だけを使うので、秒で受け取る実装には
+  その日の 0:00（日本時間）の UNIX 秒を渡せば同じ結果になる。
 
 ### 9.3 日付の属性と行の選び方（lib の `dateAttrs`・`pickRows` が手本）
 
@@ -529,7 +609,7 @@ table_for(part, 日付 d):              // part は schedule.regular か schedul
     base が番号 → その表、"?" → 不明(base_unknown)
 ```
 
-- 店全体: `row.status` が `unknown` → その `reason`。`today − last_seen の日付 > stale_days` → 不明（`stale`）。
+- 店全体: `row.status` が `unknown` → その `reason`。確認日が無い（`fresh` が `-`）か、`today − last_seen の日付 > stale_days` → 不明（`stale`）。
 - 1 名（`people == 1`）: `schedule.solo` があればそれで選ぶ（不明はすべて `solo_unknown`、元の理由は `detail.cause`）。無ければ
   チェーンの `solo` が `same`・`overlay` なら `regular`、`unknown` なら `solo_unknown`。
 - 24:00 以降の時刻の日付 d は `period_day`（表）と `overnight_day`（曜日・祝日）で決める（6.4）。
@@ -625,10 +705,11 @@ while t < entry + stay:
 
 | ファイル | 中身 |
 |---|---|
-| `manifest.json` | 例の 7 本体の実際の sha256・size・xz・count |
+| `manifest.json` | 例の 7 本体を公開した manifest（sha256・size・xz・count・checked_at・fresh。`tests/test_v3_publish.py` の固定データで `publish_v3` が出すものと同じ） |
+| `delta/jankara.1795926000.jsonl`・`delta/jankara.1795926000-1796012345.d.jsonl` | ジャンカラの前の版と、そこから例の `jankara.jsonl` への差分（xz を解いた後。10.6） |
 | `jankara.jsonl` | 4 番（洛北店。2026-11 の元データから lib で作った）と、`unknown` の 9999 番 |
 | `bigecho.jsonl` | 告知の期間の前に取った店（期間は `"?"`）と、期間の中で取った店（`period_no_table`） |
-| `cotedazur.jsonl` | 日付→表のカレンダー。日付の項目は幅 |
+| `cotedazur.jsonl` | 日付→表のカレンダー。日付の項目は幅。「本日～」の期間は始まりなし（`from: null`） |
 | `maneki.jsonl` | パターンのカレンダー、`calendar_end`、一律価格、最低 60 分、1ドリンク別 |
 | `kan.jsonl` | 2 つのコースと、1 名様の昼 +50 円の表 |
 | `chains.jsonl`・`common.jsonl` | 店の一覧と common |
@@ -691,6 +772,14 @@ while t < entry + stay:
 - 表 0: 昼・夜 × コース「1ドリンク制」（`order_requirements` に one_drink）と「ドリンクバー付き」の 4 つの単位料金。
 - 表 1: 表 0 の昼（`band` 0）の 2 つのコースの全セルに 50 円を足した表。注記「★会員・一般(OPEN~19:00)のお一人様のご利用は上記金額+¥50となります。」を
   表 0・1 の `notes` に残す。`schedule`: `regular {base: 0}`、`solo {base: 1}`。
+
+### 10.6 差分（ジャンカラ）
+
+- 前の版 `delta/jankara.1795926000.jsonl`: 4 番（今の版と同じ）、8 番（閉店。今の版に無い）、9999 番（`detail` が今と違う）。
+- 差分 `delta/jankara.1795926000-1796012345.d.jsonl`（xz を解いた後。配るのは xz にした `f/jankara.1795926000-1796012345.d.xz`）:
+  1 行目の `remove` は `[8]`、2 行目に今の版の 9999 番の行。4 番は同じなので入らない。
+- 前の版にこの差分を 2.6 の手順で当てると、`jankara.jsonl` と同じバイト列（`manifest.json` の jankara の `sha256`・`size`）になる。
+  例の `manifest.json` は 1 回目の公開なので `d` を持たない（2.1 の例は、この差分を載せたときの形）。
 
 ## 11. 変換と公開の担当へ
 

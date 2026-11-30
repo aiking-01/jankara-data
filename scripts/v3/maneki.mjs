@@ -694,7 +694,7 @@ function dedupeNotices(notices) {
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
-  }).slice(0, 32);
+  }); // 32 件で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる
 }
 
 // 期間の外の表（base）と "?" の期間を合わせた schedule の部分
