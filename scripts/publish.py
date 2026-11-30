@@ -54,6 +54,8 @@ XZ_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict
 
 def compact_shop(shop: dict, updated_at: int) -> dict:
     shop = dict(shop)
+    # ジャンカラの期間ごとの料金表。配信 v2 のアプリは読まない（regular / solo が今日の期間の表）
+    shop.pop("period_tables", None)
     if shop.get("checked_at", 0) >= updated_at - RUN_SECONDS:
         shop.pop("checked_at", None)
     for key in ("lat", "lng"):

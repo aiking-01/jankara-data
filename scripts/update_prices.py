@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -43,7 +44,7 @@ RATE_LIMIT_WAIT = 60
 rate_limit_waited = 0
 ALERT_WORDS = re.compile("特別料金|年末年始|お盆|GW|ゴールデンウィーク|繁忙|特定日")
 # 料金比較に関わる項目。ここが変わったら「料金変更」とみなす
-PRICE_KEYS = ("regular", "solo")
+PRICE_KEYS = ("regular", "solo", "period_tables")
 
 
 class PageError(Exception):
@@ -161,7 +162,100 @@ def parse_sjk_table(section) -> dict:
     }
 
 
-def parse_shop(number: int, html: str) -> dict:
+PERIOD_CONTENT_CLASSES = ["PriceTab-content", "HitokaraPriceTab-content"]
+PERIOD_LABEL = re.compile(r"^\s*(?:(\d{1,2})/(\d{1,2}))?\s*(?:[〜～~\-]\s*(\d{1,2})/(\d{1,2}))?\s*(まで|から|以降)?\s*の(?:1名様)?料金\s*$")
+JST = timezone(timedelta(hours=9))
+
+
+def jst_today() -> date:
+    return datetime.now(JST).date()
+
+
+def near_date(month: int, day: int, today: date) -> date:
+    """年の書かれていない月日を、今日に最も近い年の日付にする。"""
+    candidates = []
+    for year in (today.year - 1, today.year, today.year + 1):
+        try:
+            candidates.append(date(year, month, day))
+        except ValueError:
+            continue
+    if not candidates:
+        raise PageError(f"料金の期間タブの日付が読めません: {month}/{day}")
+    return min(candidates, key=lambda d: abs((d - today).days))
+
+
+def parse_period_label(label: str, today: date) -> dict:
+    """「12/3まで の料金」「12/4〜12/17 の料金」「12/18〜1/3 の1名様料金」を開始日・終了日にする。
+
+    読めない書き方はその店を読まない（PageError）。期間を推測しない。
+    """
+    m = PERIOD_LABEL.match(label)
+    if not m or not (m.group(1) or m.group(3)):
+        raise PageError(f"料金の期間タブの見出しが読めません: {label!r}")
+    m1, d1, m2, d2, suffix = m.groups()
+    start = end = None
+    if m1 and m2:
+        if suffix:
+            raise PageError(f"料金の期間タブの見出しが読めません: {label!r}")
+        start = near_date(int(m1), int(d1), today)
+        end = date(start.year, int(m2), int(d2))
+        if end < start:
+            end = date(start.year + 1, int(m2), int(d2))
+    elif m1 and suffix == "まで":
+        end = near_date(int(m1), int(d1), today)
+    elif m1 and suffix in ("から", "以降"):
+        start = near_date(int(m1), int(d1), today)
+    else:
+        raise PageError(f"料金の期間タブの見出しが読めません: {label!r}")
+    return {"label": clean(label), "from": start.isoformat() if start else None,
+            "to": end.isoformat() if end else None}
+
+
+def parse_period_tabs(soup, today: date) -> list[dict] | None:
+    """期間ごとの料金タブを読む。通常料金のタブ（.PriceTab）と 1 名様のタブ（.HitokaraPriceTab）を
+    見出しの期間で合わせる。タブがなければ None。中身が空のタブは「その期間の表なし」（空のリスト）。"""
+    buttons = soup.select(".PriceTabs .PriceTab")
+    if not buttons:
+        if soup.select(".PriceTab-content, .HitokaraPriceTab-content"):
+            raise PageError("料金の期間タブの見出しがありません")
+        return None
+    periods = []
+    for button in buttons:
+        content = soup.find(id=button.get("data-tab") or "")
+        if content is None or "PriceTab-content" not in (content.get("class") or []):
+            raise PageError(f"料金の期間タブの中身がありません: {button.get_text(' ', strip=True)!r}")
+        period = parse_period_label(button.get_text(" ", strip=True), today)
+        period["regular"] = [parse_table(t) for t in content.select("table.price_table")]
+        period["solo"] = []
+        periods.append(period)
+    solo_buttons = soup.select(".HitokaraPriceTabs .HitokaraPriceTab")
+    solo_contents = soup.select(".HitokaraPriceTab-content")
+    if len(solo_buttons) != len(solo_contents):
+        raise PageError("1 名様料金の期間タブの見出しと中身の数が合いません")
+    by_range = {(p["from"], p["to"]): p for p in periods}
+    for button, content in zip(solo_buttons, solo_contents):
+        span = parse_period_label(button.get_text(" ", strip=True), today)
+        period = by_range.get((span["from"], span["to"]))
+        if period is None:
+            raise PageError(f"1 名様料金の期間が通常料金の期間と合いません: {span['label']!r}")
+        period["solo"] = [parse_table(t) for t in content.select("table.price_table")]
+    spans = sorted(periods, key=lambda p: (p["from"] or "", p["to"] or "9999"))
+    for a, b in zip(spans, spans[1:]):
+        if a["to"] is None or b["from"] is None or a["to"] >= b["from"]:
+            raise PageError("料金の期間タブの期間が重なっているか、終わりがありません")
+    return spans
+
+
+def current_period(periods: list[dict], today: date) -> dict | None:
+    key = today.isoformat()
+    for period in periods:
+        if (period["from"] is None or period["from"] <= key) and (period["to"] is None or key <= period["to"]):
+            return period
+    return None
+
+
+def parse_shop(number: int, html: str, today: date | None = None) -> dict:
+    today = today or jst_today()
     soup = BeautifulSoup(html, "html.parser")
     heading = soup.select_one("h1.shopinfo__heading")
     address = soup.select_one("address.shopinfo__detail-address")
@@ -187,11 +281,20 @@ def parse_shop(number: int, html: str) -> dict:
         lines = [clean(s) for s in address.stripped_strings]
         access = lines[-1] if len(lines) >= 3 else ""
 
+    periods = parse_period_tabs(soup, today)
     regular, solo = [], []
     for table in soup.select("table.price_table"):
+        if periods is not None and table.find_parent(class_=PERIOD_CONTENT_CLASSES):
+            continue  # 期間タブの中の表は periods に入れた。今日の期間の表を下で regular / solo にする
         target = solo if table.find_parent(id="price-special") else regular
         target.append(parse_table(table))
     regular.extend(parse_sjk_table(section) for section in soup.select("div.sjkprice"))
+    if periods is not None:
+        current = current_period(periods, today)
+        if current is None:
+            raise PageError("料金の期間タブに今日を含む期間がありません")
+        regular = current["regular"] + regular
+        solo = current["solo"] + solo
 
     # 料金表の外に書かれた特別料金の告知を拾う（表は解析済みなので取り除く）
     alerts = []
@@ -214,6 +317,9 @@ def parse_shop(number: int, html: str) -> dict:
         "alerts": alerts,
         "regular": regular,
         "solo": solo,
+        # 期間ごとの料金タブ（「12/3まで」「12/4〜12/17」など）。タブのない店は None。
+        # regular / solo は今日を含む期間の表（古いアプリ向け）。配信 v2 では外す
+        "period_tables": periods,
     }
 
 
@@ -308,7 +414,7 @@ def is_valid(shop: dict) -> bool:
 
 def stamp(shop: dict, previous: dict | None, checked_at: int) -> bool:
     """確認日時と料金変更日時を記録し、料金が変わったかを返す。"""
-    changed = bool(previous) and any(shop[k] != previous.get(k) for k in PRICE_KEYS)
+    changed = bool(previous) and any(shop.get(k) != previous.get(k) for k in PRICE_KEYS)
     shop["checked_at"] = checked_at
     shop["changed_at"] = checked_at if changed else (previous or {}).get("changed_at", 0)
     shop["missing_strike"] = 0
