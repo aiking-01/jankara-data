@@ -1,6 +1,9 @@
-"""ジャンカラの期間ごとの料金タブ（2026-11-30 の公式ページ）を読む。"""
+"""ジャンカラの期間ごとの料金タブ（2026-11-30・2026-12-02 の公式ページ）を読む。"""
+import copy
+import json
 import re
 import sys
+import unicodedata
 import unittest
 from datetime import date
 from pathlib import Path
@@ -229,6 +232,96 @@ class PeriodTabsTest(unittest.TestCase):
         self.assertNotIn("soft_drink_included", publish.compact_shop(shop, 0))
         self.assertEqual(publish.encode(publish.compact({"updated_at": 0, "shops": [shop]})),
                          publish.encode(publish.compact({"updated_at": 0, "shops": [without]})))
+
+
+# 2026-12-02 に取った公式ページ（タブの形の違う 5 店）。期間タブは 3 つ（12/3 まで・12/4〜12/17・12/18〜1/3）
+PAGES_1202 = {
+    262: "jankara_shop262_24h_nosolo_20261202.html",   # 24 時間営業・1 名様の欄なし
+    277: "jankara_shop277_nosolo_20261202.html",       # 1 名様の欄なし
+    115: "jankara_shop115_weekday_hours_20261202.html",  # 平日だけ営業時間が違う
+    253: "jankara_shop253_super_20261202.html",        # スーパージャンカラ（div.sjkprice の表）
+    68: "jankara_shop68_packs_20261202.html",          # パックの多い店
+}
+DAY_1202 = date(2026, 12, 2)
+V2_ONLY = {"period_tables", "unperiod_tables", "alert_texts", "soft_drink_included"}
+
+
+def page_1202(number):
+    return (ROOT / "tests" / "fixtures" / PAGES_1202[number]).read_text(encoding="utf-8")
+
+
+class Pages20261202Test(unittest.TestCase):
+    NOTICE = "12月の金土日、12月21日～1月3日は年末年始料金を適用いたします。"
+    RESUME = "※1月4日以降は通常料金です。"
+
+    def test_super_jankara_tables_are_read_per_tab(self):
+        # スーパージャンカラの表は <table> でなく div.sjkprice。期間タブの中にあるので、タブごとの通常料金にする
+        # （タブに入れないと、どのタブにも通常料金が無く、3 つのタブの表が全部「期間の外」に入っていた）
+        shop = u.parse_shop(253, page_1202(253), DAY_1202)
+        self.assertEqual([[t["band"] for t in p["regular"]] for p in shop["period_tables"]],
+                         [["昼", "夜", "深夜", "朝フリータイム"]] * 3)
+        self.assertEqual([len(p["solo"]) for p in shop["period_tables"]], [4, 0, 0])
+        self.assertEqual(shop["unperiod_tables"], {"regular": [], "solo": []})
+        # v2 の regular は今日の期間の 4 表（3 つのタブの写しを並べない）
+        self.assertEqual(shop["regular"], shop["period_tables"][0]["regular"])
+        first = shop["regular"][0]["plans"][0]
+        self.assertEqual((first["name"], first["hours"], first["days"][0]["prices"]["学生会員"]), ("30分", "8時～19時", 280))
+
+    def test_super_jankara_passes_the_validator(self):
+        shop = u.parse_shop(253, page_1202(253), DAY_1202)
+        shop.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+        issues = []
+        validate_data._jankara(shop, None, "253", issues)
+        self.assertEqual(issues, [])
+
+    def test_pages_read_the_tabs_and_the_notice(self):
+        spans = [(None, "2026-12-03"), ("2026-12-04", "2026-12-17"), ("2026-12-18", "2027-01-03")]
+        for number in PAGES_1202:
+            with self.subTest(number=number):
+                shop = u.parse_shop(number, page_1202(number), DAY_1202)
+                self.assertEqual([(p["from"], p["to"]) for p in shop["period_tables"]], spans)
+                self.assertTrue(all(p["regular"] for p in shop["period_tables"]))
+                # 253 番は「です」の「で」が分解された字（て＋濁点 U+3099）。v3 の変換は NFKC で読む
+                self.assertEqual([unicodedata.normalize("NFKC", t) for t in shop["alert_texts"]],
+                                 [unicodedata.normalize("NFKC", t) for t in (self.NOTICE, self.RESUME)])
+                # 期間タブの中の表を regular に重ねない（今日の期間の表と、期間の外の表だけ）
+                self.assertEqual(len(shop["regular"]),
+                                 len(shop["period_tables"][0]["regular"]) + len(shop["unperiod_tables"]["regular"]))
+                # v2 の公開には新しい欄が出ない
+                self.assertFalse(V2_ONLY & set(publish.compact_shop(shop, 0)))
+                shop.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+                issues = []
+                validate_data._jankara(shop, None, str(number), issues)
+                self.assertEqual(issues, [])
+
+    def test_v3_fixture_is_what_the_parser_reads(self):
+        # tests/fixtures/v3/jankara/period_tabs_shops_20261202.json（v3 の変換の試験の入力）は、この 5 ページを
+        # parse_shop で読んだものに、取得の記録（checked_at など）を足したもの
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "v3" / "jankara" / "period_tabs_shops_20261202.json")
+                             .read_text(encoding="utf-8"))
+        self.assertEqual(sorted(fixture), sorted(str(n) for n in PAGES_1202))
+        for number in PAGES_1202:
+            with self.subTest(number=number):
+                record = dict(fixture[str(number)])
+                for key in ("checked_at", "changed_at", "missing_strike", "closed"):
+                    record.pop(key)
+                self.assertEqual(record, json.loads(json.dumps(u.parse_shop(number, page_1202(number), DAY_1202))))
+
+
+class OldSourceShapeTest(unittest.TestCase):
+    def test_publish_of_the_current_source_is_unchanged(self):
+        # source/prices.json のうち、期間タブを読む前の形の記録（period_tables が無い）は、公開する日の表の選び直しで変わらない。
+        # 期間タブを読んだ記録（2026-12-02 の巡回から入り始めた）は、日によって表が変わるのが正しいので外す
+        path = ROOT / "source" / "prices.json"
+        if not path.exists():
+            self.skipTest("source/prices.json が無い")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["shops"] = [shop for shop in doc["shops"] if "period_tables" not in shop]
+        if not doc["shops"]:
+            self.skipTest("期間タブを読む前の形の記録がもう無い")
+        before = publish.json_bytes(publish.compact(copy.deepcopy(doc)))
+        for now in (1796310000, 1797433200):  # 2026-12-04 00:00 JST・2026-12-17 00:00 JST
+            self.assertEqual(publish.json_bytes(publish.compact(publish.with_todays_periods(copy.deepcopy(doc), now))), before)
 
 
 if __name__ == "__main__":

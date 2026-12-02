@@ -67,6 +67,20 @@ class ParseTests(unittest.TestCase):
         v._joyjoy(record, None, "jj-Sample-Store", issues, require_checked_at=True)
         self.assertEqual(issues, [])
 
+    def test_real_page_of_2026_12_02_has_only_minimum_prices(self):
+        # 2026-12-02 に取った安城コロナワールド店の全文。店ごとの詳しい料金表（PDF や別ページへのリンク）は無く、
+        # 「¥135~」のような最低価格だけ。v3 は price_hint_only のまま（金額を確定しない）
+        markup = (FIXTURES / "v3" / "joyjoy" / "anjo_korona_world_20261202.html").read_text(encoding="utf-8")
+        self.assertNotIn(".pdf", markup.lower())
+        record = u.parse_page("https://www.joyjoy.co.jp/store/view/anjo_korona_world", markup, NOW)
+        windows = [w for rate in record["rates"] for w in rate["windows"]]
+        self.assertEqual([w["minimum_yen"] for w in windows], [135, 160, 245, 980, 980])
+        self.assertTrue(all(w["price_text"].endswith("~") for w in windows))
+        self.assertEqual(record["note"], u.NOTE)
+        issues = []
+        v._joyjoy(record, None, "jj-anjo_korona_world", issues, require_checked_at=True)
+        self.assertEqual(issues, [])
+
     def test_known_layouts_of_other_shops_are_read(self):
         cases = {
             # プラン名を 1 行で書く店と、2 行で書く店

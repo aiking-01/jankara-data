@@ -2,10 +2,14 @@
 """公式 JOYSOUND 店舗ページから標準料金表を取得する。
 
 店ごとの記録は status で状態を持つ。金額に変換するのは status が priced の店だけ。
-- priced: 料金表を読めて、まだ終わっていない期間告知がない
+- priced: 料金表を読めて、もう始まっている（始まりの分からない）期間告知がない。
+  まだ始まっていない告知（.jt-season の data-from が明日以降、料金欄の「12月25日～1月3日は…」の文）は、表といっしょに
+  notices に残す。告知の始まりより前に取った表なので通常の表で、分からないのは告知の期間だけ。
+  v2（scripts/web/joysound.js の convertJoysoundShop）は告知が終わるまで店を出さず、v3（scripts/v3/joysound.mjs）は
+  告知の期間を "?" にして、期間の外だけ金額を出す
 - contact: 「料金は店舗にお問い合わせください」だけで、料金表がない
-- season: 年末年始・特別料金などの告知が、まだ終わっていない（表と実際の料金が違い得る）。
-  アプリは先の日付をいくらでも選べるので、期間がどれだけ先でも出さない
+- season: 年末年始・特別料金などの告知が、もう始まっていて、まだ終わっていない（表と実際の料金が違い得る）。
+  表は残さない（期間の中で取った表は、期間の表か通常の表か分からない。R4(b) は採らない）
 - unparsed: ページは取れたが、料金表を読めない（表の形が変わったなど）
 - unverified: 旧形式の記録で、取り直せなかった（期間告知や問い合わせを確かめていない）
 通信の失敗（タイムアウト、接続エラー、5xx、429、公式の店舗ページではない応答）のときだけ前回の記録を残す。
@@ -53,6 +57,9 @@ _END = r"(?:(\d{4})[年/])?(?:(\d{1,2})[月/])?(\d{1,2})日?(?:\([^)]{1,3}\))?"
 DATE_RANGE = re.compile(_DATE + r"(?:[〜～~\-－]|から)" + _END)
 # 終わりの日付のない「12/27〜」も始まりだけの告知として読む（その 1 日だけの告知にしない）
 ONE_DATE = re.compile(_DATE + r"(まで|迄|から|より|以降|[〜～~\-－])?")
+# 料金欄の文に日付があれば、SEASON_WORDS の語が無くても期間の告知とみなす（出さない側）。
+# 例: 2026-12-02 の品川港南口店「※12月25日（金）～1月3日（日）までは週末料金でのご案内となります」
+ANY_DATE = re.compile(_DATE)
 
 
 class Throttled(RuntimeError):
@@ -189,11 +196,12 @@ def _resolve(today: date, year, month, day, end_month, end_day, end_year) -> tup
 
 
 def text_notices(text: str, today: date) -> list[dict]:
-    """期間告知の語がある文から期間を読む。日付が読めなければ期間不明（無期限）にする。"""
+    """期間告知の語がある文と、日付のある文から期間を読む。日付が読めなければ期間不明（無期限）にする。
+    料金欄（表の見出し・プラン名・注記）の日付のある文は、語が無くても料金やプランが変わる期間とみなす。"""
     notices = []
     for sentence in re.split(r"[※。\n]", text):
         sentence = sentence.replace(" ", "")
-        if not any(word in sentence for word in SEASON_WORDS):
+        if not (any(word in sentence for word in SEASON_WORDS) or ANY_DATE.search(sentence)):
             continue
         found = []
         rest = sentence
@@ -214,6 +222,13 @@ def text_notices(text: str, today: date) -> list[dict]:
         for begins, until in found or [(None, None)]:
             notices.append({"from": begins, "until": until, "text": sentence[:80]})
     return notices
+
+
+def upcoming_only(notices: list[dict], now: int) -> bool:
+    """どの告知も、始まりが明日（JST）以降と読めるか。始まりの無い告知・今日までに始まった告知があれば False。
+    日の単位で比べる（v3 は表を取った日と告知の始まりの日を比べ、同じ日に始まる告知は期間の中で取った表とみなす）。"""
+    tomorrow = day_start(now) + 86400
+    return bool(notices) and all(isinstance(notice.get("from"), int) and notice["from"] >= tomorrow for notice in notices)
 
 
 def _iso_epoch(value: str | None) -> int | None:
@@ -316,10 +331,11 @@ def parse_page(html: str, page: str, now: int | None = None) -> dict:
             raise ValueError("問い合わせの欄の文言が想定と違います")
         return {**base, "status": "contact", "sections": []}
 
-    # 年末年始などの告知がまだ終わっていなければ、表と実際の料金が違い得るので出さない。
-    # アプリは先の日付をいくらでも選べるので、期間がどれだけ先でも出さない
+    # 年末年始などの告知がもう始まっていれば、表と実際の料金が違い得るので表を残さない（season）。
+    # 始まりが明日以降の告知だけなら、表は告知の前の通常の表なので残し、告知は notices に残す（priced）。
+    # アプリは先の日付をいくらでも選べるが、v2 は告知が終わるまで店を出さず、v3 は告知の期間を "?" にする
     notices = season_notices(soup, blocks, now)
-    if notices:
+    if notices and not upcoming_only(notices, now):
         untils = [notice["until"] for notice in notices]
         return {**base, "status": "season", "sections": [], "notices": notices,
                 "season_until": None if None in untils else max(untils)}

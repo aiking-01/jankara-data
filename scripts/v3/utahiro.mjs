@@ -114,10 +114,13 @@ function hoursOfEvent(event, week) {
 export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   const bad = (reason, detail, extra) => unknownRow(id, reason, { detail, ...extra });
   if (!shop || typeof shop !== 'object') return bad('not_collected', 'record');
-  const v2 = convertUtahiro(shop);
-  if (v2.reason) return bad(v2.reason === 'missing' ? 'not_collected' : 'unreadable', `v2: ${v2.reason}`);
   const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
   const analysis = analyzeNotices(shop.notices ?? [], { today, captured, strict: true });
+  let v2 = convertUtahiro(shop);
+  // 帯が時刻で書いてあり（「8:00~18:00」「18:00~翌8:00」）、どの曜日も開店から閉店までを覆う店は、書いてある時刻のまま帯にする
+  // （2026-11-30 の uh-131）。営業時間の変更の告知がある店は、変わった時間を帯が覆うか分からないので今までどおり読まない
+  if (v2.reason === 'band-not-open-close' && !analysis.hours.length) v2 = convertUtahiro(shop, { explicitBands: true });
+  if (v2.reason) return bad(v2.reason === 'missing' ? 'not_collected' : 'unreadable', `v2: ${v2.reason}`);
   if (analysis.reason) return bad(analysis.reason, analysis.detail, { notices: analysis.notices, notes: analysis.notes });
   // ほかの店の告知の期間（megabig.mjs の borrowPeriods。メガビッグと同じ守り）
   const { borrowed, inside } = borrowPeriods(others, { checkedAt: shop.checked_at, lastSeen, today, analysis });

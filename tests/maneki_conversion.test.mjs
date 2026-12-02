@@ -249,3 +249,47 @@ test('文字をアウトライン化したページや、料金表のページ�
   const small = withPages('mn-yachimata-store', [{ table: false, chars: 0, paths: 3, images: 2, image_area: 0.02 }]);
   assert.equal(convert(small).reason, undefined);
 });
+
+// ---- v3 だけの引数 soloColumns（2026-12-02 の実データの店。tests/fixtures/v3/maneki/shops-20261202.json） ----
+// v2 の既定（引数なし）は、1 名様の列・1 名様のページの見出しを読まず、今までどおり読まない（same-head・only-solo-table）。
+// soloColumns: true（v3 の変換だけが渡す）のときだけ、会員の列を通常の表、1 名様の列を solo にする
+const v3Shops = JSON.parse(readFileSync(new URL('./fixtures/v3/maneki/shops-20261202.json', import.meta.url), 'utf8')).shops;
+// 記録の確かめ（画像・告知）は別の試験が見る。ここは表の読み方だけ（告知の無い、表のページだけの記録）
+const recordOf = (tables) => ({ tables, extract: EXTRACT_VERSION, pdfs: 1, notices: [], news: [], pages: tables.map(() => ({ table: true, chars: 900, paths: 250, images: 4, image_area: 0.011, look: '8e8eccce8e8e480e' })) });
+const tablesOnly = (id) => convertManeki(v3Shops[id].tables, recordOf(v3Shops[id].tables), { today: TODAY });
+const withSolo = (id) => convertManeki(v3Shops[id].tables, recordOf(v3Shops[id].tables), { today: TODAY, soloColumns: true });
+
+test('soloColumns を渡さなければ、1 名様の列・1 名様のページの店は今までどおり読まない（v2 の出力を変えない）', () => {
+  assert.equal(tablesOnly('mn-sugamo-store').reason, 'same-head'); // 「会員」「会員(1名様利用)」
+  assert.equal(tablesOnly('mn-hino-ekimae-store').reason, 'same-head'); // 「会員」「(1名様利用)」に切れた見出し
+  assert.equal(tablesOnly('mn-kawaramachi-honten-store').reason, 'only-solo-table'); // 「会員」「会員(お1人様)」
+  assert.equal(tablesOnly('mn-funabori-ekimae-store').reason, 'several-tables'); // 「会員(1名様利用)」の 1 名様のページ
+  assert.equal(tablesOnly('mn-utazu-hamakaido-store').reason, 'several-tables'); // 題が「ひとりカラオケ料金」のページ
+});
+
+test('soloColumns: 会員の列を通常の表、1 名様の列（会員(1名様利用)・会員(お1人様)）を 1 名様の表にする', () => {
+  const sugamo = withSolo('mn-sugamo-store');
+  assert.equal(sugamo.reason, undefined);
+  assert.deepEqual(sugamo.regular[0].plans.map((plan) => plan.days.map((row) => [row.day, row.prices.会員])), [
+    [['土日祝', 380], ['平日', 280]], [['金土日祝祝前', 700], ['平日', 590]],
+  ]);
+  assert.deepEqual(sugamo.solo[0].plans.map((plan) => plan.days.map((row) => [row.day, row.prices.会員])), [
+    [['土日祝', 570], ['平日', 420]], [['金土日祝祝前', 1050], ['平日', 885]],
+  ]);
+  // 切れた見出し「会員」「(1名様利用)」をつなぐ
+  const hino = withSolo('mn-hino-ekimae-store');
+  assert.deepEqual(hino.solo[0].plans.map((plan) => plan.days.map((row) => row.prices.会員)), [[500, 400], [650, 550]]);
+  const kawaramachi = withSolo('mn-kawaramachi-honten-store');
+  assert.deepEqual(kawaramachi.regular[0].plans.map((plan) => plan.days.map((row) => row.prices.会員)), [[340, 180], [600, 340]]);
+  assert.deepEqual(kawaramachi.solo[0].plans.map((plan) => plan.days.map((row) => row.prices.会員)), [[540, 180], [800, 340]]);
+  // 1 名様のページ（会員(1名様利用)・一般(1名様利用)）は読むが、時間帯が通常の表と違えば使わない（1 名様は不確か）
+  const funabori = withSolo('mn-funabori-ekimae-store');
+  assert.deepEqual([funabori.solo, funabori.soloDiffers], [[], true]);
+});
+
+test('soloColumns: 読めない見出し（通常の表の「一般(1名様利用)」など）の列に金額があれば、その表は読まない', () => {
+  const shop = structuredClone(v3Shops['mn-sugamo-store']);
+  for (const token of shop.tables[0]) if (token[0] === '会員(1名様利用)') token[0] = '一般(1名様利用)';
+  const result = convertManeki(shop.tables, recordOf(shop.tables), { today: TODAY, soloColumns: true });
+  assert.equal(result.reason, 'unknown-section');
+});

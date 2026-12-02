@@ -28,7 +28,7 @@ import {
   CUSTOMERS, addDays, categoryOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, labelToDays, minutesToClock,
   parseLastEntry, parseWindow, periodsFromDays, pickRows, presentCustomers, pricesArray, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
-import { buildCommonRows, loadPolicies } from './common.mjs';
+import { buildCommonRows, loadPolicies, nationalHolidays } from './common.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -113,8 +113,14 @@ const DAY_ITEM = String.raw`(\d{1,2})日?(?:\([^)]{1,6}\))?`;
 const LIST_HEAD = new RegExp(String.raw`(?<![\d/.:])(\d{1,2})[/月](\d{1,2})日?(?:\([^)]{1,6}\))?(?:[~〜～\-](?:(\d{1,2})[/月])?(\d{1,2})日?(?:\([^)]{1,6}\))?)?`, 'g');
 const LIST_TAIL = new RegExp(String.raw`^([,、・]\s*${DAY_ITEM}(?:[~〜～\-]${DAY_ITEM})?(?![\d/:時分円名歳人月倍%]|\.\d))+`);
 const ONE_TAIL = new RegExp(String.raw`[,、・]\s*${DAY_ITEM}(?:[~〜～\-]${DAY_ITEM})?`, 'g');
+// 「2026年12/1~2027年1/3」の年つきの M/D を「2026年12月1日」にする。v2 の日付の読み方は「年」と「/」の混ざった形の年を
+// 読まず、残った「2027年」が範囲の「~」と日付の間に入って範囲にならない（12/1 と 1/3 の 2 つの日だけになり、間の日に
+// 通常の金額が出る。be-1014 など）。v2 の関数は変えず、v3 が渡す文だけを直す
+const YEAR_SLASH = /(20\d{2})年(\d{1,2})\/(\d{1,2})(?![\d/])/g;
+export const yearSlashDates = (text) => String(text ?? '').replace(YEAR_SLASH, '$1年$2月$3日');
+
 export function expandDayLists(text) {
-  const src = String(text ?? '');
+  const src = yearSlashDates(text);
   let out = '';
   let at = 0;
   LIST_HEAD.lastIndex = 0;
@@ -198,7 +204,10 @@ export function collectAnnouncements(shop, refDay) {
     for (const sentence of sentences) {
       const own = B.periodItems(sentence, true);
       if (own.length) {
-        if (B.isDatedChange(sentence)) for (const item of own) push(item, sentence, tenseOf(sentence));
+        // 「12/1(火)から1/3(日)まで冬季料金とさせて頂きます」のように、日付のある文で特別な時期の料金だと言い切ったもの
+        // （isSeasonPrice）も期間にする。v2 の isDatedChange は「変更」などの語が無いと拾わず、be-0631・be-0786 は
+        // 冬季料金の期間に通常の金額が出ていた（v2 は告知で店ごと外すので困らない）
+        if (B.isDatedChange(sentence) || B.isSeasonPrice(sentence)) for (const item of own) push(item, sentence, tenseOf(sentence));
         continue;
       }
       if (!B.isPriceChange(sentence)) continue;
@@ -447,6 +456,350 @@ export function soloTableFromV2(v2regular, v2solo, { overlay = false } = {}) {
   return replaced ? merged : null;
 }
 
+// ---- 日付つきの 30 分表（期間の表） ----
+//
+// 告知の期間に公式が載せる、日付の付いた 30 分料金の表（列見出しの「【11/27~12/10】」、時間帯の欄の
+// 「昼30分料金【12/4(金)～12/6(日),12/13(日)～12/17(木)】」）を、その日の期間の表として読む。
+// 読み違えると誤った金額を確定で出すので、次のどれかに当たる店は日付つきの表をまったく使わない（今までどおり期間は "?"）:
+//   - 日付の並びを決まった書き方（M/D・M月D日・日だけの続き・範囲・曜日の括弧）で読み切れない。見出し（h3）・題・注記に日付がある。
+//     「11/30迄」のように 1 日だけの日付に「迄」が続く（いつからか分からない）。「本日～」（読んだ日で変わる）
+//   - 時間帯の欄に、日付と時間帯と決まった語（昼・夜・30分料金・年末料金など）のほかの文がある（「※11/28~1/3は特別料金となります」）
+//   - 時間帯の欄と列見出しの両方に日付があり、食い違う。日付のある列と無い列が混ざる
+//   - その日に当たる列の曜日が、その日と合わない（「金・土・日・祝日・祝前日 11/24～11/26」）
+//   - 同じ日・同じ時間帯・同じ区分に 2 つの金額がある、営業時間の途中で抜ける（v2 と同じ checkCoverage）
+// 日付の無い表は、日付つきの表の日には使わない（その日の通常の表かどうか公式に書いていない）。フリータイム・パックは日付つきの表から読まない
+// （店に注記を付ける）。年の無い日付は、読んだ日（checked_at）に一番近い回にする。
+
+const flatText = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+const DATED_LABEL = '公式の日付つきの料金表';
+const WEEKDAY_PAREN = String.raw`(?:\([月火水木金土日祝・]{1,5}\))?`;
+const MONTH_DAY = String.raw`(?:(20\d{2})年)?(\d{1,2})月(\d{1,2})日|(?:(20\d{2})/)?(\d{1,2})/(\d{1,2})`;
+// 日付の後に続いてよい文字（数・時刻・人数などの続きは日付と読まない）
+const D_NEXT = String.raw`(?=$|[\s・,、~〜\-ー)\]】」(【]|迄|まで|から)`;
+const D_START = new RegExp(String.raw`(?<![\d/.:])(?:${MONTH_DAY})${WEEKDAY_PAREN}${D_NEXT}`, 'y');
+const D_ONLY = new RegExp(String.raw`(?<![\d/.:])(\d{1,2})日?${WEEKDAY_PAREN}${D_NEXT}`, 'y');
+const D_RANGE = /\s?(?:[~〜\-ー]|から)\s?/y;
+const D_LIST = /(?:\s?[・,、]\s?|\s)/y;
+const D_UNTIL = /\s?(?:迄|まで)/y;
+const stick = (re, text, index) => {
+  re.lastIndex = index;
+  const match = re.exec(text);
+  return match ? { match, end: re.lastIndex } : null;
+};
+const monthDayOf = (m) => (m[2] ? { y: m[1] && Number(m[1]), m: Number(m[2]), d: Number(m[3]) } : { y: m[4] && Number(m[4]), m: Number(m[5]), d: Number(m[6]) });
+
+// text の index から日付の並びを 1 つ読む。{ items: [{a, b}], end, until } か null（月の付いた日付で始まらない）
+function dateListAt(text, index) {
+  const items = [];
+  let pos = index;
+  let month = null;
+  let lastDay = null;
+  const dayOnly = (day) => {
+    if (lastDay !== null && day < lastDay) month = (month % 12) + 1; // 「12/28~31・1~3」のように日が戻れば翌月
+    lastDay = day;
+    return { m: month, d: day };
+  };
+  for (;;) {
+    let a;
+    const start = stick(D_START, text, pos);
+    if (start) {
+      a = monthDayOf(start.match);
+      pos = start.end;
+    } else {
+      const only = items.length ? stick(D_ONLY, text, pos) : null;
+      if (!only) return null;
+      a = dayOnly(Number(only.match[1]));
+      pos = only.end;
+    }
+    month = a.m;
+    lastDay = a.d;
+    let b = null;
+    const range = stick(D_RANGE, text, pos);
+    if (range) {
+      const end = stick(D_START, text, range.end);
+      if (end) {
+        b = monthDayOf(end.match);
+        pos = end.end;
+      } else {
+        const only = stick(D_ONLY, text, range.end);
+        if (only) {
+          b = dayOnly(Number(only.match[1]));
+          pos = only.end;
+        }
+      }
+      if (b) {
+        month = b.m;
+        lastDay = b.d;
+      }
+    }
+    items.push({ a, b });
+    const sep = stick(D_LIST, text, pos);
+    if (!sep || !(stick(D_START, text, sep.end) ?? stick(D_ONLY, text, sep.end))) break;
+    pos = sep.end;
+  }
+  const until = stick(D_UNTIL, text, pos);
+  return { items, end: until ? until.end : pos, until: Boolean(until) };
+}
+
+// 文の中の日付の並びをすべて読む。{ lists: [[{a, b}]], rest（並びを \u0000 に置いた文）, until（1 日だけの日付に「迄」が続く並びがある） }
+export function dateLists(text) {
+  const s = flatText(text);
+  const lists = [];
+  let rest = '';
+  let until = false;
+  for (let i = 0; i < s.length;) {
+    const list = /\d/.test(s[i]) && (i === 0 || !/[\d/.:]/.test(s[i - 1])) ? dateListAt(s, i) : null;
+    if (list?.items.length) {
+      lists.push(list.items);
+      if (list.until && !list.items.at(-1).b) until = true;
+      rest += '\u0000';
+      i = list.end;
+      continue;
+    }
+    rest += s[i];
+    i += 1;
+  }
+  // 日付の並びのすぐ前後に範囲の記号が残る（「11/30-~12/3」）のは、範囲を読み切れていない
+  const broken = /\u0000\s?[~〜\-ー]|[~〜\-ー]\s?\u0000/.test(rest);
+  return { lists, rest, until, broken };
+}
+
+// 年の無い月日は、読んだ日に一番近い回の年にする
+function nearestYear(m, d, refDay) {
+  const refYear = new Date(refDay * DAY_MS).getUTCFullYear();
+  const options = [refYear - 1, refYear, refYear + 1].filter((y) => d <= monthLast(y, m));
+  if (!options.length) return null;
+  return options.sort((x, y) => Math.abs(dayIn(x, m, d) - refDay) - Math.abs(dayIn(y, m, d) - refDay))[0];
+}
+
+// 日付の並びを日の番号の集合にする。読めない日付（2/30）・長すぎる範囲・読んだ日から遠すぎる日は null
+export function datesOfLists(lists, refDay) {
+  const days = new Set();
+  for (const items of lists) {
+    for (const { a, b } of items) {
+      if (a.m < 1 || a.m > 12) return null;
+      const ya = a.y ?? nearestYear(a.m, a.d, refDay);
+      if (ya === null || a.d < 1 || a.d > monthLast(ya, a.m)) return null;
+      const from = dayIn(ya, a.m, a.d);
+      let to = from;
+      if (b) {
+        if (b.m < 1 || b.m > 12) return null;
+        let yb = b.y ?? ya;
+        if (!b.y && (b.m < a.m || (b.m === a.m && b.d < a.d))) yb = ya + 1;
+        if (b.d < 1 || b.d > monthLast(yb, b.m)) return null;
+        to = dayIn(yb, b.m, b.d);
+      }
+      if (to < from || to - from > 120) return null;
+      for (let day = from; day <= to; day += 1) days.add(day);
+    }
+  }
+  for (const day of days) if (day < refDay - 180 || day > refDay + 300) return null;
+  return days;
+}
+
+// 30 分料金でも条件付きの表（v2 の NOT_REGULAR から日付の語を除いたもの。日付は別に読む）
+const NOT_REGULAR_DATED = /パック|フリー|FT|コース|プラン|倶楽部|クラブ|おはカラ|パスポート|学得|限定|ダーツ|アミューズメント|ラグジュアリー|名様|\d時間/;
+const TIME_RANGE = /(OPEN|\d{1,2}:\d{2})[~〜～-](?:翌朝?)?(CLOSE|LAST|\d{1,2}:\d{2})/i;
+const hourDigitsV3 = (text) => text.replace(/(\d{1,2})時(?!間)/g, '$1:00');
+// 時間帯の欄で、日付と時間帯のほかに許す語（これ以外の文があれば読まない）
+const TIME_LEFT_OK = /^(?:[【】()[\]「」『』〈〉<>★☆◆■◇・:~\-]|昼|夜|朝|深夜|カラオケ|30分|室料|料金|年末年始|年末|年始|特別|対象日|お1人様|お一人様|税込)*$/;
+// 開店・閉店の時刻の説明（v2 の OPEN_NOTE・CLOSE_NOTE の括弧の形。時間帯を読む parseTimeRange が確かめる）
+const HOURS_NOTE = /\([月火水木金土日祝前・]+(?:は)?(?:[~〜](?:翌朝?)?|朝)?\d{1,2}:\d{2}(?:[~〜]|から|まで)?\)/g;
+const BAND_WORDS = /(?:昼|夜|朝|深夜)?(?:カラオケ)?30分(?:室料)?(?:料金)?(?:室料)?/g;
+
+function timeLabel(text) {
+  const { lists, rest, until, broken } = dateLists(text);
+  const clean = rest.replace(/※\u0000/g, '\u0000').replace(/\u0000/g, ' ');
+  const t = hourDigitsV3(B.norm(clean));
+  const range = TIME_RANGE.exec(t);
+  const left = (range ? t.replace(range[0], '') : t).replace(HOURS_NOTE, '').replace(/料金[1-9➀-➉]/g, '料金');
+  return { lists, until, broken, clean, hasRange: Boolean(range), ok: TIME_LEFT_OK.test(left) };
+}
+
+// 列見出し 1 つ。{ lists, until, band（時間帯の列）, clean, days（曜日の Set か null = 全日）, fail }
+function columnLabel(text) {
+  const { lists, rest, until, broken } = dateLists(text);
+  if (broken) return { lists, broken };
+  const clean = rest.replace(/\u0000/g, ' ');
+  const t = hourDigitsV3(B.norm(clean));
+  if (TIME_RANGE.test(t)) return { lists, until, clean, band: true };
+  const left = t.replace(/[【】()[\]「」]/g, '').replace(/対象日/g, '').replace(/年末(?:年始)?料金/g, '').replace(BAND_WORDS, '')
+    .replace(/^[・,、~\-]+|[・,、~\-]+$/g, '');
+  if (!left) return { lists, until, clean, days: null };
+  const days = B.parseDays(left);
+  return days ? { lists, until, clean, days, dayText: left } : { lists, until, clean, fail: `column:${left}` };
+}
+
+const hasDateText = (text) => dateLists(text).lists.length > 0 || B.dateTokens(B.westernYear(B.norm(text))).length > 0;
+
+// 1 つの表を読む。日付つきの 30 分料金の表でなければ null。読めなければ { fail }。
+// 読めれば { columns: [{ hours, drinks, days, prices, solo, dates }], soloExtra, sololess }
+function readDatedSection(section, ctx) {
+  const label = B.norm(`${section.heading} ${section.time} ${section.title}`);
+  if (!/30分/.test(label)) return null;
+  const header = section.header ?? [];
+  if (![section.time, section.title, section.heading, ...header.slice(1)].some(hasDateText)) return null;
+  const time = timeLabel(section.time);
+  if (NOT_REGULAR_DATED.test(B.norm(`${time.clean} ${section.title}`))) return null; // 条件付きのプラン（日付つきのパックなど）は読まない
+  // 見出し（h3）の日付は、「30分料金(税込)(11/27~12/3)」のように日付と決まった語だけの見出しなら、その下の表の日付として読む
+  const heading = hasDateText(section.heading) ? timeLabel(section.heading) : null;
+  if (heading && (!heading.ok || heading.hasRange || heading.until || time.lists.length)) return { fail: 'heading-date' };
+  if (hasDateText(section.title)) return { fail: 'title-date' };
+  if (B.dateTokens(B.westernYear(B.norm(section.note))).length) return { fail: 'note-date' };
+  if (time.until) return { fail: 'until' };
+  if (time.broken || heading?.broken) return { fail: 'broken-range' };
+  if (!time.ok) return { fail: `time:${B.norm(section.time).slice(0, 40)}` };
+  const columns = header.slice(1).map(columnLabel);
+  const bad = columns.find((column) => column.fail || column.until || column.broken);
+  if (bad) return { fail: bad.fail ?? (bad.until ? 'until' : 'broken-range') };
+  let sectionDates = null;
+  const sectionLists = heading ? heading.lists : time.lists;
+  if (sectionLists.length) {
+    sectionDates = datesOfLists(sectionLists, ctx.refDay);
+    if (!sectionDates) return { fail: 'date' };
+  }
+  const columnDates = columns.map((column) => (column.lists.length ? datesOfLists(column.lists, ctx.refDay) : null));
+  if (columns.some((column, i) => column.lists.length && !columnDates[i])) return { fail: 'date' };
+  const dated = columnDates.filter(Boolean);
+  if (dated.length && dated.length !== columns.length) return { fail: 'mixed-dates' };
+  if (dated.length && sectionDates) {
+    const union = new Set(dated.flatMap((set) => [...set]));
+    if (union.size !== sectionDates.size || [...union].some((day) => !sectionDates.has(day))) return { fail: 'time-column-dates' };
+  }
+  if (!dated.length && !sectionDates) return { fail: 'no-dates' };
+  const datesOf = (i) => columnDates[i] ?? sectionDates;
+  const bands = columns.filter((column) => column.band).length;
+  const pieces = [];
+  if (bands) {
+    // 列ごとに時間帯の違う表（列見出し「OPEN~18:00」「18:00~CLOSE」）。列ごとに 1 つの表にして読む
+    if (bands !== columns.length || time.hasRange || TIME_RANGE.test(hourDigitsV3(B.norm(section.title)))) return { fail: 'band-columns' };
+    columns.forEach((column, i) => pieces.push({
+      section: { ...section, time: column.clean, header: ['', '全日'], rows: section.rows.map((row) => [row[0], row[i + 1]]) },
+      dates: [datesOf(i)],
+    }));
+  } else {
+    const anyDays = columns.some((column) => column.days);
+    const plain = columns.every((column) => column.days !== undefined);
+    if (dated.length && !plain) return { fail: 'column-kind' };
+    const newHeader = plain ? [header[0], ...columns.map((column) => (column.days ? column.dayText : '全日'))] : header;
+    if (!plain && anyDays) return { fail: 'column-kind' };
+    pieces.push({ section: { ...section, time: time.clean, header: newHeader }, dates: columns.map((_, i) => datesOf(i)), plain });
+  }
+  const out = [];
+  let soloExtra = null;
+  let sololess = false;
+  for (const piece of pieces) {
+    if (B.taxExcluded(piece.section, ctx.shopTax)) return { fail: 'tax-excluded' };
+    const extra = B.soloNoteExtra(piece.section);
+    if (Number.isNaN(extra)) return { fail: 'solo-note' };
+    if (typeof extra === 'number') soloExtra = extra;
+    const read = B.readSection(piece.section, ctx.allStudents, extra);
+    if (!read || !read.length) return { fail: 'table' };
+    // 曜日の列なら列ごとの日付、料金の種類の列（「1ドリンク制」）なら表の日付
+    const dateSets = read.length === piece.dates.length ? piece.dates : read.map(() => sectionDates);
+    if (dateSets.some((set) => !set)) return { fail: 'no-dates' };
+    read.forEach((column, i) => out.push({ ...column, dates: dateSets[i] }));
+    if (extra === null && read.every((column) => column.solo === null)) sololess = true;
+  }
+  return { columns: out, soloExtra, sololess };
+}
+
+const WEEK_JA = ['日', '月', '火', '水', '木', '金', '土'];
+const holidayCache = new Map();
+function isHoliday(day) {
+  const iso = fromDayNumber(day);
+  const year = Number(iso.slice(0, 4));
+  if (!holidayCache.has(year)) holidayCache.set(year, new Set(nationalHolidays(year)));
+  return holidayCache.get(year).has(iso);
+}
+// 日 day が曜日の集合 days（parseDays の Set。null は全日）に当たるか
+function dayMatches(day, days) {
+  if (!days) return true;
+  if (days.has(WEEK_JA[new Date(day * DAY_MS).getUTCDay()])) return true;
+  if (days.has('祝') && isHoliday(day)) return true;
+  return days.has('祝前') && isHoliday(day + 1);
+}
+
+// 店の日付つきの 30 分表を読む。日付つきの表が無い店は null。読めなければ { reason }。
+// 読めれば { days: Map<日の番号, 表の鍵>, tables: Map<表の鍵, { regular, solo }>（v2 の表の形）, other（使わなかった表がある） }
+export function readDatedTables(shop, refDay, week) {
+  const sections = shop.sections ?? [];
+  const noteText = sections.map((section) => B.norm(section.note)).join(' ');
+  const ctx = {
+    refDay,
+    allStudents: !B.STUDENT_IS_MEMBER.test(noteText),
+    shopTax: sections.some((section) => /税[別抜]/.test(B.norm(`${section.heading} ${section.time} ${section.title} ${section.note}`)))
+      || (shop.price_notes ?? []).some((text) => /税[別抜]/.test(B.norm(text))),
+  };
+  const read = sections.map((section) => readDatedSection(section, ctx));
+  const used = read.filter(Boolean);
+  if (!used.length) return null;
+  const failed = used.find((result) => result.fail);
+  if (failed) return { reason: failed.fail };
+  if (!week) return { reason: 'no-hours' };
+  // 1 人の追加料金が注記にある表と、1 人の金額が何も書いていない表が混ざる店は、1 人の金額を決められない（v2 と同じ）
+  if (used.some((result) => result.soloExtra !== null) && used.some((result) => result.sololess)) return { reason: 'solo-note' };
+  const columns = used.flatMap((result) => result.columns).map((column, id) => ({ ...column, id }));
+  const allDays = [...new Set(columns.flatMap((column) => [...column.dates]))].sort((a, b) => a - b);
+  const days = new Map();
+  const tables = new Map();
+  for (const day of allDays) {
+    const here = columns.filter((column) => column.dates.has(day));
+    const groups = new Map();
+    for (const column of here) {
+      const key = `${column.hours}|${column.drinks.drink}`;
+      groups.set(key, [...(groups.get(key) ?? []), column]);
+    }
+    for (const group of groups.values()) {
+      if (!group.some((column) => dayMatches(day, column.days.size === 9 ? null : column.days))) return { reason: `weekday:${fromDayNumber(day)}` };
+    }
+    const key = here.map((column) => column.id).join(',');
+    if (!tables.has(key)) {
+      const built = B.buildPlans(here, { keepAmbiguous: true, explicitDays: true });
+      if (!built) return { reason: `days:${fromDayNumber(day)}` };
+      const problem = B.checkCoverage(built.plans, week, { barApart: true });
+      if (problem) return { reason: `${problem}:${fromDayNumber(day)}` };
+      const v2table = (plans) => [{ band: '30分', customers: B.CUSTOMERS, plans, note: '' }];
+      tables.set(key, { regular: v2table(built.plans), solo: built.solos.length ? v2table(built.solos) : [] });
+    }
+    days.set(day, key);
+  }
+  // 日付つきの 30 分表とも、日付の無い 30 分表とも読まなかった表（フリータイム・パック・条件付きのプラン）がある
+  const other = sections.some((section, i) => !read[i] && !B.isSlotSection(section));
+  return { days, tables, other };
+}
+
+// 告知の期間（日の番号。開いた側は ±Infinity）から、日付つきの表のある日を抜き、その日を表の期間にする。
+// dayTable: Map<日の番号, 表の番号か "?">。期間は from の順で、重ならない
+function periodsWithDays(periods, dayTable) {
+  const days = [...dayTable.keys()].sort((a, b) => a - b);
+  const out = [];
+  for (const period of periods) {
+    let from = period.from;
+    for (const day of days) {
+      if (day < period.from || day > period.to) continue;
+      if (day > from) out.push({ from, to: day - 1, table: '?', label: period.label });
+      from = day + 1;
+    }
+    if (from <= period.to) out.push({ from, to: period.to, table: '?', label: period.label });
+  }
+  let run = null;
+  for (const day of days) {
+    const table = dayTable.get(day);
+    if (run && run.to === day - 1 && run.table === table) {
+      run.to = day;
+      continue;
+    }
+    run = { from: day, to: day, table, label: DATED_LABEL };
+    out.push(run);
+  }
+  return out.sort((a, b) => a.from - b.from).map((period) => ({
+    from: Number.isFinite(period.from) ? fromDayNumber(period.from) : null,
+    to: Number.isFinite(period.to) ? fromDayNumber(period.to) : null,
+    table: period.table, label: period.label, ...(period.table === '?' ? { reason: 'period_unknown' } : {}),
+  }));
+}
+
 // ---- 1 店の変換 ----
 
 const REASON_OF_V2 = {
@@ -512,45 +865,95 @@ export function convertShop(id, shop, { today, precedence }) {
   if (announcements.undatable.length) {
     return unknownRow(id, 'period_undatable', announcements.undatable[0], { ...hours, ...noticeField });
   }
-  if (base.reason) {
-    const reason = REASON_OF_V2[base.reason] ?? 'unreadable';
-    // 期間の中で取ったページに通常の表が無い（期間の表だけ・表なし）とき
-    if (base.reason === 'no-slot-table' && periods.length && inPeriod) {
-      return unknownRow(id, 'period_no_table', `${base.reason}; ${periods[0].label}`, { ...hours, ...noticeField });
+  const extra = { ...hours, ...noticeField };
+  // 通常の表（期間の外の表）が無いとき・使えないときの行（日付つきの表も使えないとき）
+  const withoutBase = () => {
+    if (base.reason) {
+      const reason = REASON_OF_V2[base.reason] ?? 'unreadable';
+      // 期間の中で取ったページに通常の表が無い（期間の表だけ・表なし）とき
+      if (base.reason === 'no-slot-table' && periods.length && inPeriod) {
+        return unknownRow(id, 'period_no_table', `${base.reason}; ${periods[0].label}`, extra);
+      }
+      return unknownRow(id, reason, base.reason, extra);
     }
-    return unknownRow(id, reason, base.reason, { ...hours, ...noticeField });
-  }
-  // 期間の中で取った日付のない表は、通常の表とみなさない（R4(b) は採らない）
-  if (inPeriod) {
+    // 期間の中で取った日付のない表は、通常の表とみなさない（R4(b) は採らない）。
     // どの期間の中で取ったかは書かない（取った日が別の期間に移るだけで行が変わるため）。期間の label を並べる
-    return unknownRow(id, 'period_no_table', `inside; ${periods.map((p) => p.label).join(' | ')}`,
-      { ...hours, ...noticeField });
-  }
-  let tables;
-  let regularIndex;
-  let soloIndex = null;
-  try {
-    const list = [tableFromV2(base.regular)];
-    const soloMerged = base.solo?.length ? soloTableFromV2(base.regular, base.solo) : null;
-    if (soloMerged) list.push(tableFromV2(soloMerged));
-    const unique = dedupeTables(list);
-    tables = unique.tables;
-    [regularIndex] = unique.index;
-    if (soloMerged) soloIndex = unique.index[1];
-  } catch (error) {
-    if (error instanceof Unreadable) return unknownRow(id, error.reason, error.detail, { ...hours, ...noticeField });
-    return unknownRow(id, 'conversion_error', error.message, { ...hours, ...noticeField });
-  }
-  const row = {
-    id, status: 'priced', tables,
-    schedule: { regular: scheduleOf(regularIndex, periods), ...(soloIndex === null ? {} : { solo: scheduleOf(soloIndex, periods) }) },
-    ...hours, ...noticeField,
+    return unknownRow(id, 'period_no_table', `inside; ${periods.map((p) => p.label).join(' | ')}`, extra);
   };
-  if (droppedFixed(shop)) row.notes = [UNREAD_PLAN_NOTE];
-  const errors = validateRow(row, { name: 'bigecho', idType: 'str', precedence });
-  // 行の検査に落ちた店は conversion_error（SPEC 5.9。公式の表が読めない unreadable とは分ける）
-  if (errors.length) return unknownRow(id, 'conversion_error', `v3:${errors[0]}`, { ...hours, ...noticeField });
-  return row;
+  const baseUsable = !base.reason && !inPeriod;
+  // 日付つきの 30 分表（期間の表）。読めない店は使わない（今までどおり期間は "?"）
+  let dated = null;
+  try {
+    dated = readDatedTables(shop, refDay, week);
+  } catch {
+    dated = null;
+  }
+  if (dated?.reason) dated = null;
+  // 通常の表が無い店は、読んだ日の前日より後に日付つきの表の日が無ければ使えない（SPEC 5.8 のコート・ダジュールと同じ）
+  if (dated && !baseUsable && ![...dated.days.keys()].some((day) => day >= refDay - 1)) dated = null;
+  if (!baseUsable && !dated) return withoutBase();
+  const build = (useDated) => {
+    const list = [];
+    let baseRegular = null;
+    let baseSolo = null;
+    if (baseUsable) {
+      baseRegular = list.push(tableFromV2(base.regular)) - 1;
+      const soloMerged = base.solo?.length ? soloTableFromV2(base.regular, base.solo) : null;
+      if (soloMerged) baseSolo = list.push(tableFromV2(soloMerged)) - 1;
+    }
+    const keyIndex = new Map();
+    if (useDated) {
+      for (const [key, entry] of dated.tables) {
+        const regular = list.push(tableFromV2(entry.regular)) - 1;
+        const soloMerged = entry.solo.length ? soloTableFromV2(entry.regular, entry.solo) : null;
+        keyIndex.set(key, { regular, solo: soloMerged ? list.push(tableFromV2(soloMerged)) - 1 : null });
+      }
+    }
+    const unique = dedupeTables(list);
+    const at = (position) => (position === null ? null : unique.index[position]);
+    if (!useDated) {
+      return {
+        tables: unique.tables,
+        schedule: {
+          regular: scheduleOf(at(baseRegular), periods),
+          ...(baseSolo === null ? {} : { solo: scheduleOf(at(baseSolo), periods) }),
+        },
+      };
+    }
+    const regularDays = new Map();
+    const soloDays = new Map();
+    for (const [day, key] of dated.days) {
+      const { regular, solo } = keyIndex.get(key);
+      regularDays.set(day, at(regular));
+      soloDays.set(day, solo === null ? '?' : at(solo));
+    }
+    const hasSolo = baseSolo !== null || [...keyIndex.values()].some((entry) => entry.solo !== null);
+    const regular = { base: baseRegular === null ? '?' : at(baseRegular), periods: periodsWithDays(periods, regularDays) };
+    const solo = hasSolo ? { base: baseSolo === null ? '?' : at(baseSolo), periods: periodsWithDays(periods, soloDays) } : null;
+    return { tables: unique.tables, schedule: { regular, ...(solo ? { solo } : {}) } };
+  };
+  const attempt = (useDated) => {
+    let built;
+    try {
+      built = build(useDated);
+    } catch (error) {
+      if (error instanceof Unreadable) return unknownRow(id, error.reason, error.detail, extra);
+      return unknownRow(id, 'conversion_error', error.message, extra);
+    }
+    const row = { id, status: 'priced', tables: built.tables, schedule: built.schedule, ...extra };
+    if ((useDated && dated.other) || (baseUsable && droppedFixed(shop))) row.notes = [UNREAD_PLAN_NOTE];
+    const errors = validateRow(row, { name: 'bigecho', idType: 'str', precedence });
+    // 行の検査に落ちた店は conversion_error（SPEC 5.9。公式の表が読めない unreadable とは分ける）
+    if (errors.length) return unknownRow(id, 'conversion_error', `v3:${errors[0]}`, extra);
+    return row;
+  };
+  if (dated) {
+    const row = attempt(true);
+    if (row.status === 'priced') return row;
+    // 日付つきの表で行を作れなければ、日付つきの表を使わない（今までどおり）
+    if (!baseUsable) return withoutBase();
+  }
+  return attempt(false);
 }
 
 // ---- 全店 ----

@@ -7,7 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +22,12 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 JST = timezone(timedelta(hours=9))
 CONTACT = (FIXTURES / "joysound_contact.html").read_text(encoding="utf-8")
 KANAYAMA = (FIXTURES / "joysound_kanayama.html").read_text(encoding="utf-8")
+# 2026-12-02 に取った公式のページ（全文。形を確かめるために 3 ページだけ取った）
+REAL = FIXTURES / "v3" / "joysound"
+AKITSU_1202 = (REAL / "akitsu_contact_20261202.html").read_text(encoding="utf-8")
+AOBADAI_1202 = (REAL / "aobadai_season_20261202.html").read_text(encoding="utf-8")
+SHINAGAWA_1202 = (REAL / "shinagawakonanguchi_season_20261202.html").read_text(encoding="utf-8")
+HEDGE_1202 = "※年末年始、ゴールデンウィーク、春休み、夏休みなど時期によって料金が異なる場合がございます。"
 SEASON_TAG = 'data-from="2026-11-21T06:00:00+09:00" data-until="2027-01-12T06:00:00+09:00"'
 
 
@@ -65,19 +71,30 @@ class ParsePageTests(unittest.TestCase):
         self.assertEqual(record["sections"], [])
         self.assertEqual(record["season_until"], at("2027-01-12T06:00"))
 
-    def test_season_far_ahead_is_already_hidden(self):
-        # アプリは先の日付をいくらでも選べるので、告知の期間がどれだけ先でも、終わるまでは表の金額を出さない
-        for day in ("2026-11-01T12:00", "2026-10-01T12:00"):
+    def test_upcoming_notice_keeps_the_table_and_the_notice(self):
+        # 告知の始まり（data-from）より前の日に取った表は、告知の前の通常の表。表を残し、告知は notices に残す。
+        # アプリは先の日付をいくらでも選べるが、v2 は告知が終わるまで店を出さず（convertJoysoundShop。tests/v3_others.test.mjs）、
+        # v3 は告知の期間を "?" にする。告知が始まった日からは、表を残さない（season）
+        for day in ("2026-11-01T12:00", "2026-10-01T12:00", "2026-11-20T23:59"):
+            record = u.parse_page(KANAYAMA, page("kanayama"), at(day))
+            self.assertEqual(record["status"], "priced", day)
+            self.assertEqual(len(record["sections"]), 4, day)
+            self.assertEqual([(n["from"], n["until"]) for n in record["notices"]],
+                             [(at("2026-11-21T06:00"), at("2027-01-12T06:00"))], day)
+            self.assertNotIn("season_until", record, day)
+        # 始まりの日は、朝 6 時より前でも期間の中（日の単位で比べる。v3 も表を取った日で比べる）
+        for day in ("2026-11-21T03:00", "2026-11-21T07:00", "2026-12-02T12:00"):
             record = u.parse_page(KANAYAMA, page("kanayama"), at(day))
             self.assertEqual(record["status"], "season", day)
-            self.assertEqual([(n["from"], n["until"]) for n in record["notices"]],
-                             [(at("2026-11-21T06:00"), at("2027-01-12T06:00"))])
-        # 3/25 に載った GW（4/25〜5/7）の告知: 4/29 を選ぶ人に通常の表の金額を出さない
+            self.assertEqual(record["sections"], [], day)
+        # 3/25 に載った GW（4/25〜5/7）の告知: 3/25 の表は残し、4/25 からは残さない。5/8 からは告知のない表
         golden = KANAYAMA.replace(SEASON_TAG, 'data-from="2027-04-25T06:00:00+09:00" data-until="2027-05-07T06:00:00+09:00"')
         record = u.parse_page(golden, page("kanayama"), at("2027-03-25T04:10"))
-        self.assertEqual(record["status"], "season")
-        self.assertEqual(record["season_until"], at("2027-05-07T06:00"))
-        self.assertEqual(u.parse_page(golden, page("kanayama"), at("2027-05-08T12:00"))["status"], "priced")
+        self.assertEqual(record["status"], "priced")
+        self.assertEqual([(n["from"], n["until"]) for n in record["notices"]], [(at("2027-04-25T06:00"), at("2027-05-07T06:00"))])
+        self.assertEqual(u.parse_page(golden, page("kanayama"), at("2027-04-25T12:00"))["status"], "season")
+        after = u.parse_page(golden, page("kanayama"), at("2027-05-08T12:00"))
+        self.assertEqual((after["status"], after["notices"]), ("priced", []))
 
     def test_table_comes_back_after_the_season(self):
         # 終わりの日（1/12 の朝 6 時まで）は今日の範囲に入るので、まだ出さない
@@ -97,13 +114,14 @@ class ParsePageTests(unittest.TestCase):
     def test_season_words_in_the_notes_hide_the_table(self):
         html = with_note(without_season(KANAYAMA), "※12/29〜1/3は年末年始特別料金となります。")
         self.assertEqual(u.parse_page(without_season(KANAYAMA), page("kanayama"), at("2026-12-10T12:00"))["status"], "priced")
-        record = u.parse_page(html, page("kanayama"), at("2026-12-10T12:00"))
+        record = u.parse_page(html, page("kanayama"), at("2026-12-29T12:00"))
         self.assertEqual(record["status"], "season")
         self.assertEqual(record["season_until"], at("2027-01-04T06:00"))
-        # 期間より 1 か月以上前でも、その日を選ぶ人がいるので出さない
-        early = u.parse_page(html, page("kanayama"), at("2026-11-01T12:00"))
-        self.assertEqual(early["status"], "season")
-        self.assertEqual(early["notices"][0]["from"], at("2026-12-29T00:00"))
+        # 期間より前に取った表は残し、告知を notices に残す（v2 は終わるまで出さない。v3 は期間を "?" にする）
+        for day in ("2026-12-10T12:00", "2026-11-01T12:00"):
+            early = u.parse_page(html, page("kanayama"), at(day))
+            self.assertEqual(early["status"], "priced", day)
+            self.assertEqual([(n["from"], n["until"]) for n in early["notices"]], [(at("2026-12-29T00:00"), at("2027-01-04T06:00"))])
 
     def test_period_across_the_new_year_gets_the_right_years(self):
         html = with_note(without_season(KANAYAMA), "※年末年始(12月27日(日)〜1月5日(火))は特別料金です。")
@@ -115,9 +133,9 @@ class ParsePageTests(unittest.TestCase):
         later = u.parse_page(html, page("kanayama"), at("2027-02-01T12:00"))
         self.assertEqual(later["status"], "priced")
         self.assertEqual(later["notices"], [])
-        # 載ったままなら、次の年末のほうが近くなった時点で、次の年末の告知として出さない
+        # 載ったままなら、次の年末のほうが近くなった時点で、次の年末の告知として残す（まだ始まっていないので表も残す）
         again = u.parse_page(html, page("kanayama"), at("2027-08-01T12:00"))
-        self.assertEqual(again["status"], "season")
+        self.assertEqual(again["status"], "priced")
         self.assertEqual(again["notices"][0]["from"], at("2027-12-27T00:00"))
 
     def test_notice_with_only_a_start_date_stays_after_it_starts(self):
@@ -125,7 +143,11 @@ class ParsePageTests(unittest.TestCase):
         for note in ("※12月27日より年末年始特別料金となります。", "※12/27から年末年始特別料金となります。",
                      "※12/27(日)〜年末年始特別料金となります。"):
             html = with_note(without_season(KANAYAMA), note)
-            for day in ("2026-12-10T12:00", "2026-12-27T12:00", "2026-12-28T12:00", "2027-01-03T12:00", "2027-01-10T12:00"):
+            # 始まる前に取った表は残す（告知は終わりの無い期間として notices に残る）
+            early = u.parse_page(html, page("kanayama"), at("2026-12-10T12:00"))
+            self.assertEqual(early["status"], "priced", note)
+            self.assertEqual([(n["from"], n["until"]) for n in early["notices"]], [(at("2026-12-27T00:00"), None)], note)
+            for day in ("2026-12-27T12:00", "2026-12-28T12:00", "2027-01-03T12:00", "2027-01-10T12:00"):
                 record = u.parse_page(html, page("kanayama"), at(day))
                 self.assertEqual(record["status"], "season", (note, day))
                 # 終わりが分からないので、期間明けを待って取り直すことはしない（3 日に 1 回の巡回で確かめる）
@@ -146,6 +168,42 @@ class ParsePageTests(unittest.TestCase):
         record = u.parse_page(html, page("kanayama"), at("2027-06-01T12:00"))
         self.assertEqual(record["status"], "season")
         self.assertIsNone(record["season_until"])
+
+    def test_dated_sentence_without_season_words_is_a_notice(self):
+        # 2026-12-02 の品川港南口店: 「※12月25日（金）～1月3日（日）までは週末料金でのご案内となります」には SEASON_WORDS の
+        # 語が無い。.jt-season の告知と日付のない注意書きが無くても、この文だけで 12/25〜1/3 の平日を通常の表にしない
+        html = without_season(SHINAGAWA_1202).replace(HEDGE_1202, "")
+        self.assertNotIn("jt-season jt-season--js", html)
+        self.assertNotIn("異なる場合がございます", html)
+        self.assertIn("12月25日（金）～1月3日（日）までは週末料金でのご案内となります", html)
+        record = u.parse_page(html, page("shinagawakonanguchi"), at("2026-12-02T12:00"))
+        self.assertEqual(record["status"], "priced")  # 始まる前に取った表
+        self.assertEqual([(n["from"], n["until"]) for n in record["notices"]], [(at("2026-12-25T00:00"), at("2027-01-04T06:00"))])
+        self.assertIn("週末料金", record["notices"][0]["text"])
+        during = u.parse_page(html, page("shinagawakonanguchi"), at("2026-12-26T12:00"))
+        self.assertEqual((during["status"], during["sections"], during["season_until"]), ("season", [], at("2027-01-04T06:00")))
+        # 日付の無い文、時刻や金額だけの文は告知にしない
+        self.assertEqual(u.text_notices("※料金・時間は予告なく変更となる場合がございます。※30分 11:00〜18:00 1,210円", date(2026, 12, 2)), [])
+
+    def test_real_pages_of_2026_12_02(self):
+        # 2026-12-02 に取った全文のページ。秋津店は昼・夜とも問い合わせ（年末年始の告知もある）、青葉台店は表と年末年始の告知、
+        # 品川港南口店は表と年末年始の告知（「別表よりご確認ください」）と日付のない注意書き
+        now = at("2026-12-02T10:30")
+        akitsu = u.parse_page(AKITSU_1202, page("akitsu"), now)
+        self.assertEqual((akitsu["status"], akitsu["sections"]), ("contact", []))
+        aobadai = u.parse_page(AOBADAI_1202, page("aobadai"), now)
+        self.assertEqual((aobadai["status"], aobadai["sections"]), ("season", []))
+        self.assertEqual([(n["from"], n["until"]) for n in aobadai["notices"]], [(at("2026-11-21T06:00"), at("2027-01-12T06:00"))])
+        shinagawa = u.parse_page(SHINAGAWA_1202, page("shinagawakonanguchi"), now)
+        self.assertEqual((shinagawa["status"], shinagawa["sections"]), ("season", []))
+        spans = {(n["from"], n["until"]) for n in shinagawa["notices"]}
+        self.assertIn((at("2026-11-21T06:00"), at("2027-01-12T06:00")), spans)
+        self.assertIn((at("2026-12-25T00:00"), at("2027-01-04T06:00")), spans)
+        # 告知を消すと、どちらの店も表を読める（表の形は 2026-11 の見本と同じ）
+        for html, name in [(without_season(AOBADAI_1202), "aobadai"), (without_season(SHINAGAWA_1202).replace(HEDGE_1202, ""), "shinagawakonanguchi")]:
+            record = u.parse_page(html, page(name), now)
+            self.assertEqual(record["status"], "priced", name)
+            self.assertTrue(record["sections"], name)
 
     def test_price_block_without_table_or_contact_is_unreadable(self):
         start = KANAYAMA.index('<div aria-label="平日の料金"')
@@ -301,6 +359,9 @@ class ValidateTests(unittest.TestCase):
 
     def test_priced_record_passes_and_old_or_unknown_records_do_not(self):
         self.assertEqual(self.check(priced("a")), [])
+        # まだ始まっていない告知を持つ表も通る（金額を配るかは変換が決める）
+        upcoming = {**priced("a"), "notices": [{"from": at("2026-12-25T00:00"), "until": at("2027-01-04T06:00"), "text": "12月25日～1月3日"}]}
+        self.assertEqual(self.check(upcoming), [])
         legacy = {**priced("a"), "scope": "standard-rates-v1"}
         legacy.pop("status")
         self.assertTrue(any("旧形式" in issue for issue in self.check(legacy)))

@@ -295,8 +295,11 @@ function readBand(band, index, labels, plans) {
   return slots === 1 ? null : 'slot-count';
 }
 
-// 時間帯の帯（「OPEN~18:00」「18:00~CLOSE」、24時間営業の店は「8:00~18:00」「18:00~翌8:00」）を読む
-function readBandLabels(bands, hours) {
+// 時間帯の帯（「OPEN~18:00」「18:00~CLOSE」、24時間営業の店は「8:00~18:00」「18:00~翌8:00」）を読む。
+// explicitBands（v3 の変換だけが渡す。v2 は渡さないので今までどおり）: 24時間営業でない店の帯が時刻で書いてあっても、
+// 1 つ目の帯の始まりがどの曜日の開店より前（同じを含む）、2 つ目の帯の終わりがどの曜日の閉店より後（同じを含む）なら読む
+// （2026-11-30 の uh-131「8:00~18:00」「18:00~翌8:00」、営業 11:00～翌5:00・金土祝前 ～翌6:00）。時刻は推測しない
+function readBandLabels(bands, hours, { explicitBands = false } = {}) {
   const parsed = bands.map((band) => BAND.exec(norm(band.label)));
   if (parsed.some((match) => !match)) return { reason: 'band-label' };
   const [[, a, mid], [, mid2, b]] = parsed;
@@ -312,14 +315,23 @@ function readBandLabels(bands, hours) {
     if (!first || !second || (first[0] + DAY) % DAY !== second[1] % DAY) return { reason: 'band-gap' };
     return { labels: [[a, mid], [mid, b.replace('翌', '')]] };
   }
-  if (a !== 'OPEN' || b !== 'CLOSE') return { reason: 'band-not-open-close' };
+  let labels = [['開店', mid], [mid, '閉店']];
+  if (a !== 'OPEN' || b !== 'CLOSE') {
+    if (!explicitBands || a === 'OPEN' || b === 'CLOSE') return { reason: 'band-not-open-close' };
+    const first = parseRange(`${a}~${mid}`);
+    const second = parseRange(`${mid}~${b}`);
+    if (!first || !second) return { reason: 'band-not-open-close' };
+    const days = Object.values(hours.week);
+    if (!days.length || days.some(([open, close]) => !(first[0] <= open && close <= second[1]))) return { reason: 'band-not-open-close' };
+    labels = [[a, mid], [mid, b.replace('翌', '')]];
+  }
   // 昼と夜の境目は、どの日も営業中であること
   for (const [open, close] of Object.values(hours.week)) {
     if (!(open < middle && middle < close) && !(open < middle + DAY && middle + DAY < close)) {
       return { reason: 'band-outside-hours' };
     }
   }
-  return { labels: [['開店', mid], [mid, '閉店']] };
+  return { labels };
 }
 
 const inside = (range, [open, close]) => range[0] >= open && range[1] <= close;
@@ -348,8 +360,8 @@ function checkTail(tail) {
   return null;
 }
 
-// 1 店を変換する。告知の期間は convertUtahiroShops が確かめる
-export function convertUtahiro(shop) {
+// 1 店を変換する。告知の期間は convertUtahiroShops が確かめる。options.explicitBands は v3 の変換だけが渡す（readBandLabels）
+export function convertUtahiro(shop, { explicitBands = false } = {}) {
   if (!shop || typeof shop !== 'object') return { reason: 'record' };
   if (shop.missing) return { reason: 'missing' };
   if (!Array.isArray(shop.bands) || !shop.bands.length) return { reason: 'no-table' };
@@ -362,7 +374,7 @@ export function convertUtahiro(shop) {
   const others = shop.bands.filter((band) => !Array.isArray(band.courses) || !band.courses.length);
   if (others.some((band) => norm(band.label) !== IMAGE_BAND)) return { reason: 'unknown-band' };
   if (priced.length !== 2) return { reason: 'band-count' };
-  const bandLabels = readBandLabels(priced, hours);
+  const bandLabels = readBandLabels(priced, hours, { explicitBands });
   if (bandLabels.reason) return { reason: bandLabels.reason };
   const plans = { slot: [], free: [] };
   for (const [index, band] of priced.entries()) {

@@ -16,6 +16,7 @@ import {
   addDays, canonicalJson, categoryOf, clockToMinutes, completeRows, dedupeTables, isDate, jstDate, mergePeriods,
   minutesToClock, parseClock, parseLastEntry, parseWindow, rowsFromV2, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
+import { loadPolicies, nationalHolidays } from './common.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -292,10 +293,23 @@ function uniqueTables(list, reason) {
   return out;
 }
 
-// 1 名様の表: 1 名様の欄に載る時間帯（欄の名前が同じ表）だけを差し替え、ほかは通常の表を写す（SPEC 5.8、チェーンの規則 solo: overlay）
+// 1 名様の表: 1 名様の欄に載る時間帯（欄の名前が同じ表）だけを差し替え、ほかは通常の表を写す（SPEC 5.8、チェーンの規則 solo: overlay）。
+// 欄の名前が違っても、1 名様の欄に同じ名前・同じ時間（hours）のプランがあれば、それは 1 名様の欄に載るプランなので、通常の欄の
+// そのプランは写さない（スーパージャンカラあべの 253 番: 通常は「朝フリータイム」の欄、1 名様は「朝」の欄の中に朝フリータイム 5時～10時。
+// 写すと同じプランが 2 つ重なり、店ごと不明になっていた）。名前か時間が違えば今までどおり写す（重なれば buildTable が不明にする）
 function overlay(regular, solo) {
   const byBand = new Map(solo.map((table) => [table.band, table]));
-  const out = regular.map((table) => byBand.get(table.band) ?? table);
+  const soloPlans = new Set(solo.flatMap((table) => table.plans.map((plan) => canonicalJson([plan.name, plan.hours]))));
+  const out = [];
+  for (const table of regular) {
+    if (byBand.has(table.band)) {
+      out.push(byBand.get(table.band));
+      continue;
+    }
+    const plans = table.plans.filter((plan) => !soloPlans.has(canonicalJson([plan.name, plan.hours])));
+    if (plans.length === table.plans.length) out.push(table);
+    else if (plans.length) out.push({ ...table, plans });
+  }
   const known = new Set(regular.map((table) => table.band));
   for (const table of solo) if (!known.has(table.band)) out.push(table);
   return out;
@@ -479,7 +493,7 @@ export function buildTable(v2tables) {
 // - 「11:00〜5:00」「11:00〜翌5:00」→ 全曜日 [開店, 閉店]
 // - 「24時間営業」「24時間」→ 全曜日 [05:00, 29:00]（営業日の境から次の境まで。日をまたいでつながる）
 // - 「11:00〜5:00（土日祝10:00〜）」→ 括弧の外の曜日は [11:00, 29:00]、括弧の日（土・日・祝日など）は開店だけ替えた [10:00, 29:00]
-// それ以外（「金祝前…11:00〜終日」などの曜日ごとの表記）は文だけ残す（開店・閉店は分からない扱い）
+// それ以外の曜日ごとの表記は文だけ残す（開店・閉店は分からない扱い）。「月〜木…金祝前…終日土…24時間営業日祝…」の形は下の WEEKLY で読む
 const RANGE = /^(\d{1,2}:\d{2})[~〜～ー−-]翌?(\d{1,2}:\d{2})$/;
 const RANGE_WITH_OPEN = /^(\d{1,2}:\d{2})[~〜～ー−-]翌?(\d{1,2}:\d{2})\(([月火水木金土日祝・、]+?)(\d{1,2}:\d{2})[~〜～ー−-]\)$/;
 const ALL_DAY = ['05:00', '29:00'];
@@ -493,12 +507,56 @@ function openClose(open, close) {
   return [minutesToClock(open), minutesToClock(end)];
 }
 
+// 曜日ごとの表記「月〜木…11:00〜5:00金祝前…11:00〜終日土…24時間営業日祝…〜5:00」（2026-12-02 の実データで 8 店）。
+// 読むのは、閉店が翌朝（営業日の境 5:00 以降）で、金・祝前日の開店が月〜木と同じ、日・祝の閉店が月〜木と同じ形だけ。
+// - 月〜木・金: 開店から翌朝の閉店まで（金の「終日」は土の 24 時間営業へつながる。土は閉店の時刻から 24 時間）
+// - 土・日・祝: 閉店の時刻から 24 時間（前の日からつながっていて、翌朝の閉店まで）
+// - 平日の祝前日は月〜木と同じ値なので pre_hol は書かない。祝前日が土・日・祝と重なる日は、公式の文からは
+//   「11:00 開店」か「前の日からつながる」かが決まらないので、その日だけ overrides で "?" にする（推測で開店にしない）
+const SEP = '[.…・:]*';
+const TO = '[~〜～ー−-]';
+const WEEKLY = new RegExp(`^月${TO}木${SEP}(\\d{1,2}:\\d{2})${TO}翌?(\\d{1,2}:\\d{2})金・?祝前日?${SEP}(\\d{1,2}:\\d{2})${TO}終日`
+  + `土${SEP}24時間(?:営業)?日・?祝日?${SEP}${TO}翌?(\\d{1,2}:\\d{2})$`);
+export const OVERLAP_LABEL = '祝前日と土日祝が重なる日（開店の時刻は公式で確認）';
+
+let overlapDays = null;
+// 祝日の一覧（policies.json の holidays.years）の中で、祝前日が土・日・祝と重なる日の連続。[{from, to}]
+function holidayOverlaps() {
+  if (overlapDays) return overlapDays;
+  const years = loadPolicies().holidays.years;
+  const holidays = new Set(years.flatMap((year) => nationalHolidays(year)));
+  const out = [];
+  for (let date = `${years[0]}-01-01`; date <= `${years.at(-1)}-12-31`; date = addDays(date, 1)) {
+    if (!holidays.has(addDays(date, 1)) || !(['sat', 'sun'].includes(weekdayOf(date)) || holidays.has(date))) continue;
+    const last = out.at(-1);
+    if (last && addDays(last.to, 1) === date) last.to = date;
+    else out.push({ from: date, to: date });
+  }
+  overlapDays = out;
+  return out;
+}
+
+function weeklyHours(match) {
+  const [open, close, friOpen, sunClose] = match.slice(1, 5).map(parseClock);
+  if ([open, close, friOpen, sunClose].includes(null)) return null;
+  if (friOpen !== open || sunClose !== close || close < 300 || close >= open) return null;
+  const weekday = [minutesToClock(open), minutesToClock(close + 1440)];
+  const allDay = [minutesToClock(close), minutesToClock(close + 1440)];
+  const week = Object.fromEntries(WEEK.map((day) => [day, [...(day === 'sat' || day === 'sun' ? allDay : weekday)]]));
+  week.hol = [...allDay];
+  const overrides = holidayOverlaps().map((span) => ({ ...span, hours: '?', label: OVERLAP_LABEL }));
+  return overrides.length ? { week, overrides } : { week };
+}
+
 export function parseHours(text) {
   const raw = String(text ?? '').trim();
   if (!raw) return null;
   const t = compact(raw);
   const weekOf = (pair) => Object.fromEntries(WEEK.map((day) => [day, [...pair]]));
   if (/^24時間(?:営業)?$/.test(t)) return { text: raw, week: weekOf(ALL_DAY) };
+  const weekly = WEEKLY.exec(t);
+  const byDay = weekly && weeklyHours(weekly);
+  if (byDay) return { text: raw, ...byDay };
   const m = RANGE.exec(t);
   if (m) {
     const pair = openClose(parseClock(m[1]), parseClock(m[2]));
@@ -618,6 +676,10 @@ function pricedRow(shop, readDate) {
     });
     parts = { regular: regs.map((v2tables) => (v2tables ? take(v2tables) : '?')) };
     if (hasSoloTab || unSolo.length) parts.solo = sols.map((v2tables, i) => (v2tables ? take(overlay(regs[i], v2tables)) : '?'));
+    // 1 名様の表がどこにも無い店（2026-12-02 の 262・277）: 店のページには 1 名様のタブ（「12/4〜12/17 の1名様料金」など）と
+    // 「1名様は追加料金が発生する時間帯がございます。」の文があるが、ページに入っている 1 名様の表は 1 つ目のタブの分だけ（どの店も）。
+    // 1 つ目のタブの期間は欄が空なので通常の表と同じ。2 つ目以降のタブの期間は、欄が空なのか読めていないのか決まらないので "?"（AUD-01）
+    else parts.solo = regs.map((v2tables, i) => (i === 0 && v2tables ? take(v2tables) : '?'));
   }
 
   const { tables, index } = dedupeTables(built);

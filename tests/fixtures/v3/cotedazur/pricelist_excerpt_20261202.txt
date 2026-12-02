@@ -1,0 +1,4 @@
+// コート・ダジュールの公式の料金表の画面（pricelist.js。2026-12-02 に確認）から、曜日タブの出し方を決める 2 行だけを抜き出したもの。
+// 全文は置かない（公式のプログラムなので、根拠に要る行だけを引く）。
+daySelectable: plan.day_of_week_select === true
+const weekPart = hasDayTabs() ? selectedWeekPart() : 'weekday';

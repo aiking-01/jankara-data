@@ -417,3 +417,177 @@ test('CONVB-03: ドリンクバーの追加料金が掛かる区分が別の時�
   // 会員・一般だけに追加料金が掛かる店（kan-71）は今までどおりコース
   assert.deepEqual(shopOf('kan-71').fees[0].when.customers, ['会員', '一般']);
 });
+
+// ---- 2026-12 集中開発: 2 回とも読めているのに形が読めなかった表（tests/fixtures/v3/kan/forms_20261130.json は source/ocr.json から写した実際の読み取り）----
+
+const forms = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'kan', 'forms_20261130.json'), 'utf8'));
+const formRead = (id) => readShop(forms[id].reads, { today: readDateOf(forms[id], { today: TODAY }) });
+const formRow = (id) => convertShop(id, forms[id], { today: TODAY }).row;
+const cellsOf = (read, at) => read.tables[at].rows.map((one) => one.cells);
+const namesOf = (read, at) => read.tables[at].columns.map((one) => one.name);
+
+test('形の追加: 金額の行の片側にだけ余分な空のセルがある読み（前: kan-212・kan-210、後ろ: kan-206、2 回繰り返す読みの後ろ: kan-207）', () => {
+  const k212 = formRead('kan-212');
+  assert.equal(k212.reason, undefined);
+  assert.deepEqual(cellsOf(k212, 0), [[150, 270, 360], [200, 330, 440]]);
+  assert.deepEqual(cellsOf(k212, 1), [[300, 330, 440], [380, 400, 533]]);
+  assert.deepEqual(cellsOf(formRead('kan-206'), 1), [[300, 330, 440], [350, 400, 533]]);
+  assert.deepEqual(cellsOf(formRead('kan-207'), 1), [[240, 280, 373], [300, 330, 440]]);
+  // 両側が空なら、どちらへずれたか決められないので読まない
+  const both2 = rawTable('<tr><th>11:00~18:00</th><th colspan="3">ドリンクバー付</th></tr><tr><th></th><th>学生</th><th>会員</th><th>一般</th></tr>',
+    [['月~金', '', '¥100', '¥150', '¥200', ''], ['土・日・祝', '', '¥200', '¥240', '¥320', '']]);
+  assert.equal(readOne(page(both2, night), TODAY).reason, 'price-count');
+});
+
+test('形の追加: 「学生|会員|学生|会員」の見出しで金額が 3 つだけの行（kan-143）と、会員・シニアの列（kan-210）。一般は会員の 4/3 倍で確かめる', () => {
+  const k143 = formRead('kan-143');
+  assert.equal(k143.reason, undefined);
+  assert.deepEqual(namesOf(k143, 1), ['学生', '会員', '一般']);
+  assert.deepEqual(cellsOf(k143, 1), [[286, 286, 381], [341, 341, 454]]);
+  const k210 = formRead('kan-210');
+  assert.equal(k210.reason, undefined);
+  assert.deepEqual(namesOf(k210, 1), ['学生', '会員・シニア', '一般']);
+  assert.deepEqual(cellsOf(k210, 1), [[330, 250, 333], [380, 330, 440]]);
+  // 3 つ目が会員の 4/3 倍でなければ読まない
+  const bad = rawTable('<tr><th rowspan="2">18:00~2:00</th><th colspan="2">ドリンクバー付</th><th colspan="2">1ドリンク制</th></tr><tr><th>学生</th><th>会員</th><th>学生</th><th>会員</th></tr>',
+    [['月~木', '¥286', '¥286', '¥350'], ['金・土・日<br>祝・祝前日', '¥341', '¥341', '¥454']]);
+  assert.equal(readOne(page(day, bad), TODAY).reason, 'ratio');
+});
+
+test('形の追加: 曜日の欄に 1 つ目の金額が付いた読み（kan-146 の「月~木¥200」）は、曜日と金額に分ける', () => {
+  const read = formRead('kan-146');
+  assert.equal(read.reason, undefined);
+  assert.deepEqual(read.tables[1].rows.map((one) => one.label), ['月~木', '金・土・日祝・祝前日']);
+  assert.deepEqual(cellsOf(read, 1), [[200, 300, 400], [270, 330, 440]]);
+});
+
+test('形の追加: 時間帯だけの 1 行目と飲み物の見出しだけの 2 行目（kan-88）、見出しの下の時間帯だけの行（kan-53）', () => {
+  const k88 = formRead('kan-88');
+  assert.equal(k88.reason, undefined);
+  assert.deepEqual(cellsOf(k88, 1), [[220, 293], [330, 440]]);
+  const k53 = formRead('kan-53');
+  assert.equal(k53.reason, undefined);
+  assert.deepEqual([k53.tables[0].start, k53.tables[0].end], ['11:00', '19:00']);
+  // 学生の列は「別途ソフトドリンク飲み放題」の注文が要るので "?"
+  assert.deepEqual(cellsOf(k53, 0), [['?', 120, 160], ['?', 220, 293]]);
+  assert.deepEqual(cellsOf(k53, 1), [[360, 550, 733], [450, 660, 880]]);
+});
+
+test('形の追加: 飲み物の条件だけの知らない見出し（曜日の括弧・アルコールの飲み放題）は読むが、その表の飲み物は列に掛けない。人数割引の見出しは読まない', () => {
+  const k160 = formRead('kan-160');
+  assert.equal(k160.reason, undefined);
+  assert.deepEqual(namesOf(k160, 1), ['学生・シニア', '会員', '一般']);
+  assert.deepEqual(cellsOf(k160, 1), [[245, 280, 373], [300, 330, 440]]);
+  assert.deepEqual(k160.tables[1].attrs, [null, null, null]);
+  const k195 = formRead('kan-195');
+  assert.equal(k195.reason, undefined);
+  assert.deepEqual(cellsOf(k195, 1), [[300, 290, 386], [350, 340, 453]]);
+  assert.ok(k195.tables.every((one) => one.attrs.every((attr) => attr === null)));
+  const row = formRow('kan-195');
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(validateRow(row, { name: 'kan', idType: 'str' }), []);
+  for (const plan of tableOf(row).plans) assert.equal(plan.drink, 'ドリンク条件は公式の表で確認', plan.group);
+  // 「3名様で25円引…」の見出し（kan-222）は金額に掛かる条件なので、店ごと読まない
+  assert.equal(formRow('kan-222').status, 'unknown');
+  const discount = table('11:00~18:00', ['ドリンクバー付', '3名様で25円引'], ['学生', '会員', '一般'], studentRows);
+  assert.equal(readOne(page(discount, night), TODAY).reason, 'unknown-head');
+  const timed = table('11:00~18:00', ['1ドリンク制(120分)'], ['会員', '一般'], [['月~金', '¥150', '¥200'], ['土・日・祝', '¥240', '¥320']]);
+  assert.equal(readOne(page(timed, night), TODAY).reason, 'unknown-head');
+});
+
+test('形の追加: 区分の行の下に 1 つのセルで入った飲み物の見出し（kan-28）は、どの列か分からないので列に掛けない', () => {
+  const read = formRead('kan-28');
+  assert.equal(read.reason, undefined);
+  assert.deepEqual(cellsOf(read, 1), [[220, 240, 320], [350, 300, 400]]);
+  assert.deepEqual(read.tables[1].attrs, [null, null, null]);
+  assert.equal(formRow('kan-28').status, 'priced');
+});
+
+test('形の追加: 「11:00~18:00土・日・祝(9:00~18:00)」は土日祝が広いだけなので読む（kan-141）。帯より狭い曜日のある帯は読まない（kan-98・kan-208 の型）', () => {
+  const read = formRead('kan-141');
+  assert.equal(read.reason, undefined);
+  assert.deepEqual([read.tables[0].start, read.tables[0].end], ['11:00', '18:00']);
+  assert.deepEqual(cellsOf(read, 0), [[230, 150, 200], [280, 210, 280]]);
+  assert.equal(formRow('kan-98').status, 'unknown');
+  const narrow = table('11:00~18:00土・日・祝(12:00~18:00)', ['1ドリンク制'], ['会員', '一般'], [['月~金', '¥150', '¥200'], ['土・日・祝', '¥240', '¥320']]);
+  assert.equal(readOne(page(narrow, night), TODAY).reason, 'band-note');
+});
+
+test('形の追加: 1 行目「時間帯 | ドリンクバー付 | 会員 | 一般」、2 行目にドリンクバー付の下の「学生」だけの朝の表（kan-66）', () => {
+  const read = formRead('kan-66');
+  assert.equal(read.reason, undefined);
+  assert.deepEqual(namesOf(read, 0), ['学生', '会員', '一般']);
+  assert.deepEqual(cellsOf(read, 0), [[150, 120, 160], [230, 270, 360]]);
+  assert.deepEqual(read.tables[0].required, { who: 'mg', amount: 660 });
+  assert.deepEqual(read.tables[0].attrs.map((attr) => attr?.kind ?? null), ['incl', 'req', 'req']);
+  assert.deepEqual(cellsOf(read, 1), [[150, 120, 160], [230, 270, 360]]);
+  assert.deepEqual(cellsOf(read, 2), [[295, 330, 440], [440, 440, 586]]);
+  const row = formRow('kan-66');
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(validateRow(row, { name: 'kan', idType: 'str' }), []);
+  assert.deepEqual(row.fees.find((fee) => fee.code === 'course').amount, 660);
+  // 会員・一般の「別途ドリンクバー」の文を 2 回とも落とした読みなら、会員・一般の列に飲み物の条件が無いので、その時間帯は金額を出さない
+  const dropped = forms['kan-66'].reads.map((html) => html.replace(/<p>会員・一般のお客様は別途ドリンクバー[\s\S]*?<\/p>/, ''));
+  assert.notEqual(dropped[0], forms['kan-66'].reads[0]);
+  const blank = readShop(dropped, { today: TODAY });
+  assert.equal(blank.reason, undefined);
+  assert.equal(blank.tables[0].blank, true);
+  assert.deepEqual(cellsOf(blank, 1), [[150, 120, 160], [230, 270, 360]]);
+});
+
+test('形の追加: 1 つのセルに入った「ドリンクバー付学生」「1ドリンク制会員」を見出しと区分に分ける（kan-74）', () => {
+  const read = formRead('kan-74');
+  assert.equal(read.reason, undefined);
+  assert.deepEqual(namesOf(read, 1), ['学生', '会員', '一般']);
+  assert.deepEqual(cellsOf(read, 1), [[190, 190, 253], [240, 320, 426]]);
+  assert.deepEqual(cellsOf(read, 2), [[290, 420, 560], [440, 540, 720]]);
+  assert.deepEqual(read.tables[2].attrs.map((attr) => attr?.kind ?? null), ['incl', 'one', 'one']);
+});
+
+test('形の追加: ダーツのフリータイムの注記（kan-204）は 30 分料金に掛からない。学生が 3 時間パックと同料金の日のある店（kan-183）は学生の列を "?"', () => {
+  assert.equal(formRow('kan-204').status, 'priced');
+  const k183 = formRead('kan-183');
+  assert.equal(k183.reason, undefined);
+  assert.deepEqual(cellsOf(k183, 0), [['?', 220, 293], ['?', 280, 373]]);
+  assert.deepEqual(cellsOf(k183, 1), [['?', 250, 333], ['?', 330, 440]]);
+  const row = formRow('kan-183');
+  assert.equal(row.status, 'priced');
+  assert.ok(row.notes.some((text) => /3 時間パック/.test(text)), JSON.stringify(row.notes));
+});
+
+test('形の追加をしても読まない店: 値の違う重複の表（kan-81）、片方の読みが「別途ドリンクバー」の文を落とした店（kan-86）、区分の名前が無い列（kan-144）', () => {
+  for (const id of ['kan-81', 'kan-86', 'kan-144']) assert.equal(formRow(id).status, 'unknown', id);
+});
+
+test('形の追加: 写した全店で、出力は検査に通り、変換した日が進んでも本体が変わらない', () => {
+  for (const id of Object.keys(forms)) {
+    const row = formRow(id);
+    if (row.status === 'priced') assert.deepEqual(validateRow(row, { name: 'kan', idType: 'str' }), [], id);
+  }
+  const text = (today) => JSON.stringify(convertKan({ shops: forms }, { today }).rows);
+  assert.equal(text('2026-12-02'), text('2027-03-01'));
+});
+
+// ---- 特別期間の言い方（2026-12-02 の 195 店の 2 回の読みには、期間の言葉・日付の文が 1 つも無かった）----
+
+test('特別期間: 期間の言葉・日付の文も、言葉の一覧に無い言い方（大晦日・夏休み・連休・繁忙期・「12.31」）も、店ごと金額を出さない。表の中の期間も読まない', () => {
+  const reasonOf = (...parts) => readShop(both(page(...parts)), { today: TODAY }).reason;
+  assert.equal(reasonOf(day, night), undefined);
+  for (const text of ['★12/28~1/4は年末年始料金となります。', '★年末年始は特別料金となります。', '★正月三が日は特別料金です。', '★１２/３１~１/３は料金が異なります。',
+    '★GW期間中は土日祝料金となります。', '★お盆期間は休日料金です。', '★クリスマスイブは特別営業となります。', '★12月下旬より料金を改定いたします。',
+    '★年末年始はお1人様+¥100', '★12/24・12/25は金曜料金', '★2027年1月1日~1月3日は土日祝料金']) {
+    assert.equal(reasonOf(day, night, note(text)), 'period', text);
+  }
+  // 期間の言葉の一覧（ocr.js の PERIOD_WORD）に無い言い方は、知らない文として店ごと読まない
+  for (const text of ['★大晦日・元旦は料金が異なります。', '★12.31~1.3は料金が異なります。', '★夏休み期間は学生料金の設定はございません。',
+    '★祝前日・連休中は金曜料金となります。', '★大晦日はお1人様料金+¥110となります。', '★繁忙期は料金が変わります。']) {
+    assert.equal(reasonOf(day, night, note(text)), 'unknown-note', text);
+  }
+  assert.equal(reasonOf('<div data-label="Section-Header"><h2>年末年始料金(12/28~1/4)</h2></div>', day, night), 'period');
+  const late = (range, drinks, customers, extra = []) => table(range, drinks, customers, [['月~木', '¥300', '¥400'], ['金・土・日<br>祝・祝前日', '¥360', '¥480'], ...extra]);
+  assert.equal(reasonOf(day, table('12/28~1/4', ['1ドリンク制'], ['会員', '一般'], [['全日', '¥300', '¥400']])), 'no-range');
+  assert.equal(reasonOf(day, late('18:00~5:00', ['1ドリンク制'], ['会員', '一般'], [['年末年始', '¥400', '¥540']])), 'day-label');
+  assert.equal(reasonOf(day, late('18:00~5:00', ['1ドリンク制'], ['会員', '一般'], [['12/31', '¥400', '¥540']])), 'day-label');
+  assert.equal(reasonOf(day, late('18:00~5:00', ['年末年始 1ドリンク制'], ['会員', '一般'])), 'unknown-head');
+  assert.equal(reasonOf(day, late('18:00~5:00', ['1ドリンク制'], ['年末年始会員', '一般'])), 'customer-head');
+});

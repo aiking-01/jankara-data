@@ -332,6 +332,15 @@ class TokensTest(unittest.TestCase):
         self.assertFalse(maneki.is_price_table([["30分毎", 0, 0, 0, 0], ["会員", 0, 0, 0, 0]]))
         self.assertFalse(maneki.is_price_table([["30分", 0, 0, 0, 0]]))
 
+    def test_pattern_table_is_a_price_table(self):
+        # パターンごと料金の表（v3 の変換が読む）。「30分ごと」の 1 つの文字で「30分」が無い表や、「会員」の語が無い表もある。
+        # 2026-12-02 の記録では 11 店のこの表が料金表として残っていなかった（告知の文だけ）
+        self.assertTrue(maneki.is_price_table([["パターンごと料金", 0, 0, 0, 0], ["コース名", 0, 0, 0, 0], ["30分ごと", 0, 0, 0, 0]]))
+        self.assertTrue(maneki.is_price_table([["パターンごと", 0, 0, 0, 0], ["料金", 0, 0, 0, 0], ["コース", 0, 0, 0, 0], ["名", 0, 0, 0, 0]]))
+        # 題だけ・見出しだけのページ（案内の文など）は料金表にしない
+        self.assertFalse(maneki.is_price_table([["※パターンごと料金は店頭でご確認ください", 0, 0, 0, 0]]))
+        self.assertFalse(maneki.is_price_table([["コース名", 0, 0, 0, 0], ["30分ごと", 0, 0, 0, 0]]))
+
     def test_keep_tokens_drops_options_but_keeps_notes_in_drawn_order(self):
         runs = [
             ["30分", 1, 10, 2, 11],
@@ -390,6 +399,20 @@ class SinceTest(unittest.TestCase):
             chosen = maneki.backfill(pages, shops, {"files": {}, "tried": {}, "lists": {}})
         self.assertEqual(len(chosen), 50)
         self.assertEqual(chosen, {f"mn-{i}" for i in range(2, 52)})
+
+    def test_backfill_takes_current_records_whose_pattern_table_was_not_kept(self):
+        # 今の版の記録でも、パターンごと料金の表のページを料金表として残していない店（料金表の判定を広げる前に取り出した記録）は取り直す。
+        # 取り直した後はそのページが料金表になるので、次の回からは選ばない
+        pattern = {"page": 2, "table": False, "text": "パターンごと料金 ※ワンドリンクオーダー制 コース 名 時間帯 料金体系 A B C D"}
+        pages = {"mn-a": "u", "mn-b": "u", "mn-c": "u", "mn-d": "u"}
+        shops = {
+            "mn-a": {"extract": maneki.EXTRACT, "tables": [], "notices": [pattern]},
+            "mn-b": {"extract": maneki.EXTRACT, "tables": [["x"]], "notices": [{**pattern, "table": True}]},
+            "mn-c": {"extract": maneki.EXTRACT, "tables": [], "notices": [{"page": 1, "table": False, "text": "パターンごと料金は店頭で"}]},
+            "mn-d": {"extract": maneki.EXTRACT, "tables": [], "notices": []},
+        }
+        chosen = maneki.backfill(pages, shops, {"files": {}, "tried": {}, "lists": {}})
+        self.assertEqual(chosen, {"mn-a"})
 
 
 class UpdateTest(Base):

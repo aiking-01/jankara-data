@@ -346,6 +346,53 @@ test('メガビッグ: 期間の告知は店を外さず期間を "?" にする�
   written('megabig', Object.values(rows));
 });
 
+test('メガビッグ: 「以下の表示料金は X までの料金となります」は、表が X までの通常の表。X の翌日から終わりの無い期間 "?"（2026-12-01 の mb-1380）', () => {
+  const shop = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'megabig', 'mb-1380_20261201.json'), 'utf8'));
+  const row = MB.megabigRow('mb-1380', shop, { today: '2026-12-02' });
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]), [['2026-12-04', null, '?', 'period_unknown']]);
+  assert.deepEqual(row.notices.map((n) => [n.from, n.to]), [['2026-12-04', null], ['2026-12-04', null]]);
+  // 金額は公式の表のまま（区分の並び: 学生会員・学生・会員・シニア・一般。公式の「学生一般」は学生）
+  const table = row.tables[row.schedule.regular.base];
+  assert.deepEqual(table.customers, ['学生会員', '学生', '会員', 'シニア', '一般']);
+  const prices = (name, band) => table.plans.filter((p) => p.name === name && (band === undefined || p.band === band)).flatMap((p) => p.rows.map((r) => [r.days.join('+'), r.prices]));
+  assert.deepEqual(prices('30分', 0), [['mon+tue+wed+thu+fri+pre_hol', [180, 220, 220, 220, 300]], ['sat+sun+hol', [240, 330, 330, 330, 400]]]);
+  assert.deepEqual(prices('30分', 1), [['mon+tue+wed+thu', [300, 400, 400, 400, 500]], ['fri+sat+sun+hol+pre_hol', [350, 450, 450, 450, 550]]]);
+  assert.deepEqual(prices('深夜フリータイム'), [['mon+tue+wed+thu', [1000, 1400, 1400, 1400, 1800]], ['fri+sat+sun+hol+pre_hol', [1200, 1600, 1600, 1600, 2000]]]);
+  const ctx = { today: '2026-12-02', lastSeen: '2026-12-01' };
+  assert.deepEqual(['2026-12-02', '2026-12-03', '2026-12-04', '2027-01-10'].map((date) => quotable(row, date, ctx)), [true, true, false, false]);
+  // 表を X より後に取ったら、もう通常の表と言えない。取った日の基準が無い文脈（ほかの店に当てる）でも期間は X の翌日から
+  const late = { ...shop, checked_at: jst('2026-12-04T12:00') };
+  assert.deepEqual([MB.megabigRow('mb-1380', late, { today: '2026-12-05' }).status, MB.megabigRow('mb-1380', late, { today: '2026-12-05' }).reason], ['unknown', 'period_no_table']);
+  // 変換する日が進んでも本体は同じ（CONV2-02）
+  assert.deepEqual(MB.megabigRow('mb-1380', shop, { today: '2027-02-01' }), row);
+  // 期間料金の終わり（「12月10日まで年末特別料金」）や、表の料金と言っていない「X まで」は今までどおり period_undatable
+  for (const text of ['表示料金は12月10日(木)まで', '12月10日(木)まで年末特別料金となります']) {
+    assert.equal(MB.analyzeNotices([text], { today: '2026-12-02', captured: '2026-12-01' }).reason, 'period_undatable', text);
+  }
+  const sighted = MB.analyzeNotices(['以下の表示料金は12月3日(木)までの料金となります'], { today: '2026-12-02', captured: '2026-12-01' });
+  assert.deepEqual([sighted.reason, sighted.periods.map((p) => [p.from, p.to]), sighted.sighted], [null, [['2026-12-04', null]], [{ from: '2026-12-04', to: null, price: true }]]);
+  written('megabig', [row]);
+});
+
+test('メガビッグ: ほかの店の期間は店の並びに依らない（同じ回に取った 2 店の「11/27～12/17」と「11/27～」。2026-12-01 の mb-1379・mb-1389）', () => {
+  const at = jst('2026-12-01T17:56');
+  const shops = {
+    x: { checked_at: at, notices: ['11月27日(金)～12月17日(木)は年末特別料金を導入させていただいております。'] },
+    y: { checked_at: at, notices: ['11月27日(金)～は年末年始料金を導入させていただいております。'] },
+  };
+  const forward = MB.sightedPeriods(shops, { today: '2026-12-02' });
+  const backward = MB.sightedPeriods({ y: shops.y, x: shops.x }, { today: '2026-12-02' });
+  assert.deepEqual(forward.map((p) => [p.from, p.to]), [['2026-11-27', '2026-12-17'], ['2026-11-27', null]]);
+  assert.deepEqual(backward, forward);
+  // この 2 つの期間の中で取った店の detail（どちらの期間の中か）も、並びで変わらない
+  const shop = withNotice('mb-0907', '料金のご案内', '2026-11-29');
+  shop.checked_at = jst('2026-11-29T12:00');
+  const row = (others) => MB.megabigRow('mb-0907', shop, { today: '2026-12-02', others });
+  assert.deepEqual(row(backward), row(forward));
+  assert.equal(row(forward).reason, 'period_no_table');
+});
+
 test('メガビッグ: 今日・12/15・1/10 に金額を出せるか（期間の外は出せて、期間の中は出せない）', () => {
   const row = byId(MB.megabigRows({
     a: withNotice('mb-0907', '12月4日(金)～1月3日(日)は年末年始特別料金を導入させていただいております。', '2026-11-29'),
@@ -432,6 +479,40 @@ test('歌広場: 金額が v2 の変換と同じ（30 分・フリータイム�
       }
     }
   }
+});
+
+test('歌広場: 帯が時刻で書いてあり（8:00~18:00・18:00~翌8:00）、どの曜日も開店から閉店までを覆う店は、その時刻の帯で読む（2026-11-30 の uh-131。v2 は今までどおり読まない）', () => {
+  const shop = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'utahiro', 'uh-131_20261130.json'), 'utf8'));
+  assert.equal(convertUtahiro(shop).reason, 'band-not-open-close', 'v2 の既定は変えない');
+  assert.equal(convertUtahiro(shop, { explicitBands: true }).reason, undefined);
+  const row = UH.utahiroRow('uh-131', shop, { today: '2026-12-02' });
+  assert.equal(row.status, 'priced');
+  const table = row.tables[row.schedule.regular.base];
+  assert.deepEqual(table.bands, [{ from: '08:00', to: '18:00' }, { from: '18:00', to: '32:00' }]);
+  // 金額は公式の表（ソフトドリンク飲み放題）のまま。ウタ学は学生会員
+  const rows = (name, band) => table.plans.filter((p) => p.name === name && (band === undefined || p.band === band)).flatMap((p) => p.rows.map((r) => [r.label, r.prices]));
+  assert.deepEqual(rows('30分', 0), [['月~金(祝日を除く)', [200, 270]], ['土・日・祝日', [270, 370]]]);
+  assert.deepEqual(rows('30分', 1), [['月~木(祝日・祝前日を除く)', [350, 470]], ['金・土・日・祝日・祝前日', [450, 600]]]);
+  assert.deepEqual(rows('フリータイム 11:00～20:00'), [['月~金(祝日を除く)', [1200, 1620]], ['土・日・祝日', [1800, 2300]]]);
+  assert.deepEqual(rows('フリータイム 18:00～翌5:00'), [['日~木(祝前日を除く)', [2500]], ['金・土・祝前日', [3200]]]);
+  assert.deepEqual(rows('フリータイム 22:00～翌5:00'), [['日~木(祝前日を除く)', [2000]], ['金・土・祝前日', [2800]]]);
+  // 「土・日・祝日 ※2名様より受付」は 1 名様の表で null
+  const solo = row.tables[row.schedule.solo.base];
+  assert.deepEqual(solo.plans.find((p) => p.name === 'フリータイム 11:00～20:00').rows.map((r) => r.prices), [[1200, 1620], [null, null]]);
+  // 12/1～1/8 の「一部料金を変更」は期間 "?"
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [['2026-12-01', '2027-01-08', '?']]);
+  // 開店が帯の始まりより前の曜日がある・帯の終わりより後に閉まる曜日がある店は読まない（時刻を推測しない）
+  for (const hours of ['7:00～翌5:00', '11:00～翌5:00\n金・土・祝前日：11:00～翌9:00']) {
+    const other = { ...shop, hours };
+    assert.equal(convertUtahiro(other, { explicitBands: true }).reason, 'band-not-open-close', hours);
+    assert.deepEqual([UH.utahiroRow('uh-131', other, { today: '2026-12-02' }).status, UH.utahiroRow('uh-131', other, { today: '2026-12-02' }).detail], ['unknown', 'v2: band-not-open-close'], hours);
+  }
+  // 営業時間の変更の告知がある店は、変わった時間を帯が覆うか分からないので読まない
+  const changed = { ...shop, notices: [...shop.notices, '2026年12月31日(木)は営業時間を11:00～翌2:00に変更いたします。'] };
+  assert.deepEqual([UH.utahiroRow('uh-131', changed, { today: '2026-12-02' }).reason, UH.utahiroRow('uh-131', changed, { today: '2026-12-02' }).detail], ['unreadable', 'v2: band-not-open-close']);
+  // 変換する日で本体を変えない
+  assert.deepEqual(UH.utahiroRow('uh-131', shop, { today: '2027-03-01' }), row);
+  written('utahiro', [row]);
 });
 
 test('歌広場: 「※2名様より受付」の列は、2 名以上の料金として書き、1 名様の表では null', () => {
@@ -599,6 +680,10 @@ test('JOYSOUND: 告知の扱い（始まりより前に取った表は期間 "?"
   const row = JS.joysoundRow('a', future, { today: '2026-12-02' });
   assert.equal(row.status, 'priced');
   assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table, p.reason]), [['2026-12-29', '2027-01-03', '?', 'period_unknown']]);
+  // update_joysound_prices.py は、始まりより前に取った表を告知つきの priced で残す（2026-12-02 から）。v2 は告知が終わるまで
+  // その店を出さない（convertJoysoundShop の season）ので、v2 の出力は変わらない
+  assert.equal(convertJoysoundShop({ ...future, status: 'priced' }, { today: '2026-12-02' }).reason, 'season');
+  assert.equal(convertJoysoundShop({ ...future, status: 'priced' }, { today: '2027-01-05' }).reason, undefined, '告知が終わった後は表を配る');
   const ctx = { today: '2026-12-02', lastSeen: '2026-12-01' };
   assert.deepEqual(['2026-12-15', '2026-12-30', '2027-01-04'].map((date) => quotable(row, date, ctx)), [true, false, true],
     '1/4 は年末年始の注意する時期（12/29〜1/3）の外だが、先読み（確認から 60 日）の中で、期間の外は通常の表');
@@ -694,6 +779,8 @@ test('実データ: メガビッグ・歌広場の v3 は、v2 が配る店の�
     if (v2.reason) continue; // v2 が外す店（期間の告知など）は v3 の方針が違う
     // ほかの店の告知の期間の中で取った表（v2 には無い守り。CONVC-01）は v3 の方針が違う
     if (rows[id].reason === 'period_no_table' && String(rows[id].detail).startsWith('ほかの店の告知')) continue;
+    // 金額に関わる注記を読めない店（2026-12-02 の mb-1406「【土・日・祝のみ】…1名様のご利用の場合+200円」）は、v3 は金額を出さない
+    if (rows[id].reason === 'notice_unclear') continue;
     assert.equal(rows[id].status, 'priced', `${id}: v2 が配る店は v3 でも priced`);
   }
 });
@@ -1022,7 +1109,12 @@ function bodyChanges(a, b) {
       const after = other.rows.has(id) ? JSON.parse(other.rows.get(id)) : {};
       const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])]
         .filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
-      list.push({ id, from: `${before.status}/${before.reason ?? ''}`, to: `${after.status}/${after.reason ?? ''}`, keys });
+      list.push({
+        id, from: `${before.status}/${before.reason ?? ''}`, to: `${after.status}/${after.reason ?? ''}`, keys,
+        // 通常の表が "?"（期間の中で取った店。日付つきの表の日だけ金額がある）か、使える表が無い行か
+        baseUnknown: [before, after].some((row) => row.schedule?.regular?.base === '?'),
+        noTable: [before, after].some((row) => row.reason === 'unreadable' && row.detail === 'no-slot-table'),
+      });
     }
     if (list.length) out[name] = list;
   }
@@ -1063,8 +1155,16 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
         for (const [name, list] of Object.entries(changes)) {
           // 確認日時が進んで、取った日が告知の期間に入った（出た）店は、設計どおり period_no_table（期間の中で取った表は通常の表に
           // しない）か period_undatable（未来形の告知の日付を過ぎてから取った表）に変わる。それ以外の変化は説明がつかない
-          const unexplained = label === 'today+30日' ? list : list.filter((c) => c.from === c.to
-            || ![c.from, c.to].some((state) => /\/period_(no_table|undatable)$/.test(state)));
+          // 両方とも period_no_table（または period_undatable）のままで、変わったのが理由の説明（detail）と告知の表示（notices・notes）
+          // だけの店も同じ理由（2026-12-01 の mb-1383: ほかの店から借りた期間の中 → 確認日時が 1 日進んで自分の告知の期間の中。
+          // 金額を持たない unknown の行なので、配る金額は変わらない）
+          const sameUnknown = (c) => c.from === c.to && /^unknown\/period_(no_table|undatable)$/.test(c.from)
+            && c.keys.every((key) => ['detail', 'notices', 'notes'].includes(key));
+          // 取った日が期間に入ると、通常の表が base 0 から "?" に変わる（be-1193。日付つきの表の日だけ金額が残る）。日付つきの表の日が
+          // すべて過ぎると、使える表が無くなる（be-1197。unreadable・no-slot-table）。どちらも設計どおり
+          const crossedDated = (c) => c.baseUnknown && (c.from === c.to || c.noTable);
+          const unexplained = label === 'today+30日' ? list : list.filter((c) => !sameUnknown(c) && !crossedDated(c) && (c.from === c.to
+            || ![c.from, c.to].some((state) => /\/period_(no_table|undatable)$/.test(state))));
           t.diagnostic(`${label} ${name}: ${list.length} 店が変わった（説明のつかないもの ${unexplained.length}）${describe(unexplained.length ? unexplained : list)}`);
           if (STABLE_NAMES.includes(name) && unexplained.length) bad.push(`${label} ${name}: ${describe(unexplained)}`);
         }

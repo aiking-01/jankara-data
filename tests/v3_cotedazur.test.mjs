@@ -11,6 +11,10 @@ import { convertCotedazur, convertShop, officialLastDay, parseLabel, parseStuden
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE = join(ROOT, 'source', 'cotedazur_prices.json');
+const FIXTURES = join(ROOT, 'tests', 'fixtures', 'v3', 'cotedazur');
+// 公式の JSON の実データ（2026-12-02 03:50 に読んだ元データから、試験に使う項目だけを写したもの）
+const REAL = () => JSON.parse(readFileSync(join(FIXTURES, 'real_items_20261202.json'), 'utf8'));
+const REAL_REF = '2026-12-02';
 const TODAY = '2026-11-30';
 const REF = '2026-11-28'; // データを取った日（label の年を決める）
 const NOTE = '・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。';
@@ -275,22 +279,41 @@ test('曜日で分けない項目（空文字・false）: 週末側が空なら�
   assert.equal(rowOf(withFalse).schedule.regular.periods[0].table, 0);
 });
 
-test('曜日で分けない項目の週末側にも違う金額があれば、平日側の表と週末側の表の幅（表は 2 つ）', () => {
+test('曜日タブの無い項目（day_of_week_select が true でない）は、週末側に違う金額があっても平日側の金額だけを全曜日に使う（公式の pricelist.js）', () => {
+  // 公式の料金表の作り方（2026-12-02 に確かめた pricelist.js から、要る 2 行だけを抜き出したもの）: 曜日タブは day_of_week_select === true のときだけ。
+  // タブが無いときは平日側（weekday）だけを表示する
+  const js = readFileSync(join(FIXTURES, 'pricelist_excerpt_20261202.txt'), 'utf8');
+  assert.ok(js.includes('daySelectable: plan.day_of_week_select === true'));
+  assert.ok(js.includes("const weekPart = hasDayTabs() ? selectedWeekPart() : 'weekday';"));
   const plan = item('12月4日');
   plan.solo_noon_weekend = group([440, 490, 590], noonFree([1800, 2200, 2700]));
-  const row = rowOf(shopOf([plan]));
+  const { row, tally } = convert(shopOf([plan]));
   assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
-  assert.equal(Array.isArray(row.schedule.solo.periods[0].table), true);
-  assert.equal(row.schedule.solo.periods[0].table.length, 2);
-  assert.equal(typeof row.schedule.regular.periods[0].table, 'number');
-  const [a, b] = row.schedule.solo.periods[0].table.map((n) => row.tables[n]);
-  assert.deepEqual(a.plans[0].rows[0].prices, [350, 450, 550]); // 平日側
-  assert.deepEqual(b.plans[0].rows[0].prices, [440, 490, 590]); // 週末側
-  assert.match(a.notes.at(-1), /どちらを使うか公式で決まらない/);
-  // 週末側が平日側と同じなら幅にしない
+  assert.equal(typeof row.schedule.solo.periods[0].table, 'number');
+  const solo = row.tables[row.schedule.solo.periods[0].table];
+  assert.deepEqual(solo.plans[0].rows, [{ label: '全日', days: L.WEEK, prices: [350, 450, 550] }]); // 平日側
+  assert.equal([...(solo.notes ?? []), ...(row.notes ?? [])].some((note) => /どちらを使うか/.test(note)), false);
+  assert.equal(tally.weekendIgnoredItems, 1); // 使わなかった週末側の金額は report に数える
+  // 週末側が空か平日側と同じなら数えない
   const same = item('12月4日');
   same.noon_weekend = structuredClone(same.noon_weekday);
-  assert.equal(typeof rowOf(shopOf([same])).schedule.regular.periods[0].table, 'number');
+  assert.equal(convert(shopOf([same])).tally.weekendIgnoredItems, 0);
+});
+
+test('実データ（cd-10231 藤岡店 12月4日）: 1 名様の昼の週末側（夜の金額の写し）を使わず、平日側の 320/370/470 を全曜日に使う', () => {
+  const shop = REAL().shops['cd-10231'];
+  const weekend = shop.price_plan[0].solo_noon_weekend[0];
+  assert.deepEqual([weekend.student_30, weekend.normal_30, weekend.ordinary_30].map(Number), [440, 490, 590]);
+  const row = convertShop('cd-10231', shop, { ref: REAL_REF }).row;
+  assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
+  const soloRef = tableOn(row.schedule.solo, '2026-12-04');
+  assert.equal(typeof soloRef, 'number');
+  const slot = row.tables[soloRef].plans.filter((p) => p.kind === 'unit').map((p) => [p.group, p.rows]);
+  assert.deepEqual(slot, [
+    ['昼', [{ label: '全日', days: L.WEEK, prices: [320, 370, 470] }]],
+    ['夜', [{ label: '全日', days: L.WEEK, prices: [440, 490, 590] }]]]);
+  const free = row.tables[soloRef].plans.filter((p) => p.kind === 'free' && p.name === 'フリータイム').map((p) => [p.group, p.rows[0].prices]);
+  assert.deepEqual(free, [['昼', [1750, 2030, 2580]], ['夜', [2570, 2790, 3270]]]);
 });
 
 // ---- 通常料金 1 項目 ----
@@ -350,13 +373,14 @@ test('CONVC-06: 日付つきの項目・「以降」の項目も、end_date_time
     [null, '2026-11-29'], ['2026-11-30', '2026-12-03'], ['2026-12-04', null]]);
 });
 
-test('CONVC-05: 通常料金 1 項目で読み方が 2 つある（週末側に違う金額）店は、base でなく公式の始まりから終わりのない期間の幅にする', () => {
+test('通常料金 1 項目で曜日タブが無ければ、週末側に違う金額があっても平日側の表を base に置く（幅にしない）', () => {
   const plan = item('通常料金'); // day_of_week_select が ''
   plan.solo_noon_weekend = group([440, 490, 590], noonFree([1800, 2200, 2700]));
   const row = rowOf(shopOf([plan]));
   assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
-  assert.equal(row.schedule.solo.base, '?');
-  assert.deepEqual(row.schedule.solo.periods.map((p) => [p.from, p.to, Array.isArray(p.table) && p.table.length]), [[null, '2026-09-30', false], ['2026-10-01', null, 2]]);
+  assert.equal(typeof row.schedule.solo.base, 'number');
+  assert.deepEqual(row.schedule.solo.periods.map((p) => [p.from, p.to, p.table]), [[null, '2026-09-30', '?']]);
+  assert.deepEqual(row.tables[row.schedule.solo.base].plans[0].rows[0].prices, [350, 450, 550]);
   assert.equal(typeof row.schedule.regular.base, 'number');
 });
 
@@ -491,6 +515,33 @@ test('CONVC-04: 学生グループ限定のフリータイムは、学生会員�
   plan.noon_weekday[0].student_only_freetime1_text = '学生限定 500円';
   const odd = rowOf(shopOf([plan]));
   assert.ok(odd.notes.some((note) => note.includes('「学生限定 500円」')));
+  assert.equal(odd.tables[0].plans.some((p) => p.group === '昼' && p.name.startsWith('学生グループ限定')), false);
+});
+
+test('時間帯の書かれていない学生限定フリータイム（実データ cd-10231・cd-10102）は、昼の欄なので昼の時間帯の学生会員 "?" のプランにする（金額の文は表に入れない）', () => {
+  const real = REAL();
+  const row = convertShop('cd-10231', real.shops['cd-10231'], { ref: REAL_REF }).row;
+  assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
+  const studentOf = (table) => table.plans.filter((p) => p.name.startsWith('学生グループ限定'))
+    .map((p) => [p.name, p.group, p.window, p.last_entry ?? null, p.rows.map((r) => r.prices), p.drink_bar, (p.order_requirements ?? []).map((o) => o.code)]);
+  // 12月5日: 昼は「中学生・高校生限定 室料600円 (ソフトクリーム付ドリンクバー+590円)」「大学生・専門学生限定 1400円 (ドリンクバー込み)」
+  for (const part of ['regular', 'solo']) {
+    assert.deepEqual(studentOf(row.tables[tableOn(row.schedule[part], '2026-12-05')]), [
+      ['学生グループ限定フリータイム（中学生・高校生）', '昼', { from: 'OPEN', to: '18:00' }, null, [['?', null, null]], '?', ['unknown']],
+      ['学生グループ限定フリータイム（大学生・専門学生）', '昼', { from: 'OPEN', to: '18:00' }, null, [['?', null, null]], true, []],
+      ['学生グループ限定フリータイム', '夜', { from: '18:00', to: 'CLOSE' }, null, [['?', null, null]], true, []]], part);
+  }
+  // 12月4日（時間帯の書かれた形）は今までどおり
+  assert.deepEqual(studentOf(row.tables[tableOn(row.schedule.regular, '2026-12-04')]).map((s) => s.slice(0, 4)), [
+    ['学生グループ限定フリータイム', '昼', { from: 'OPEN', to: '20:00' }, '18:00'], ['学生グループ限定フリータイム', '夜', { from: '18:00', to: 'CLOSE' }, null]]);
+  // 金額の文を「読めない」として notes に並べない（店の notes は一般の注記 1 つ）
+  assert.equal((row.notes ?? []).some((note) => note.includes('室料600円') || note.includes('読み取れない')), false, JSON.stringify(row.notes));
+  assert.ok(row.notes.some((note) => note.includes('時間帯の書かれていない学生限定フリータイム')), JSON.stringify(row.notes));
+  // 「中学生・高校生グループ限定 室料1,000円 ソフトクリーム付きドリンクバー無料」（cd-10102）はドリンクバー込み
+  const other = convertShop('cd-10102', real.shops['cd-10102'], { ref: REAL_REF }).row;
+  assert.deepEqual(L.validateRow(other, { name: 'cotedazur', idType: 'str' }), []);
+  assert.deepEqual(studentOf(other.tables[tableOn(other.schedule.regular, '2026-12-05')]).slice(0, 1), [
+    ['学生グループ限定フリータイム（中学生・高校生）', '昼', { from: 'OPEN', to: '18:00' }, null, [['?', null, null]], true, []]]);
 });
 
 test('CONV2-05: 学生グループ限定の「受付：18:00～翌4:00」は受付の範囲（窓は閉店まで、受付の終わりは last_entry）。括弧の日の例外は条件付き', () => {
@@ -540,7 +591,27 @@ test('飲み放題付きフリータイム（窓の書かれていない ftfd）
   plan.night_weekday = group([330, 430, 530], { ...nightFree([1800, 2100, 2600]), ftfd_soft: '2500' });
   const ftfdRow = rowOf(shopOf([plan]));
   assert.ok(ftfdRow.notes.some((note) => note.includes('飲み放題付きフリータイム')));
-  assert.equal(rowOf(shopOf([item("12月4日")])).notes, undefined);
+  assert.equal(rowOf(shopOf([item("12月4日")])).notes.some((note) => note.includes('飲み放題付きフリータイム')), false);
+});
+
+test('どの表にもある注記の行は店の notes に 1 回だけ書き、表の notes には表ごとに違う行だけ残す（本体を小さくする。意味は同じ）', () => {
+  const lines = NOTE.split('\n').map((line) => line.trim().replace(/^・\s*/, ''));
+  const row = rowOf(shopOf(CALENDAR()));
+  assert.deepEqual(L.validateRow(row, { name: 'cotedazur', idType: 'str' }), []);
+  assert.deepEqual(row.notes.slice(0, 3), lines);
+  const soloTables = new Set(row.schedule.solo.periods.flatMap((p) => (p.table === '?' ? [] : [].concat(p.table))));
+  row.tables.forEach((table, n) => {
+    if (soloTables.has(n)) assert.deepEqual(table.notes, ['曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。'], n);
+    else assert.equal(table.notes, undefined, n);
+  });
+  // 表によって違う行は表に残す（ある項目だけの注記）
+  const plans = CALENDAR();
+  plans[1].all_annotation_note = `${NOTE}\n・この日は小学生のご利用をお断りします。`;
+  const mixed = rowOf(shopOf(plans));
+  assert.deepEqual(mixed.notes.slice(0, 3), lines);
+  const withLine = mixed.tables.filter((table) => (table.notes ?? []).includes('この日は小学生のご利用をお断りします。'));
+  assert.equal(withLine.length, 1);
+  assert.equal(mixed.notes.includes('この日は小学生のご利用をお断りします。'), false);
 });
 
 test('3時間パックは、受付の終わり＋3 時間が窓の終わりに合うときだけ金額を出す（合わなければ "?"）', () => {
@@ -742,16 +813,23 @@ test('今の元データ: 全店が検査に通り、カレンダーの店は期
 });
 
 test('注記を 32 件で黙って切らない（表の notes も店の notes も。多すぎる店は lib の検査でその店だけ conversion_error）', () => {
-  const many = `${NOTE}\n${Array.from({ length: 31 }, (_, i) => `・ご来店の際は会員証をご提示ください（その${i + 1}）`).join('\n')}`;
-  const row = rowOf(shopOf([item('12月4日', { note: many })]));
-  assert.equal(row.tables[0].notes.length, 34, '34 件のまま');
+  const extra = (n) => Array.from({ length: n }, (_, i) => `・ご来店の際は会員証をご提示ください（その${i + 1}）`).join('\n');
+  const many = `${NOTE}\n${extra(31)}`;
+  // 通常・1 名様のどちらの表にもある行は店の notes に移る。34 件のまま
+  const shopWide = rowOf(shopOf([{ ...item('12月4日', { note: many }), solo_all_annotation_note: many }]));
+  assert.equal(shopWide.notes.length, 34, '店の notes は 34 件のまま');
+  // 通常の表だけにある行は表の notes に残る（3 行はどの表にもあるので店へ）。33 件のまま
+  const tableOnly = rowOf(shopOf([item('12月4日', { note: `${NOTE}\n${extra(33)}` })]));
+  assert.equal(tableOnly.tables[0].notes.length, 33, '表の notes は 33 件のまま');
   const dir = mkdtempSync(join(tmpdir(), 'v3-cotedazur-notes-'));
   try {
-    const out = join(dir, 'cotedazur.jsonl');
-    const result = L.writeLines(out, 'cotedazur', [row], { log: () => {} });
-    assert.deepEqual(result.replaced, [row.id]);
-    const [back] = L.readLines(out, { name: 'cotedazur' }).rows;
-    assert.deepEqual([back.status, back.reason], ['unknown', 'conversion_error']);
+    for (const row of [shopWide, tableOnly]) {
+      const out = join(dir, 'cotedazur.jsonl');
+      const result = L.writeLines(out, 'cotedazur', [row], { log: () => {} });
+      assert.deepEqual(result.replaced, [row.id]);
+      const [back] = L.readLines(out, { name: 'cotedazur' }).rows;
+      assert.deepEqual([back.status, back.reason], ['unknown', 'conversion_error']);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

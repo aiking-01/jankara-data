@@ -20,15 +20,16 @@
 // - カレンダーの最後の日より後は、終わりのない項目（「1月12日以降」）があればその表、無ければ "?"（calendar_end。R7）。
 // - day_of_week_select（曜日で分けるか）:
 //   true  … 昼・夜それぞれ、平日側・週末側の金額を公式の曜日の区分どおりに使う。
-//   それ以外（'' か false。日付つきの項目はすべてこちら）… 公式の JSON では週末側が空で、平日側（noon_weekday・night_weekday）に
-//          その日付の金額が 1 つだけ入っている（日付が土日でも変わらない。例: 12月4日（金）と12月7日～10日（月～木）が同じ金額、
-//          12月5日～6日（土日）だけ違う）。そこで「曜日で分けず、平日側の金額をその日付の全日に使う」と読む。
-//          週末側にも金額があって平日側と違う項目（cd-10231 の 1 名様の昼）は、どちらの側か決まらないので、
-//          平日側の金額の表と週末側の金額の表の 2 つを作り、期間の table を配列（幅）にする。
-//          この読み方は公式の pricelist.js で確かめていない（SPEC.md 12 章の 4）。
+//   それ以外（'' か false。日付つきの項目はすべてこちら）… 平日側（noon_weekday・night_weekday）の金額をその項目の全日に使い、
+//          週末側は使わない。公式の料金表の作り方（pricelist.js。tests/fixtures/v3/cotedazur/pricelist_20261202.js）が
+//          「daySelectable: plan.day_of_week_select === true」「hasDayTabs() ? selectedWeekPart() : 'weekday'」で、
+//          曜日タブの無い項目は平日側だけを表示するため（2026-12-02 に確かめた。SPEC.md 12 章の 4 の答え）。
+//          週末側に金額が残っている項目（cd-10231 の 1 名様の昼。中身は 1 名様の夜の金額の写し）も、公式の画面に出ないので使わない。
+//          使わなかった項目の数は report.weekendIgnoredItems に出す。
 // - 曜日の区分（昼: 土日祝／月火水木金祝前、夜: 金土日祝祝前／月火水木。v2 の scripts/web/cotedazur.js の見出し）は、
-//   両方の行を見出しどおりの曜日で明記する（rest にしない）。公式の JSON は列を weekday・weekend と呼ぶだけで、祝前日・祝日が
-//   どちらの列かを書いていない。2 つの列に当たる日（昼の祝前日の土日、夜の祝前日の月～木）を片方に倒さず、日の優先
+//   両方の行を見出しどおりの曜日で明記する（rest にしない）。公式の料金表の曜日タブ（pricelist.js の DAY_TABS）も同じ区分:
+//   「月～木」昼 平日側・夜 平日側、「金・祝前日」昼 平日側・夜 週末側、「土・日・祝日」昼 週末側・夜 週末側。ただしタブは
+//   利用者が選ぶもので、2 つのタブに当たる日（祝前日の土日、祝前日の月～木）をどちらで払うかは書いていない。その日を片方に倒さず、日の優先
 //   （common の day_precedence。今は unknown＝lib の既定）に任せる。既定では祝前は優先の段に無いので、もう一方の列が extra に
 //   残り、金額が違えばエンジンは幅（day_rule_ambiguous）にする（2026-11-30 まで、週末側の列を明記して平日側を rest にし、
 //   祝前日を週末側に確定させていた。推測なのでやめた）。祝日（平日の祝日）は既定の優先で祝日の列（週末側）。
@@ -36,7 +37,12 @@
 //   題名の読めないフリータイム・題名の無い金額も、店の notes に書く（黙って落とさない。IINTENT-06）。数は report.skipped に出す。
 // - 学生グループ限定のフリータイム（student_only_*）は、学生会員の列だけ金額 "?" のプランにする（ほかの区分は null）。
 //   「学生以外の方がご一緒の場合は対象外」で、グループの条件を確かめられないため。落とすと、学生会員にほかのプランを最安と
-//   言ってしまう（CONVC-04）。
+//   言ってしまう（CONVC-04）。時間帯の書かれていない形（「中学生・高校生限定 室料600円 (ソフトクリーム付ドリンクバー+590円)」
+//   「大学生・専門学生限定 1400円 (ドリンクバー込み)」。金額の欄は空）も、公式の料金表では載っている欄（昼か夜）の
+//   「学生限定 フリータイム」なので、その欄の時間帯（昼は開店～切り替え、夜は切り替え～閉店）の同じプランにする。
+//   文の中の金額は中学生・高校生などに限るので使わない（"?"）。
+// - 注記（*_annotation_note）は表の notes にする。ただし店のどの表にもある行は店の notes に 1 回だけ書く（意味は同じ。
+//   同じ 3 行が表ごとに繰り返され、本体が大きくなるため）。
 // - 朝の料金のうち 3 時間＋ドリンクの形でないもの（「受付：AM9:00～11:29 30分130円+1ドリンクオーダー制」）は、金額 "?" の
 //   朝のプランにし、30 分の時間帯を「OPEN～受付の終わり」で区切って、その時間帯の 30 分も "?" にする（昼の 30 分の金額を
 //   朝に当てない。CONVC-02）。
@@ -246,6 +252,19 @@ export function parseStudentOnly(raw) {
   return ident;
 }
 
+// 時間帯の書かれていない学生限定フリータイム（「中学生・高校生限定 室料600円 (ソフトクリーム付ドリンクバー+590円)」
+// 「大学生・専門学生限定 1400円 (ドリンクバー込み)」「中学生・高校生グループ限定 室料1,000円 ソフトクリーム付きドリンクバー無料」）。
+// 返す値: {target, drink} か null（この形でなければ、今までどおり読めない文として notes に書く）。
+// 飲み物は「ドリンクバー込み・無料」だけ込み。「ドリンクバー+590円」は注文が要るか決まらないので不明
+const STUDENT_ONLY_PLAIN = /^(中学生・高校生|大学生・専門学生)(?:グループ)?限定\s*(?:室料)?\s*\d[\d,]*円\s*(.*)$/;
+export function parseStudentOnlyPlain(raw) {
+  const m = STUDENT_ONLY_PLAIN.exec(norm(raw));
+  if (!m) return null;
+  const rest = m[2].replace(/^\((.*)\)$/, '$1').replace(/\s+/g, '');
+  const included = /^(?:ソフトクリーム付き?)?ドリンクバー(?:込み?|無料)$/.test(rest);
+  return { target: m[1], drink: included ? { drink_bar: true } : UNKNOWN_DRINK() };
+}
+
 // ---------------------------------------------------------------- 飲み物の条件・注記
 
 // 注文の義務（SPEC.md 5.9。公式 JSON の drink_type と drink_type_text）。返す値: 義務 {code, text}、null（義務なし）、
@@ -353,11 +372,12 @@ function morningLayout(specs, clock) {
   return { indexes, end: clockToMinutes(end) < clockToMinutes(clock) ? end : null };
 }
 
-// 昼・夜ごとの「行の作り方」。{noon: [{label, days, g}], night: [...]}。読み方が決まらない項目は 2 通り
-function variantsOf(plan, prefix) {
-  const single = (group, label = '全日') => [{ label, days: WEEK, g: group }];
+// 昼・夜ごとの「行の作り方」。{specs: {noon: [{label, days, g}], night: [...]}, weekendIgnored}。
+// 曜日タブ（day_of_week_select が true）が無い項目は平日側だけ（公式の pricelist.js と同じ）。weekendIgnored は、そのとき
+// 週末側に平日側と違う金額が残っていたか（使わない。report に数える）
+function specsOf(plan, prefix) {
   if (plan.day_of_week_select === true) {
-    return [{
+    return {
       specs: {
         noon: [
           { label: '土日祝', days: WEEKEND_NOON, g: groupOf(plan, prefix, 'noon', 'weekend') },
@@ -368,27 +388,18 @@ function variantsOf(plan, prefix) {
           { label: '月火水木', days: WEEKDAY_NIGHT, g: groupOf(plan, prefix, 'night', 'weekday') },
         ],
       },
-      ambiguous: false,
-    }];
+      weekendIgnored: false,
+    };
   }
-  const weekdayOnly = {};
-  const weekendSide = {};
-  let ambiguous = false;
+  const specs = {};
+  let weekendIgnored = false;
   for (const { key } of DAYPARTS) {
     const wk = groupOf(plan, prefix, key, 'weekday');
     const we = groupOf(plan, prefix, key, 'weekend');
-    if (hasData(we) && comparable(we) !== comparable(wk)) {
-      ambiguous = true;
-      weekdayOnly[key] = single(wk, '全日（平日側の金額）');
-      weekendSide[key] = single(we, '全日（週末側の金額）');
-    } else {
-      weekdayOnly[key] = single(wk);
-      weekendSide[key] = weekdayOnly[key];
-    }
+    if (hasData(we) && comparable(we) !== comparable(wk)) weekendIgnored = true;
+    specs[key] = [{ label: '全日', days: WEEK, g: wk }];
   }
-  const variants = [{ specs: weekdayOnly, ambiguous }];
-  if (ambiguous) variants.push({ specs: weekendSide, ambiguous, side: 'weekend' });
-  return variants;
+  return { specs, weekendIgnored };
 }
 
 // プランの行（specs ごと）を作る。cellsFor(spec) が null なら提供なし
@@ -403,8 +414,9 @@ function withOptional(plan, extra) {
 }
 
 // 昼または夜 1 つ分のプラン。持たなかったものは tally に数え、notes（店の notes になる）に書く。
-// morning: morningLayout の結果（昼だけ）。あれば 30 分の昼の時間帯を朝（OPEN～受付の終わり）とその後に分ける
-function plansForDaypart(plan, prefix, dp, specs, tally, notes, morning = null) {
+// morning: morningLayout の結果（昼だけ）。あれば 30 分の昼の時間帯を朝（OPEN～受付の終わり）とその後に分ける。
+// clock: 昼夜の切り替え時刻（時間帯の書かれていない学生限定フリータイムの窓に使う）
+function plansForDaypart(plan, prefix, dp, specs, tally, notes, morning, clock) {
   const drink = drinkRequirement(plan, dp.key);
   const drinkExtra = { order_requirements: drink?.code ? [drink] : undefined, drink_bar: drinkBarOf(plan, dp.key) };
   const out = [];
@@ -513,7 +525,19 @@ function plansForDaypart(plan, prefix, dp, specs, tally, notes, morning = null) 
     for (const field of STUDENT_ONLY_TEXT) {
       const text = norm(spec.g[field]);
       if (!text) continue;
-      const ident = parseStudentOnly(text);
+      let ident = parseStudentOnly(text);
+      if (!ident) {
+        // 時間帯の書かれていない形: 載っている欄（昼・夜）の時間帯のプラン
+        const plain = parseStudentOnlyPlain(text);
+        if (plain) {
+          ident = {
+            kind: 'free', name: `学生グループ限定フリータイム（${plain.target}）`,
+            window: dp.key === 'noon' ? { from: 'OPEN', to: clock } : { from: clock, to: 'CLOSE' }, drink: plain.drink,
+          };
+          tally.studentOnlyPlain += 1;
+          note('時間帯の書かれていない学生限定フリータイムは、公式の料金表で載っている昼・夜の時間帯のプランとして、金額を表示していません');
+        }
+      }
       if (!ident) {
         note(clip(`${dp.name}の学生グループ限定のフリータイム「${text}」は公式の書き方を読み取れないため、表に入れていません`, 500));
         continue;
@@ -565,35 +589,39 @@ function switchingClock(plan) {
   return `${m[1]}:${m[2]}`;
 }
 
-// 1 項目 × 通常か 1 名様 → 表の配列（1 つ、または読み方が決まらないとき 2 つ）。作れなければ null
+// 1 項目 × 通常か 1 名様 → 表の配列（今は 1 つ）。作れなければ null
 function tablesFor(plan, prefix, tally) {
   const clock = switchingClock(plan);
   if (!clock) return null;
-  const variants = variantsOf(plan, prefix);
+  const { specs, weekendIgnored } = specsOf(plan, prefix);
   const notes = noteLines(plan[`${prefix}all_annotation_note`], plan[`${prefix}price_under_annotation_note`]);
-  const tables = [];
-  for (const variant of variants) {
-    const morning = morningLayout(variant.specs.noon, clock);
-    const planNotes = tally.notes; // 表を作れなかったプランの注記は店の notes にまとめる（表ごとに繰り返さない）
-    const plans = DAYPARTS.flatMap((dp) => plansForDaypart(plan, prefix, dp, variant.specs[dp.key], tally, planNotes, morning));
-    const slotCells = plans.filter((item) => item.kind === 'unit').flatMap((item) => item.rows.flatMap((row) => row.prices));
-    if (!hasNumber(slotCells)) return null; // 30 分の金額が 1 つも読めない項目は使わない
-    const bands = morning && morning.end !== null
-      ? [{ from: 'OPEN', to: morning.end }, { from: morning.end, to: clock }, { from: clock, to: 'CLOSE' }]
-      : [{ from: 'OPEN', to: clock }, { from: clock, to: 'CLOSE' }];
-    const table = { customers: CUSTOMERS, bands, plans };
-    const tableNotes = [...notes];
-    if (variant.ambiguous) {
-      tableNotes.push(variant.side === 'weekend'
-        ? '公式の金額に平日側と週末側があり、どちらを使うか公式で決まらないため、週末側の金額で全曜日を計算した表（もう一方は平日側）'
-        : '公式の金額に平日側と週末側があり、どちらを使うか公式で決まらないため、平日側の金額で全曜日を計算した表（もう一方は週末側）');
-    }
-    // 32 件で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる
-    if (tableNotes.length) table.notes = tableNotes.map((line) => clip(line, 2000));
-    tables.push(table);
-  }
-  if (variants.some((variant) => variant.ambiguous)) tally.ambiguousItems += 1;
-  return tables;
+  const morning = morningLayout(specs.noon, clock);
+  const planNotes = tally.notes; // 表を作れなかったプランの注記は店の notes にまとめる（表ごとに繰り返さない）
+  const plans = DAYPARTS.flatMap((dp) => plansForDaypart(plan, prefix, dp, specs[dp.key], tally, planNotes, morning, clock));
+  const slotCells = plans.filter((item) => item.kind === 'unit').flatMap((item) => item.rows.flatMap((row) => row.prices));
+  if (!hasNumber(slotCells)) return null; // 30 分の金額が 1 つも読めない項目は使わない
+  const bands = morning && morning.end !== null
+    ? [{ from: 'OPEN', to: morning.end }, { from: morning.end, to: clock }, { from: clock, to: 'CLOSE' }]
+    : [{ from: 'OPEN', to: clock }, { from: clock, to: 'CLOSE' }];
+  const table = { customers: CUSTOMERS, bands, plans };
+  // 32 件で黙って切らない。多すぎる店は lib の検査（writeLines）でその店だけ conversion_error になる
+  if (notes.length) table.notes = notes.map((line) => clip(line, 2000));
+  if (weekendIgnored) tally.weekendIgnoredItems += 1;
+  return [table];
+}
+
+// 店のどの表にもある注記の行を、表から外して店の notes に回す。{tables, common}。
+// 外すと 2 つの表が同じになる（行の順だけ違った）ときは外さない（表の番号を変えないため）
+function hoistCommonNotes(tables) {
+  const common = (tables[0]?.notes ?? []).filter((line) => tables.every((table) => (table.notes ?? []).includes(line)));
+  if (!common.length) return { tables, common: [] };
+  const stripped = tables.map((table) => {
+    const { notes, ...rest } = table;
+    const left = notes.filter((line) => !common.includes(line));
+    return left.length ? { ...rest, notes: left } : rest;
+  });
+  if (new Set(stripped.map((table) => canonicalJson(table))).size !== stripped.length) return { tables, common: [] };
+  return { tables: stripped, common };
 }
 
 // ---------------------------------------------------------------- 1 店
@@ -617,7 +645,7 @@ export function officialLastDay(text) {
 }
 
 const newTally = () => ({
-  freeUnreadable: [], freeOrphan: 0, freeDuplicate: 0, asakaraUnread: [], ambiguousItems: 0,
+  freeUnreadable: [], freeOrphan: 0, freeDuplicate: 0, asakaraUnread: [], weekendIgnoredItems: 0, studentOnlyPlain: 0,
   ftfd: false, studentOnly: false, notes: [],
 });
 
@@ -745,7 +773,7 @@ export function convertShop(id, shop, { today, ref } = {}) {
         schedule[part] = { base: ref0, periods };
         continue;
       }
-      // 終わりがある、または読み方が 2 つある項目（表の配列。base に置けない）は期間にする
+      // 終わりがある項目は期間にする（表が配列なら base に置けないので同じく期間。今の tablesFor は表を 1 つだけ返す）
       periods.push({
         from: regular.from, to: regular.to, table: ref0, label: regular.label, ...(ref0 === '?' ? { reason: 'period_unknown' } : {}),
       });
@@ -768,9 +796,10 @@ export function convertShop(id, shop, { today, ref } = {}) {
     part.base = mapRef(part.base);
     for (const period of part.periods) period.table = mapRef(period.table);
   }
-  const finalTables = unique.filter((_, n) => used.has(n));
+  const { tables: finalTables, common } = hoistCommonNotes(unique.filter((_, n) => used.has(n)));
   const row = { id, status: 'priced', tables: finalTables, schedule };
-  if (tally.notes.length) row.notes = [...tally.notes]; // 32 件で切らない（上と同じ）
+  const shopNotes = [...common, ...tally.notes.filter((line) => !common.includes(line))];
+  if (shopNotes.length) row.notes = shopNotes; // 32 件で切らない（上と同じ）
   return { row, tally, items: kept.length };
 }
 
@@ -842,7 +871,7 @@ export function convertCotedazur(source, { today = process.env.CONVERT_TODAY || 
   if (!source || typeof source.shops !== 'object' || Array.isArray(source.shops)) throw new TypeError('source.shops がありません');
   const rows = [];
   const report = {
-    today, shops: 0, priced: 0, unknown: {}, periods: 0, tables: 0, items: 0, ambiguousItems: 0,
+    today, shops: 0, priced: 0, unknown: {}, periods: 0, tables: 0, items: 0, weekendIgnoredItems: 0, studentOnlyPlain: 0,
     skipped: { freeUnreadable: 0, freeOrphan: 0, freeDuplicate: 0, asakaraUnread: 0 },
     notRepresented: { ftfdShops: 0, studentOnlyShops: 0, asakaraUnreadShops: 0 },
     unreadableTitles: {}, unreadableAsakara: {}, perShop: {},
@@ -877,7 +906,8 @@ export function convertCotedazur(source, { today = process.env.CONVERT_TODAY || 
     report.items += items;
     report.tables += row.tables.length;
     report.periods += row.schedule.regular.periods.length;
-    report.ambiguousItems += tally.ambiguousItems;
+    report.weekendIgnoredItems += tally.weekendIgnoredItems;
+    report.studentOnlyPlain += tally.studentOnlyPlain;
     report.skipped.freeUnreadable += tally.freeUnreadable.length;
     report.skipped.freeOrphan += tally.freeOrphan;
     report.skipped.freeDuplicate += tally.freeDuplicate;

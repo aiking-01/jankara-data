@@ -12,7 +12,7 @@ import { implausiblePrice } from '../scripts/plausible.mjs';
 import { commonLooks, convertManeki, EXTRACT_VERSION, manekiConverter } from '../scripts/web/maneki.js';
 import { addDays, dayNumber, fromDayNumber, jstDate, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import {
-  calendarNoteTouches, classifyOldNote, convertManekiV3, convertShop, looksAsRead, noticeSpans, oldNoteSentences, pricedOn, readCalendarText,
+  calendarNoteTouches, classifyOldNote, convertManekiV3, convertShop, laterCloseOnly, looksAsRead, noticeSpans, oldNoteSentences, pricedOn, readCalendarText,
   readDateOf,
   readCalendarTokens, readPatternTable,
 } from '../scripts/v3/maneki.mjs';
@@ -443,11 +443,11 @@ test('読まない店: 画像のページ（料金表かもしれない）は un
 });
 
 test('実際の店で、読めない理由を正しく分ける', () => {
+  // 八千代台東口店（「長期お休み期間、…年末年始等料金が異なる場合がございます」）と川口領家店（夜の時間帯の欄の「(週末5:00)」）は
+  // 2026-12-02 から読む（下の「断り書きの言い方違い」「時間帯の欄の閉店が遅い日」の試験）
   const expected = {
-    'mn-yachiyodai-higashiguchi-store': ['period_undatable', /^notice-undated 長期お休み期間/],
     'mn-takamatsu-lion-dori-store': ['period_no_table', /^notice /],
     'mn-sankitadori-2nd-store': ['notice_unclear', /^pattern-note ※時間帯はA,B,Cによって異なる/],
-    'mn-kawaguchi-ryoke-store': ['notice_unclear', /^pattern-row-note 夜 \(週末5:00\)$/],
     'mn-kyodo-nodaidori-store': ['unreadable', /^pattern-room-charge$/],
     'mn-hamura-ekimae-store': ['unreadable', /^pattern-band-overlap$/],
     'mn-nagoya-nakagawa-store': ['unreadable', /^calendar-without-pattern-table$/],
@@ -801,4 +801,180 @@ test('告知を上限（64 件）で黙って切らない（多すぎる店は l
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- 2026-12-02 の実データの店（tests/fixtures/v3/maneki/shops-20261202.json。18 店） ----
+// 1 名様の列・1 名様のページ、パターンの表の閉店が遅い日の文、1 回利用の行、注記・告知の言い方違い。
+// 公式の PDF の金額（文字の座標）と 1 つずつ照らした値を書く
+
+const fixture2 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'maneki', 'shops-20261202.json'), 'utf8'));
+const LOOKS2 = new Set(fixture2.looks);
+const shop2 = (id) => structuredClone(fixture2.shops[id]);
+// 変換と同じく、読んだ日は記録の日（readDateOf）
+const convert2 = (id, shop = shop2(id)) => convertShop(id, shop, {
+  today: fixture2.today, readDate: readDateOf(shop, { updatedAt: fixture2.updated_at, today: fixture2.today }), looks: LOOKS2,
+});
+const D2 = '2026-12-07'; // 月曜
+
+test('1 名様の列: 「会員」「会員(1名様利用)」の表は、会員の列を通常の表、1 名様の列を 1 名様の表にする（巣鴨店。前は same-head で読まなかった）', () => {
+  const row = convert2('mn-sugamo-store');
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  const regular = tableOn(row, D2);
+  assert.deepEqual(regular.customers, ['会員']);
+  assert.deepEqual(rowsText(regular, 0), ['土日祝:sat,sun,hol:380', '月火水木金祝前:mon,tue,wed,thu,fri,pre_hol:280']);
+  assert.deepEqual(rowsText(regular, 1), ['金土日祝祝前:fri,sat,sun,hol,pre_hol:700', '月火水木:mon,tue,wed,thu:590']);
+  const solo = tableOn(row, D2, 'solo');
+  assert.deepEqual(rowsText(solo, 0), ['土日祝:sat,sun,hol:570', '月火水木金祝前:mon,tue,wed,thu,fri,pre_hol:420']);
+  assert.deepEqual(rowsText(solo, 1), ['金土日祝祝前:fri,sat,sun,hol,pre_hol:1050', '月火水木:mon,tue,wed,thu:885']);
+  // 「ドリンクオプション制」は飲み物の条件を決めない
+  assert.deepEqual(row.order_requirements.map((item) => item.code), ['unknown']);
+});
+
+test('1 名様の列: 切れた見出し（「会員」「(1名様利用)」）・「会員(お1人様)」・「一般/おひとり様料金」も読む', () => {
+  const hino = convert2('mn-hino-ekimae-store');
+  assertValid(hino);
+  assert.deepEqual(pricesOf(tableOn(hino, D2), 0), [[450], [350]]);
+  assert.deepEqual(pricesOf(tableOn(hino, D2, 'solo'), 0), [[500], [400]]);
+  assert.deepEqual(pricesOf(tableOn(hino, D2, 'solo'), 1), [[650], [550]]);
+  // 「会員」「会員(お1人様)」の 1 ページ（前は 1 名様のページとみなして only-solo-table）
+  const kawaramachi = convert2('mn-kawaramachi-honten-store');
+  assertValid(kawaramachi);
+  assert.deepEqual(pricesOf(tableOn(kawaramachi, D2), 1), [[600], [340]]);
+  assert.deepEqual(pricesOf(tableOn(kawaramachi, D2, 'solo'), 0), [[540], [180]]);
+  assert.deepEqual(pricesOf(tableOn(kawaramachi, D2, 'solo'), 1), [[800], [340]]);
+  // 「一般/おひとり様料金」は一般と 1 名様の同じ列（1 名様の一般は表に無いので "?"）
+  const itako = convert2('mn-itako-store');
+  assertValid(itako);
+  assert.deepEqual(pricesOf(tableOn(itako, D2), 0), [[220, 330], [143, 214]]);
+  assert.deepEqual(pricesOf(tableOn(itako, D2, 'solo'), 0), [[330, '?'], [214, '?']]);
+});
+
+test('1 名様のページ: 題（ひとりカラオケ料金）や「会員(1名様利用)」の見出しのページは 1 名様の表。時間帯が通常の表と違えば 1 名様は "?"', () => {
+  // 船堀駅前店: 1 名様のページの夜は翌5:00 まで、通常の表は翌8:00 まで。1 名様は "?"。
+  // 1 名様のページの「非会員でご利用の場合は、料金が異なる場合がございます」で一般の列は "?"（会員の金額は出す）
+  const funabori = convert2('mn-funabori-ekimae-store');
+  assertValid(funabori);
+  assert.equal(funabori.schedule.solo.base, '?');
+  assert.deepEqual(funabori.tables[0].bands, [{ from: '08:00', to: '18:00' }, { from: '18:00', to: '32:00' }]);
+  assert.deepEqual(pricesOf(tableOn(funabori, D2), 0), [[240, '?'], [200, '?']]);
+  assert.deepEqual(pricesOf(tableOn(funabori, D2), 1), [[500, '?'], [400, '?']]);
+  // 題が「ひとりカラオケ料金」「ひとりカラオケ」のページは 1 名様の表（前は several-tables）。この 2 店は時間帯の読み方で読まない
+  assert.deepEqual(reasonOf(convert2('mn-utazu-hamakaido-store')), ['unknown', 'unreadable', 'band-overlap']);
+  assert.deepEqual(reasonOf(convert2('mn-asahikawa-kaimonokoendori-store')), ['unknown', 'unreadable', 'band-note']);
+  // 2 つのページのどちらが通常の表か決まらない店・知らない見出し（飲み放込み）の店は、今までどおり読まない
+  assert.deepEqual(reasonOf(convert2('mn-obihiro-ekimae-store')), ['unknown', 'unreadable', 'several-tables']);
+  assert.deepEqual(reasonOf(convert2('mn-shizuoka-honten-store')), ['unknown', 'unreadable', 'same-head']);
+});
+
+test('古い形の注記の言い方違い: 「組数制限」（を が無い）・「(フリータイを除く)」は決まった文。「次のページをご覧ください」は 1 名様の表があるときだけ読む', () => {
+  assert.equal(classifyOldNote('混雑時には、ご利用時間・組数制限させていただく場合がございます。(フリータイムを除く)', 660), null);
+  assert.equal(classifyOldNote('混雑時には、ご利用時間を制限させていただく場合がございます。(フリータイを除く)', 660), null);
+  assert.equal(classifyOldNote('非会員でご利用の場合は、料金が異なる場合がございます', 660), 'non_member');
+  assert.equal(classifyOldNote('お1人様でご利用の場合は、次のページをご覧ください', 660), 'solo_page');
+  assert.equal(classifyOldNote('こちらはお1人様でご利用の場合の料金でございます', 660), 'solo_page');
+  const naha = convert2('mn-naha-kokusaidori-store');
+  assertValid(naha);
+  assert.deepEqual(pricesOf(tableOn(naha, D2), 1), [[495, 715], [396, 616]]);
+  // 1 名様の表が無いのに「次のページをご覧ください」とあれば、1 名様は "?"（通常の表を 1 名様に出さない）
+  const shop = shop2('mn-naha-kokusaidori-store');
+  shop.tables[0].push(['※お1人様でご利用の場合は、次のページをご覧ください。', 62, 816, 300, 824]);
+  const row = convert2('mn-naha-kokusaidori-store', shop);
+  assertValid(row);
+  assert.equal(row.schedule.solo.base, '?');
+});
+
+test('告知の断り書きの言い方違い: 「長期お休み期間、ゴールデンウイーク・お盆期間・年末年始等料金が異なる場合がございます」は決まり文句。飲み放題・まふの値下げは 30 分の料金の話ではない', () => {
+  const today = dayNumber('2026-12-02');
+  for (const text of [
+    '長期お休み期間、ゴールデンウイーク・お盆期間・年末年始等料金が異なる場合がございます。',
+    '長期お休み期間、GW・お盆期間・年末年始等料金が異なる場合がございます',
+    '「まふ」値下げ致しました!ZEROカラも大好評実施中♪',
+  ]) assert.equal(noticeSpans([{ text, reference: null }], today).undated, null, text);
+  // 30 分の料金の語があれば、まふの話でも読まない。値下げの前がプランの名前でなければ読まない。決まり文句でない期間の文も読まない
+  for (const text of ['「まふ」値下げ!室料も値下げしました', '値下げ致しました!', '長期お休み期間・年末年始は特別料金となります']) {
+    assert.notEqual(noticeSpans([{ text, reference: null }], today).undated, null, text);
+  }
+  const tsudanuma = convert2('mn-tsudanuma-kitaguchi-store');
+  assertValid(tsudanuma);
+  assert.deepEqual(pricesOf(tableOn(tsudanuma, D2), 1), [[360, 480], [260, 350]]);
+  assert.equal(convert2('mn-shinkoiwa-ekimae-store').status, 'priced');
+  // 八千代台東口店（2026-11-30 の写し）も同じ断り書き
+  assert.equal(convert('mn-yachiyodai-higashiguchi-store').status, 'priced');
+});
+
+test('パターンの表: 閉店が遅い日だけの注記（どの時刻も 30 分の帯の終わり以後）は読む。金額・受付・除く・早い時刻があれば読まない', () => {
+  const bands = { firstStart: 11 * 60, latestEnd: 26 * 60 };
+  for (const text of [
+    '※金・土のまふは翌5時まで営業',
+    '※週末、26日以降は翌5時まで営業中です。(夜フリータイムは翌4時まで)',
+    '※Bは翌3時まで',
+    '金曜・土曜日、2026年12月27日~2027年1月3日まで翌5:00まで',
+    '※A期間の月~木曜日は営業時間が翌4時までとなります',
+  ]) assert.equal(laterCloseOnly(text, bands), true, text);
+  for (const text of [
+    '※金・土・D期間中の閉店は翌5時となります(12月31日は除く)', // 除く
+    '※土日は昼の通常、FTは午前11時開始、ZEROカラ、小中学生は午前9時開始', // 開始
+    '※金・土は翌5時まで営業(受付は翌4時まで)', // 受付
+    '※AとCの日曜日は1時閉店', // 帯の終わり（翌2:00）より前
+    '※週末は翌5時まで営業、料金は550円', // 金額
+    '※週末は翌5時まで営業、深夜料金', // 料金
+    '※年末は営業時間を変更します', // 時刻が無い・変更
+  ]) assert.equal(laterCloseOnly(text, bands), false, text);
+  // 翌4時は帯の終わり（翌5:00）より前なので読まない（明石大久保店。昼フリータイム・3時間パックの 1 回利用の行は 30 分の行ではないので読み飛ばす）
+  assert.equal(laterCloseOnly('※A期間の月~木曜日は営業時間が翌4時までとなります', { firstStart: 660, latestEnd: 29 * 60 }), false);
+  assert.deepEqual(reasonOf(convert2('mn-akashi-okubo-store')), ['unknown', 'notice_unclear', 'pattern-note ※A期間の月~木曜日は営業時間が翌4時までとなります']);
+  // 千歳烏山店: 1 つ目の文（まふの閉店）は読み、2 つ目の文（昼の通常の開始が変わる）で止まる
+  assert.deepEqual(reasonOf(convert2('mn-chitosekarasuyama-store')), ['unknown', 'notice_unclear', 'pattern-note ※土日は昼の通常、FTは午前11時開始、ZEROカラ、小中学生は午前9時開始']);
+  assert.deepEqual(reasonOf(convert2('mn-hiroshima-yagi-store')), ['unknown', 'notice_unclear', 'pattern-note ※金・土・D期間中の閉店は翌5時となります(12月31日は除く)']);
+});
+
+test('パターンの表: 時間帯の欄の「(週末6:00)」は帯の終わり以後なら読む（帯は表の時刻のまま）。前なら読まない', () => {
+  const moroyama = convert2('mn-moroyama-store');
+  assertValid(moroyama);
+  assert.equal(moroyama.status, 'priced');
+  const b = tableOn(moroyama, '2026-12-21'); // パターンB
+  assert.deepEqual(b.bands, [{ from: '11:00', to: '18:00' }, { from: '18:00', to: '24:00' }]);
+  assert.deepEqual([pricesOf(b, 0), pricesOf(b, 1)], [[[399, '?']], [[599, '?']]]);
+  const c = tableOn(moroyama, '2026-12-25'); // パターンC
+  assert.deepEqual([pricesOf(c, 0), pricesOf(c, 1)], [[[499, '?']], [[699, '?']]]);
+  // 2026-11-30 の写しの川口領家店（夜 18:00～2:00 (週末5:00)）
+  const ryoke = convert('mn-kawaguchi-ryoke-store');
+  assertValid(ryoke);
+  assert.equal(ryoke.status, 'priced');
+  // 帯の終わり（2:00）より前の時刻なら、帯の中の金額が変わるかもしれないので読まない
+  const shop = shopOf('mn-kawaguchi-ryoke-store');
+  for (const token of shop.tables[0]) if (token[0] === '（週末5:00）') token[0] = '（週末1:00）';
+  assert.deepEqual(reasonOf(convert('mn-kawaguchi-ryoke-store', shop)), ['unknown', 'notice_unclear', 'pattern-row-note 夜 (週末1:00)']);
+});
+
+test('パターンの表の注記の言い方違い: 「1名様あたりの室料価格」「非会員の方、1名様でのご利用の場合は…」「一人カラオケ料金は別途」は 1 名様を "?" にして読む', () => {
+  const okayama = convert2('mn-okayama-okuda-store');
+  assertValid(okayama);
+  assert.equal(okayama.status, 'priced');
+  assert.equal(okayama.schedule.solo.base, '?');
+  const a = tableOn(okayama, '2026-12-07'); // パターンA
+  assert.deepEqual([pricesOf(a, 0), pricesOf(a, 1)], [[[132, '?']], [[264, '?']]]);
+  // 宇部店: 「※一人カラオケ料金は別途発生致します。」は読み、次の「ドリンクバーオーダー制(680円)」で止まる
+  assert.deepEqual(reasonOf(convert2('mn-ube-store')), ['unknown', 'notice_unclear', 'pattern-note ドリンクバーオーダー制(680円)となります。']);
+});
+
+test('1 名様のページ: 「お1人様でご利用の場合は、次のページをご覧ください」「こちらはお1人様でご利用の場合の料金」の店は、1 名様のページ（会員(1人カラオケ)・一般(一人カラオケ)）を 1 名様の表にする', () => {
+  const row = convert2('mn-nishitetsuohashi-higashiguchi-store');
+  assertValid(row);
+  assert.equal(row.schedule.solo.base, 1);
+  assert.deepEqual(pricesOf(tableOn(row, D2), 0), [[280, 420], [100, 150]]);
+  assert.deepEqual(pricesOf(tableOn(row, D2, 'solo'), 0), [[300, 420], [100, 150]]);
+  assert.deepEqual(pricesOf(tableOn(row, D2, 'solo'), 1), [[450, 675], [220, 330]]);
+});
+
+test('1 名様の注記は行ごとに並べ直した文でも見る: 文字の描かれる順が逆でも「お1人様でご利用の場合は、料金が異なる場合がございます」の店の 1 名様は "?"', () => {
+  // v2 の soloDiffers は描かれた順につないだ文で探すので、順が逆だと見つけられない（v3 は注記の文で補う）
+  const shop = shop2('mn-tsudanuma-kitaguchi-store');
+  shop.tables = shop.tables.map((raw) => [...raw].reverse());
+  const row = convert2('mn-tsudanuma-kitaguchi-store', shop);
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.equal(row.schedule.solo.base, '?');
+  assert.deepEqual(pricesOf(tableOn(row, D2), 1), [[360, 480], [260, 350]]);
 });

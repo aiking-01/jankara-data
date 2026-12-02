@@ -211,10 +211,52 @@ const SECTION_NAMES = {
   会員: '会員', '会員(お1人様)': '会員', 一般: '一般', 一般様: '一般', '一般(お1人様)': '一般', '1名様': '1人', お1人様料金: '1人', おひとり様料金: '1人', 'おひとり様/一般': '1人一般', 'お一人様/一般': '1人一般',
 };
 
+// ---- v3 の変換だけ（soloColumns）: 1 名様の列と 1 名様のページの見出し ----
+// v2 は「会員(1名様利用)」などを見出しとして読まないので、その列を会員の列と取り違えて same-head になるか、1 名様のページを
+// 通常の表と数えて several-tables になる。v3 は次の見出しを読む（v2 の既定は変えない）。
+// 2 名様以上の会員の列（通常の表の会員）
+const GROUP_MEMBER_V3 = /^会員(?:\(2名様(?:以上)?\))?$/;
+// 1 名様の会員・一般の列（通常の表では 1 名様の列、1 名様のページでは会員・一般の列）
+const SOLO_MEMBER_V3 = /^会員\((?:1名様(?:利用|料金)?|お1人様|お一人様|ひとりカラオケ|1人カラオケ|一人カラオケ)\)$/;
+const SOLO_GENERAL_V3 = /^一般(?:料金)?\((?:1名様(?:利用|料金)?|お1人様|お一人様|ひとりカラオケ|1人カラオケ|一人カラオケ)\)$/;
+// 一般と 1 名様が同じ列（v2 の「おひとり様/一般」と同じ）
+const SOLO_AND_GENERAL_V3 = /^一般\/(?:おひとり様|お一人様|お1人様)料金$/;
+// 1 名様のページの題（最初の時刻より上）
+const SOLO_TITLE_V3 = /^(?:ひとりカラオケ(?:料金)?|一人カラオケ料金|1人カラオケ料金|1名料金|1名様のみでの料金)$/;
+
+// 「会員」「(2名様)」、「会員(お」「一人様)」のように切れた見出しをつなぐ（同じ行で、間が 12 より狭いとき）
+function joinHeads(tokens) {
+  const open = (text) => (text.match(/\(/g) ?? []).length > (text.match(/\)/g) ?? []).length;
+  const sorted = [...tokens].sort((a, b) => a.left - b.left);
+  const out = [];
+  for (const token of sorted) {
+    const before = out.findLast((other) => Math.abs(centerY(other) - centerY(token)) < 4 && token.left - other.right > -2 && token.left - other.right < 12);
+    const joins = before && /^(?:会員|一般)(?:\(.*)?$/.test(before.text) && /\)$/.test(token.text)
+      && (token.text.startsWith('(') ? !open(before.text) : open(before.text));
+    if (joins) {
+      before.text += token.text;
+      before.right = token.right;
+      before.top = Math.min(before.top, token.top);
+      before.bottom = Math.max(before.bottom, token.bottom);
+    } else out.push({ ...token });
+  }
+  return out.sort((a, b) => a.top - b.top || a.left - b.left);
+}
+
+// v3 の見出しの名前。page は 'regular'（通常の表）か 'solo'（1 名様のページ）。読めない見出しは null
+function sectionNameV3(text, page) {
+  if (SOLO_MEMBER_V3.test(text)) return page === 'solo' ? '会員' : '1人';
+  if (SOLO_GENERAL_V3.test(text)) return page === 'solo' ? '一般' : null; // 通常の表の 1 名様の一般の列は読まない
+  if (SECTION_NAMES[text]) return SECTION_NAMES[text];
+  if (GROUP_MEMBER_V3.test(text)) return '会員';
+  if (SOLO_AND_GENERAL_V3.test(text)) return '1人一般';
+  return null;
+}
+
 const dayText = (text) => text.replace(/^平日:/, '').replace(/([金祝前])[昼夜]/g, '$1');
 
 // 1 つの帯を { from, to, sections: { 会員: [{days, price}], ... }, plus: { solo, general } } にする
-function readBand(tokens, label) {
+function readBand(tokens, label, page = null) {
   const pair = bandHeader(tokens, label);
   if (!pair) return { reason: 'no-band-time' };
   const note = bandNote(tokens, pair);
@@ -225,9 +267,12 @@ function readBand(tokens, label) {
   const rowTop = Math.min(...row.map((token) => token.top));
   const between = tokens.filter((token) => token.top >= pair[0].top - 3 && token.bottom <= rowTop + 2 && token.left > label.right);
   const dayHeads = between.filter((token) => parseDays(dayText(token.text)) && !/^(?:1名|非会員)/.test(token.text));
-  const sectionHeads = between.filter((token) => SECTION_HEAD.test(token.text));
+  // page（v3 の soloColumns）があれば v3 の見出しも読む（読めない見出しの列の金額は unknown-section で読まない）
+  const nameOf = (text) => (page ? sectionNameV3(text, page) : SECTION_NAMES[text]);
+  const sectionHeads = between.filter((token) => SECTION_HEAD.test(token.text) || (page && (SOLO_MEMBER_V3.test(token.text)
+    || SOLO_GENERAL_V3.test(token.text) || GROUP_MEMBER_V3.test(token.text) || SOLO_AND_GENERAL_V3.test(token.text))));
   if (!dayHeads.length) return { reason: 'no-day-heads' };
-  if (!sectionHeads.some((token) => SECTION_NAMES[token.text] === '会員')) return { reason: 'no-member-head' };
+  if (!sectionHeads.some((token) => nameOf(token.text) === '会員')) return { reason: 'no-member-head' };
 
   const sections = {};
   const plus = {};
@@ -242,7 +287,8 @@ function readBand(tokens, label) {
     if (Math.abs(centerX(head) - centerX(cell)) > COLUMN_GAP) return { reason: 'price-without-head' };
     const section = nearest(sectionHeads, cell).text;
     if (section.startsWith('非会員')) return { reason: 'price-in-extra-section' };
-    const name = SECTION_NAMES[section];
+    const name = nameOf(section);
+    if (page && !name) return { reason: 'unknown-section' };
     const price = cell.text === CLOSED ? null : yen(cell.text);
     if (price !== null && (price < 1 || price > MAX_SLOT_PRICE)) return { reason: 'price-out-of-range' };
     (sections[name] ??= []).push({ days: dayText(head.text), price, x: centerX(cell) });
@@ -285,17 +331,18 @@ const sameDays = (a, b) => a.map((cell) => norm(cell.days)).join() === b.map((ce
 const textOf = (tokens) => tokens.map((token) => token.text).join('');
 
 // 1 ページの表を時間帯ごとに読む。{ bands, whole } か { reason } を返す
-function readTable(raw) {
+// page は v3 の soloColumns のときだけ 'regular' か 'solo'（v3 の見出しを読む）。null は v2 と同じ
+function readTable(raw, page = null) {
   const visible = readTokens(raw);
   if (!visible) return { reason: 'covered-number' };
-  const tokens = joinNumbers(visible);
+  const tokens = page ? joinHeads(joinNumbers(visible)) : joinNumbers(visible);
   const labels = tokens.filter((token) => token.text === '30分' && token.left < 180);
   if (!labels.length) return { reason: 'no-30min-label' };
   const whole = textOf(visible); // 描かれた順なら文の並びが崩れない
   if (/税[別抜]/.test(whole)) return { reason: 'tax-excluded' };
   const bands = [];
   for (const label of labels) {
-    const band = readBand(tokens, label);
+    const band = readBand(tokens, label, page);
     if (band.reason) return band;
     bands.push(band);
   }
@@ -310,10 +357,16 @@ function readTable(raw) {
 }
 
 // 表の題が 1 人料金か。「お1人様料金」は列の見出しにも使われるので、最初の時間帯より上にあるものだけを題とみなす
-const looksSolo = (raw) => {
+// soloColumns（v3 だけ）: 題（最初の時刻より上）が 1 名様なら 1 名様のページ。題が無ければ、2 名様以上の会員の列（「会員」
+// 「会員(2名様以上)」）があれば通常の表（1 名様の列は '1人' で読む）、1 名様の会員の列だけなら 1 名様のページ
+const looksSolo = (raw, soloColumns = false) => {
   const tokens = readTokens(raw) ?? [];
   const firstTime = Math.min(...tokens.filter((token) => TIME.test(token.text)).map((token) => token.top));
-  return tokens.some((token) => token.text === '会員(お1人様)' || (SOLO_TITLE.test(token.text) && token.top < firstTime));
+  if (!soloColumns) return tokens.some((token) => token.text === '会員(お1人様)' || (SOLO_TITLE.test(token.text) && token.top < firstTime));
+  if (tokens.some((token) => (SOLO_TITLE.test(token.text) || SOLO_TITLE_V3.test(token.text)) && token.top < firstTime)) return true;
+  const heads = joinHeads(tokens).map((token) => token.text);
+  if (heads.some((text) => GROUP_MEMBER_V3.test(text))) return false;
+  return heads.some((text) => SOLO_MEMBER_V3.test(text));
 };
 
 // 1 人料金の表を engine の solo の形にする。時間帯が通常の表と揃わなければ使わない
@@ -588,23 +641,24 @@ export function manekiConverter(shops, options = {}) {
 // 店の記録（update_maneki_prices.py が残したもの）から { regular, solo, flat, minStay } か { reason } を返す。
 // info を渡さなければ告知を確かめられないので読まない。
 // options.explicitDays: true なら、「平日」と名づけた行に公式の列の曜日（祝前・祝を含む）を columnDays で添える（v3 の変換だけ。省略は false で v2 と同じ）
+// options.soloColumns: true なら、「会員(1名様利用)」などの 1 名様の列と 1 名様のページの見出しも読む（v3 の変換だけ。省略は false で v2 と同じ）
 export function convertManeki(tables, info, options = {}) {
   const reason = recordReason(info, options);
   if (reason) return { reason };
-  return convertTables(tables, { explicitDays: options.explicitDays === true });
+  return convertTables(tables, { explicitDays: options.explicitDays === true, soloColumns: options.soloColumns === true });
 }
 
 // PDF のページごとの文字の並びから { regular, solo, flat, minStay } か { reason } を返す
-function convertTables(tables, { explicitDays = false } = {}) {
+function convertTables(tables, { explicitDays = false, soloColumns = false } = {}) {
   const pages = (tables ?? []).filter((raw) => raw?.length);
   if (!pages.length) return { reason: 'no-text' };
   // 1 人料金の表は別のページにある。「会員(お1人様)」の見出しだけの表は、通常の表がなければ 1 人用か判断できない
-  const soloPages = pages.filter(looksSolo);
+  const soloPages = pages.filter((raw) => looksSolo(raw, soloColumns));
   const regularPages = pages.filter((raw) => !soloPages.includes(raw));
   if (!regularPages.length) return { reason: 'only-solo-table' };
   if (regularPages.length > 1) return { reason: 'several-tables' };
   if (soloPages.length > 1) return { reason: 'several-solo-tables' };
-  const main = readTable(regularPages[0]);
+  const main = readTable(regularPages[0], soloColumns ? 'regular' : null);
   if (main.reason) return main;
   const { bands, whole } = main;
 
@@ -655,7 +709,7 @@ function convertTables(tables, { explicitDays = false } = {}) {
   // 別のページの 1 人料金の表があればそれを使う。読めなければ 1 人の料金は不確かなものとして扱う
   let soloTableUnread = false;
   if (soloPages.length) {
-    const table = readTable(soloPages[0]);
+    const table = readTable(soloPages[0], soloColumns ? 'solo' : null);
     const list = table.reason ? null : soloFromTable(table, plans, explicitDays);
     if (list) soloPlans = list;
     else {

@@ -77,6 +77,9 @@ const PLAN_WORD = /フリータイム|パック|プラン|コース|割引|学�
 const DENY_WORD = /休止|中止|停止|対象外|不可|できません|いただけません|出来ません|致しません|いたしません|しません|ございません|行いません|おこないません/;
 // 内容を持たない案内の文（「詳しくは店舗まで直接お問い合わせをお願いいたします」）。strict でも店を外さない
 const HARMLESS = /^(?:詳しくは|詳細は)[^。]*(?:お問い?合わ?せ|ご確認|ご覧)/;
+// 載っている表がいつまでの料金かを書いた文（2026-12-01 の mb-1380「以下の表示料金は12月3日(木)までの料金となります」）。
+// 「表示料金は X までの料金」と表そのものを指す形だけ。「X まで年末年始料金」（期間料金の終わり）には当てない
+const TABLE_UNTIL = /(?:^|\s)(?:(?:以下|下記|上記)の)?表示料金は[^、。\s]{0,24}?(?:まで|迄)の(?:料金|価格)(?:と|に)なります$/;
 const isMoneySentence = (s) => PERIOD_WORDS.test(s) || (PRICE_WORD.test(s) && CHANGE_WORD.test(s));
 const isHoursSentence = (s) => HOURS_WORD.test(s) && /変更|なります|変わ|短縮|延長|休業|のみ|いたします|します|です/.test(s);
 
@@ -153,6 +156,19 @@ export function analyzeNotices(blocks, { today, captured = null, ref = null, str
       if (money) datedMoney.push(sentence);
       for (const window of windows) {
         if (!Array.isArray(window) || window[0] === -Infinity) {
+          // 載っている表が X までの料金だとはっきり書いてある文。X の翌日からは終わりの無い期間 "?"。
+          // X より後に取った表（または取った日が分からない表）は、もう通常の表と言えない（period_no_table）
+          const until = money && Array.isArray(window) && TABLE_UNTIL.test(sentence) ? untilDay(sentence, baseNum) : null;
+          if (until !== null) {
+            const from = until + 1;
+            result.sighted.push({ from: dateOf(from), to: null, price: true });
+            if (capNum === null || capNum > until) fail('period_no_table', sentence);
+            else {
+              periods.push({ from: dateOf(from), to: null, label: cut(sentence, 80) });
+              result.notices.push({ text: cut(sentence, 500), from: dateOf(from), to: null });
+            }
+            continue;
+          }
           // 日付が読めない、または「X まで」だけ（表示中の料金の期限か期間料金の終わりか分からない）
           if (money && (moneyWords || PLAN_WORD.test(sentence) || DENY_WORD.test(sentence))) fail('period_undatable', sentence);
           else if (hours && Array.isArray(window)) {
@@ -260,7 +276,11 @@ export function sightedPeriods(records, { today, blocksOf = (shop) => shop.notic
       if (!known || at < known.at) seenAt.set(key, { from: period.from, to: period.to, at, label: `${period.from}～${period.to ?? ''}` });
     }
   }
-  return [...seenAt.values()].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.at - b.at));
+  // 始まり・見た日時が同じ期間（同じ回に取った 2 店の「11/27～12/17」と「11/27～」）は終わりの早い順（終わりなしは最後）。
+  // 店の並びで順が変わると、borrowPeriods の inside（detail の文）が店の並びで変わるため
+  const end = (p) => p.to ?? '9999-12-31';
+  return [...seenAt.values()].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.at !== b.at ? a.at - b.at
+    : end(a) < end(b) ? -1 : end(a) > end(b) ? 1 : 0));
 }
 
 // ほかの店の告知の期間（sightedPeriods）のうち、この店に当てるもの borrowed と、この店の表をその期間の中で取ったか inside。

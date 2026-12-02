@@ -14,7 +14,8 @@ robots.txt は PDF の置き場所 /wp-content/uploads/ を巡回の対象外と
 ふだんの増え方は 1 日あたり約 81 店（726 店 ÷ 9 日）で、店のページの残り約 130KB と、本文のない 304 が 1 件ずつ。
 
 告知を残すようにする前の記録（版が EXTRACT より古い）は変換が読まない。1 回に BACKFILL 店ずつ、最後に確かめたのが
-古い順に PDF を取り直して埋める（全店を一度に取り直さない）。
+古い順に PDF を取り直して埋める（全店を一度に取り直さない）。パターンごと料金の表のページを料金表として残していない記録
+（料金表の判定を広げる前に取り出したもの。2026-12-02 に 11 店）も同じ割り当てで取り直す（PDF の置き場所は今までと同じ）。
 
 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx）の店は前回の記録を残す（確かめた日時は進まないので、
 14 日たてば publish.py が配らなくなる）。ただし、店のページが変わった（PDF の URL か更新日時が変わった）と分かった後に
@@ -224,9 +225,18 @@ def keep_tokens(runs: list[list]) -> list[list]:
     return [[run[0], round(run[1], 1), round(run[2], 1), round(run[3], 1), round(run[4], 1)] for run in kept]
 
 
+def pattern_page(text: str) -> bool:
+    """パターンごと料金の表のページか（題と「コース名」の見出しがある）。空白を除いた文で見る"""
+    joined = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    return "パターンごと料金" in joined and "コース名" in joined
+
+
 def is_price_table(runs: list[list]) -> bool:
     words = [unicodedata.normalize("NFKC", run[0]) for run in runs]
-    return "30分" in words and any("会員" in word for word in words)
+    if "30分" in words and any("会員" in word for word in words):
+        return True
+    # パターンごと料金の表（v3 の変換が読む）。「30分ごと」が 1 つの文字で「30分」が無い表や、「会員」の語が無い表もある
+    return pattern_page("".join(words))
 
 
 def page_stats(page) -> dict:
@@ -551,12 +561,21 @@ def accept(previous: dict[str, dict], shops: dict[str, dict]) -> bool:
     return readable(previous) - lost >= readable(previous) * MIN_RATIO
 
 
+def pattern_not_kept(shop: dict) -> bool:
+    """今の版の記録で、パターンごと料金の表のページを料金表として残していない（料金表の判定を広げる前に取り出した）。
+    取り直せばそのページは料金表になり（is_price_table と同じ pattern_page で見る）、次の回からは選ばない"""
+    return shop.get("extract") == EXTRACT and any(
+        isinstance(notice, dict) and not notice.get("table") and pattern_page(str(notice.get("text", "")))
+        for notice in shop.get("notices") or [])
+
+
 def backfill(pages: dict[str, str], shops: dict[str, dict], state: dict) -> set[str]:
-    """古い版の記録のうち BACKFILL 店。告知を埋めるため PDF ごと取り直す。
+    """古い版の記録と、パターンごと料金の表を残していない記録のうち BACKFILL 店。PDF ごと取り直す。
 
     料金表の文字がある店（埋めれば配れる店）を先に、その中で最後に確かめたのが古い順に選ぶ。
     """
-    old = [shop_id for shop_id in pages if shop_id in shops and shops[shop_id].get("extract") != EXTRACT]
+    old = [shop_id for shop_id in pages if shop_id in shops
+           and (shops[shop_id].get("extract") != EXTRACT or pattern_not_kept(shops[shop_id]))]
     old.sort(key=lambda shop_id: (not shops[shop_id].get("tables"), seen.last_seen(state, SOURCE, shop_id, shops[shop_id])))
     return set(old[:BACKFILL])
 

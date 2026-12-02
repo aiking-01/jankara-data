@@ -231,7 +231,9 @@ def parse_period_tabs(soup, today: date) -> list[dict] | None:
         if content is None or "PriceTab-content" not in (content.get("class") or []):
             raise PageError(f"料金の期間タブの中身がありません: {button.get_text(' ', strip=True)!r}")
         period = parse_period_label(button.get_text(" ", strip=True), today)
-        period["regular"] = [parse_table(t) for t in content.select("table.price_table")]
+        # スーパージャンカラの表（div.sjkprice）もタブの中にある。タブの外と同じく <table> の後に並べる
+        period["regular"] = ([parse_table(t) for t in content.select("table.price_table")]
+                             + [parse_sjk_table(s) for s in content.select("div.sjkprice")])
         period["solo"] = []
         periods.append(period)
     solo_buttons = soup.select(".HitokaraPriceTabs .HitokaraPriceTab")
@@ -364,7 +366,8 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
             continue  # 期間タブの中の表は periods に入れた。今日の期間の表を下で regular / solo にする
         target = solo if table.find_parent(id="price-special") else regular
         target.append(parse_table(table))
-    regular.extend(parse_sjk_table(section) for section in soup.select("div.sjkprice"))
+    regular.extend(parse_sjk_table(section) for section in soup.select("div.sjkprice")
+                   if periods is None or not section.find_parent(class_=PERIOD_CONTENT_CLASSES))
     unperiod = None
     if periods is not None:
         current = current_period(periods, today)

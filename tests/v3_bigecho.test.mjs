@@ -207,10 +207,17 @@ test('告知の日付を読めない店（「年末年始料金期間」だけ�
   assert.deepEqual([r.status, r.reason], ['unknown', 'period_undatable']);
 });
 
-test('日付の付いた表（年末料金の表）しか無く期間の中で取った店は period_no_table。日付つきの表を通常の表に使わない', () => {
-  for (const id of ['be-0489', 'be-0602', 'be-1007', 'be-0764', 'be-0810']) {
+test('日付の付いた表（年末料金の表）しか無く期間の中で取った店で、表の日付を読み切れない店は period_no_table。日付つきの表を通常の表に使わない', () => {
+  // be-0489 は表の日が重なる、be-0602 は表の曜日がその日に合わない、be-1007 は 1 つの表に日付の形が混ざる、
+  // be-0810 は注記に日付がある（どの日の表か決められない）
+  for (const id of ['be-0489', 'be-0602', 'be-1007', 'be-0810']) {
     assert.deepEqual([row(id).status, row(id).reason], ['unknown', 'period_no_table'], id);
   }
+  // be-0764 は「★30分室料料金★(11/27~12/3迄)」の表だけ。その 7 日だけ表を当て、通常の表（base）は "?"、残りの告知の期間も "?"
+  const r = row('be-0764');
+  assert.equal(r.status, 'priced');
+  assert.equal(r.schedule.regular.base, '?');
+  assert.deepEqual(periodsOf(r), [['2026-11-27', '2026-12-03', 0], ['2026-12-04', '2027-01-11', '?']]);
 });
 
 test('表が無い・読めない店は、v2 と同じ理由で unknown（unreadable）。営業時間が読めれば hours は残す', () => {
@@ -367,8 +374,12 @@ test('v2 の読みで金額がある行は、祝日・祝前日でない日は v
 test('入力の日ごとに金額を出せる店（見本の店）', () => {
   const priced = [...rows.values()].filter((r) => r.status === 'priced');
   const count = (date, options) => priced.filter((r) => V.quotable(r, date, options).ok).length;
-  // 11/30: 期間が始まっていない店だけ。12/15 は年末年始の期間の店が外れる。1/10 は 1/11 までの期間の店が外れる
-  assert.equal(count('2026-11-30'), priced.length - priced.filter((r) => r.schedule.regular.periods.some((p) => p.from <= '2026-11-30' && (p.to === null || p.to >= '2026-11-30'))).length);
+  // 11/30: 期間が始まっていない店（通常の表がある店）と、11/30 に日付つきの表がある店（be-0764）。12/15 は年末年始の期間の
+  // 店が外れる。1/10 は 1/11 までの期間の店が外れる
+  const on1130 = (r) => r.schedule.regular.periods.find((p) => p.from <= '2026-11-30' && (p.to === null || p.to >= '2026-11-30'));
+  assert.equal(count('2026-11-30'), priced.filter((r) => (on1130(r) ? Number.isInteger(on1130(r).table) : r.schedule.regular.base !== '?')).length);
+  assert.ok(V.quotable(row('be-0764'), '2026-11-30').ok);
+  assert.equal(V.quotable(row('be-0764'), '2026-12-04').ok, false);
   assert.ok(count('2026-12-15') < count('2026-11-30'));
   assert.ok(count('2027-01-10') > count('2026-12-15'));
   assert.equal(count('2026-12-15', { people1: true }), count('2026-12-15'));
@@ -404,7 +415,7 @@ test('コマンド: 元データから build の本体を書き、lib の検査�
     const text = execFileSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'bigecho.mjs'), '--today', TODAY,
       '--source', fileURLToPath(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url)), '--out', out], { encoding: 'utf8' });
     assert.match(text, /bigecho v3: 48 店/);
-    assert.match(text, /"priced":31/);
+    assert.match(text, /"priced":32/);
     // コマンドは strict でない writeLines で書く。検査に通らない店を conversion_error に置き換えていない（置き換えで黙って通さない）
     assert.doesNotMatch(text, /conversion_error/);
     const check = execFileSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'lib.mjs'), 'check', out], { encoding: 'utf8' });
@@ -684,6 +695,15 @@ const fetchedInside = (shop, day, ref = day) => {
   const { periods } = V.arrangeAnnouncements(V.collectAnnouncements(shop, ref).items, ref);
   return periods.some((p) => p.from <= day && day <= p.to);
 };
+// 取った日 day の前日より後に、日付つきの 30 分表の日があるか（convertShop の日付つきの表の使い方と同じ求め方）
+const datedCurrent = (shop, day) => {
+  try {
+    const dated = V.readDatedTables(shop, day, Current.parseWeekHours(shop.hours));
+    return Boolean(dated?.days && [...dated.days.keys()].some((n) => n >= day - 1));
+  } catch {
+    return false;
+  }
+};
 // checked_at だけを days 日進めて、行が変わった店のうち、取った日が期間に入った・出たことで説明できないもの
 function unexplainedShifts(source, days, options) {
   const bad = [];
@@ -697,8 +717,15 @@ function unexplainedShifts(source, days, options) {
     // （元の取った日で読んだ期間でも、取り直した日で読んだ期間でも、入った・出たなら説明がつく。時制のある告知の日付を
     // 過ぎてから取った表は period_undatable になる）
     const [day0, day1] = [shop, moved].map((s) => L.dayNumber(L.jstDate(s.checked_at)));
+    // 期間の中で取った店は、通常の表を "?"（base_unknown）にして日付つきの表の日だけを出すか、period_no_table にする
+    const baseless = (r) => r.reason === 'period_no_table' || r.reason === 'period_undatable' || r.schedule?.regular?.base === '?';
     const crossed = (fetchedInside(shop, day0) !== fetchedInside(shop, day1, day0) || fetchedInside(shop, day0) !== fetchedInside(moved, day1))
-      && [before.reason, after.reason].some((reason) => reason === 'period_no_table' || reason === 'period_undatable');
+      && [before, after].some(baseless);
+    // 通常の表の無い店は、取った日の前日より後に日付つきの表の日が無くなったら period_no_table（コート・ダジュールと同じ）
+    // 表が日付つきの表だけの店（be-1197: 表はどれも 11/27〜12/5）は、日付がすべて過ぎると使える表が無くなる（unreadable・no-slot-table）
+    const noTable = (r) => r.reason === 'period_no_table' || (r.reason === 'unreadable' && r.detail === 'no-slot-table');
+    const datedEnded = datedCurrent(shop, day0) !== datedCurrent(moved, day1) && [before, after].some(noTable);
+    if (datedEnded) continue;
     if (!crossed) bad.push(`${id} +${days}日: ${before.status}/${before.reason ?? ''} -> ${after.status}/${after.reason ?? ''}`);
   }
   return bad;
@@ -712,4 +739,119 @@ test('実データ: ビッグエコーの全店で checked_at だけを 1・3・
   const source = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8'));
   const precedence = V.commonPrecedence('bigecho', { today: TODAY });
   for (const days of [1, 3, 7]) assert.deepEqual(unexplainedShifts(source.shops, days, { today: TODAY, precedence }), [], `+${days}日`);
+});
+
+// ---- 日付つきの 30 分表（「12/1~3・7~10」の列、「【11/27~12/3迄】」の見出し）を、その日の期間の表にする（SPEC 7 の表の
+// 「日付つきの表→その日の期間」）。実データ（2026-11-29〜12-01 に取った店）の写し ----
+
+const DATED = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/dated_tables_20261201.json', import.meta.url), 'utf8')).shops;
+const datedRow = (id, today = TODAY) => V.convertShop(id, DATED[id], { today, precedence: PREC });
+const WEEK_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+// date の 30 分の金額の一覧（from に始まる時間帯、customer の列）。その日の期間の表、無ければ base。表が "?" なら "?"
+function slotPrices(r, date, from, customer = '会員') {
+  const period = r.schedule.regular.periods.find((p) => p.from <= date && (p.to === null || date <= p.to));
+  const index = period ? period.table : r.schedule.regular.base;
+  if (!Number.isInteger(index)) return index;
+  const table = r.tables[index];
+  const band = table.bands.findIndex((b) => b.from === from);
+  const day = WEEK_KEYS[new Date(`${date}T00:00:00Z`).getUTCDay()];
+  const column = table.customers.indexOf(customer);
+  return [...new Set(table.plans.filter((p) => p.kind === 'unit' && p.band === band)
+    .flatMap((p) => p.rows.filter((x) => x.days.includes(day)).map((x) => x.prices[column])))];
+}
+
+test('日付つきの表: 日付の並び（日だけの続き・月をまたぐ範囲・年つき）を読む。「迄」の 1 日・崩れた範囲・無い日は印を付ける', () => {
+  const ref = L.dayNumber('2026-12-01');
+  const days = (text) => [...V.datesOfLists(V.dateLists(text).lists, ref)].sort((a, b) => a - b).map((n) => L.fromDayNumber(n));
+  assert.deepEqual(days('12/1~3・7~10'), ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10']);
+  assert.deepEqual(days('12/31~1/3'), ['2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03']);
+  assert.deepEqual(days('11/30・12/1~3・1/5~7'), ['2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2027-01-05', '2027-01-06', '2027-01-07']);
+  assert.deepEqual(days('12月5日・6日'), ['2026-12-05', '2026-12-06']);
+  assert.deepEqual(days('2027年1/1~1/3'), ['2027-01-01', '2027-01-02', '2027-01-03']);
+  // 「11/30-~12/3」（be-0725）は範囲を読み切れていない。11/30 と 12/3 の 2 日だけにしない
+  assert.equal(V.dateLists('11/30-~12/3').broken, true);
+  // 「12/3迄」は始まりが分からない
+  assert.equal(V.dateLists('12/3迄').until, true);
+  assert.equal(V.datesOfLists(V.dateLists('12/32').lists, ref), null);
+});
+
+test('日付つきの表: 通常の表の無い店（期間の中で取った be-0920）は、列の日付の日だけ公式の金額。base と書かれていない日は "?"', () => {
+  const r = datedRow('be-0920');
+  assert.equal(r.status, 'priced');
+  assert.equal(r.schedule.regular.base, '?', '期間の中で取った表を通常の表にしない');
+  // 公式: 昼(OPEN~19:00) 12/1~3・7~10 250円、12/4・11・14~18・21~22・31 300円、12/5・6 370円、12/12・13・19・20・23~30 500円
+  //       夜(19:00~CLOSE) 12/1~3・7~10 630円、12/4~6・13~17・21~24・31 700円、12/11・12・18・19・25~30 850円（会員）
+  for (const [date, noon, night] of [['2026-12-01', 250, 630], ['2026-12-04', 300, 700], ['2026-12-05', 370, 700],
+    ['2026-12-11', 300, 850], ['2026-12-12', 500, 850], ['2026-12-24', 500, 700], ['2026-12-31', 300, 700]]) {
+    assert.deepEqual([slotPrices(r, date, 'OPEN'), slotPrices(r, date, '19:00')], [[noon], [night]], date);
+  }
+  // 12/20 は夜の列のどこにも無い（公式の書き漏れ）。昼の金額で夜を埋めない
+  assert.deepEqual(slotPrices(r, '2026-12-20', 'OPEN'), [500]);
+  assert.deepEqual(slotPrices(r, '2026-12-20', '19:00'), []);
+  // 表の日付の外（1 月）は "?"
+  assert.equal(slotPrices(r, '2027-01-05', 'OPEN'), '?');
+  assert.ok(r.schedule.regular.periods.filter((p) => p.table !== '?').every((p) => p.label === '公式の日付つきの料金表'));
+});
+
+test('日付つきの表: 期間の前に取った店（be-1193）は、通常の表を残し、期間の日は日付つきの表。どの表にも無い 1/10 は "?"', () => {
+  const r = datedRow('be-1193');
+  assert.equal(r.status, 'priced');
+  assert.equal(r.schedule.regular.base, 0);
+  // 公式: 11/30・12/1~3・7~10・1/5~7 は 8:00~18:00 200円・18:00~翌8:00 450円、12/5・12・19・25~30・1/2~4・9 は 350円・500円、
+  //       12/6・13・20~24・31~1/1・1/11 は 250円・475円
+  for (const [date, day, night] of [['2026-11-30', 200, 450], ['2026-12-05', 350, 500], ['2026-12-24', 250, 475], ['2027-01-09', 350, 500]]) {
+    assert.deepEqual([slotPrices(r, date, '08:00'), slotPrices(r, date, '18:00')], [[day], [night]], date);
+  }
+  assert.deepEqual(periodsOf(r).find(([from]) => from === '2027-01-10'), ['2027-01-10', '2027-01-10', '?']);
+  // 期間の外（11/29 以前）は通常の表
+  assert.equal(periodsOf(r)[0][0], '2026-11-30');
+});
+
+test('日付つきの表: 日付を読み切れない表は使わず、通常の表の無い店は period_no_table（金額を推測しない）', () => {
+  const week = (id) => Current.parseWeekHours(DATED[id].hours);
+  const reasonOf = (id) => V.readDatedTables(DATED[id], L.dayNumber(L.jstDate(DATED[id].checked_at)), week(id))?.reason;
+  // be-0725「11/30-~12/3」: 範囲が崩れている。be-0827: 時間帯の欄（12/11~12/12）と列（12/12~12/13）の日付が食い違う。
+  // be-0664: 「月~金」の列に土曜の日が入る。be-1467「11/30迄」: 始まりが分からない
+  assert.deepEqual(['be-0725', 'be-0827', 'be-0664', 'be-1467'].map(reasonOf),
+    ['broken-range', 'time-column-dates', 'weekday:2026-11-24', 'until']);
+  for (const id of ['be-0725', 'be-0827', 'be-0664', 'be-1467']) {
+    assert.deepEqual([datedRow(id).status, datedRow(id).reason], ['unknown', 'period_no_table'], id);
+  }
+});
+
+test('日付つきの表: 変換する日（--today）を変えても行は同じ。年は公式を読んだ日で決める', () => {
+  for (const id of Object.keys(DATED)) {
+    const base = datedRow(id, '2026-11-30');
+    for (const today of ['2026-12-15', '2027-01-20', '2027-06-01']) assert.deepEqual(datedRow(id, today), base, `${id} ${today}`);
+  }
+});
+
+test('告知の「2026年12/1~2027年1/3」（年つきの M/D の範囲）は 1 つの期間。12/1 と 1/3 の 2 日だけにして間の日に通常の金額を出さない', () => {
+  assert.equal(V.yearSlashDates('2026年12/1~2027年1/3'), '2026年12月1日~2027年1月3日');
+  for (const notice of ['2026年12/1~2027年1/3は年末年始料金となります', '12/1~2027年1/3は年末年始料金となります']) {
+    assert.deepEqual(periodsOf(convert(withNotice(notice, '2026-11-25'))), [['2026-12-01', '2027-01-03', '?']], notice);
+  }
+  // be-1014 の告知（「2026年12/1㈫～2027年1/3㈰の期間につきまして、年末年始期間料金…」）は、取った日が 1 日進んでも同じ
+  const shop = DATED['be-1014'];
+  const later = V.convertShop('be-1014', { ...shop, checked_at: shop.checked_at + 86400 }, { today: TODAY, precedence: PREC });
+  assert.deepEqual(later, datedRow('be-1014'));
+  assert.ok(datedRow('be-1014').notices.some((n) => n.from === '2026-12-01' && n.to === '2027-01-03'));
+});
+
+test('告知の「12/1(火)から1/3(日)まで冬季料金とさせて頂きます」（「変更」の語の無い、日付のある特別な時期の料金の文）も期間 "?"。通常の金額を出さない', () => {
+  const SEASON = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/season_notice_20261130.json', import.meta.url), 'utf8')).shops;
+  // 実データ: be-0631「12/1(火)から1/3(日)まで冬季料金とさせて頂きます」、be-0786「12月1日~1月3日期間は冬季料金とさせていただきます」。
+  // どちらも 11/30（期間の前）に取ったので、通常の表は残し、12/1〜1/3 は "?"
+  for (const id of ['be-0631', 'be-0786']) {
+    const r = V.convertShop(id, SEASON[id], { today: TODAY, precedence: PREC });
+    assert.equal(r.status, 'priced', id);
+    assert.equal(r.schedule.regular.base, 0, id);
+    assert.deepEqual(periodsOf(r), [['2026-12-01', '2027-01-03', '?']], id);
+    assert.equal(V.quotable(r, '2026-12-15').reason, 'period_unknown', id);
+    assert.ok(V.quotable(r, '2026-11-30').ok, id);
+  }
+  // 季節の語があっても料金の文でないもの（「・1/1(元日)9:00~5:00」の営業時間、「年末感謝祭も開始」）は期間にしない
+  for (const notice of ['年末年始の営業時間\n・1/1(元日)9:00~5:00', '12月1日より年末感謝祭も開始♪先着2000名様にお得な抽選会実施!!']) {
+    assert.deepEqual(periodsOf(convert(withNotice(notice, '2026-11-25'))), [], notice);
+  }
 });
