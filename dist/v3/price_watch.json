@@ -4,11 +4,11 @@
   "bigecho": {
    "good": {
     "day": "2026-12-02",
-    "priced": 87,
+    "priced": 102,
     "unknown": {
      "period_no_table": 289,
-     "period_undatable": 14,
-     "unreadable": 42
+     "period_undatable": 16,
+     "unreadable": 23
     }
    }
   },
@@ -22,48 +22,54 @@
    }
   },
   "jankara": {
-   "collapse": {
-    "cause": "period",
-    "last": "2026-12-02",
-    "runs": 1,
-    "since": "2026-12-02"
+   "good": {
+    "day": "2026-12-02",
+    "priced": 140,
+    "unknown": {
+     "period_undatable": 71
+    }
    }
   },
   "joyjoy": {
-   "collapse": {
-    "cause": "broken",
-    "last": "2026-12-02",
-    "runs": 1,
-    "since": "2026-12-02"
+   "good": {
+    "day": "2026-12-02",
+    "priced": 0,
+    "unknown": {
+     "closed": 2,
+     "price_hint_only": 104,
+     "unreadable": 1
+    }
    }
   },
   "joysound": {
-   "collapse": {
-    "cause": "broken",
-    "last": "2026-12-02",
-    "runs": 1,
-    "since": "2026-12-02"
+   "good": {
+    "day": "2026-12-02",
+    "priced": 0,
+    "unknown": {
+     "contact_only": 46,
+     "period_no_table": 15
+    }
    }
   },
   "kan": {
    "good": {
     "day": "2026-12-02",
-    "priced": 146,
+    "priced": 172,
     "unknown": {
-     "unreadable": 49
+     "unreadable": 23
     }
    }
   },
   "maneki": {
    "good": {
     "day": "2026-12-02",
-    "priced": 278,
+    "priced": 290,
     "unknown": {
      "not_collected": 1,
-     "notice_unclear": 43,
+     "notice_unclear": 57,
      "period_no_table": 1,
-     "period_undatable": 11,
-     "unreadable": 394
+     "period_undatable": 8,
+     "unreadable": 371
     }
    }
   },
@@ -73,20 +79,19 @@
     "priced": 1,
     "unknown": {
      "notice_unclear": 1,
-     "period_no_table": 6,
-     "period_undatable": 2,
-     "unreadable": 1
+     "period_no_table": 7,
+     "unreadable": 2
     }
    }
   },
   "utahiro": {
    "good": {
     "day": "2026-12-02",
-    "priced": 29,
+    "priced": 32,
     "unknown": {
-     "not_collected": 14,
-     "period_no_table": 18,
-     "period_undatable": 1,
+     "not_collected": 4,
+     "period_no_table": 24,
+     "period_undatable": 2,
      "unreadable": 6
     }
    }
