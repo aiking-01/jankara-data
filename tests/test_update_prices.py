@@ -76,6 +76,22 @@ class Validate(unittest.TestCase):
         old = {i: shop(i) for i in range(1, 101)}
         u.validate({i: shop(i) for i in range(1, 98)}, old)
 
+    def test_accepts_records_that_stop_repeating_the_period_tabs(self):
+        # 2026-12-01 の定期実行: 前回の記録は期間タブの表が 3 重、直した読み取りは 1 つ。71 店を読んだだけで
+        # 「料金の件数が異常です (56489 → 46271)」となり、ジャンカラの保存が毎回止まっていた
+        def tripled(number):
+            record = shop(number)
+            record["regular"] = record["regular"] * 3
+            return record
+        old = {i: tripled(i) for i in range(1, 101)}
+        new = {i: (shop(i) if i <= 33 else tripled(i)) for i in range(1, 101)}
+        u.validate(new, old)  # 例外にならない
+        self.assertEqual(u.count_prices(tripled(1)), u.count_prices(shop(1)))
+        # 本当に料金が消えた記録は、3 重の記録と比べても止める
+        lost = {i: (shop(i, price=None) if i <= 50 else tripled(i)) for i in range(1, 101)}
+        with self.assertRaises(ValueError):
+            u.validate(lost, old)
+
     def test_rejects_non_shop_page(self):
         with self.assertRaises(u.PageError):
             u.parse_page(1, "<html><title>メンテナンス中</title></html>")

@@ -478,10 +478,23 @@ def now_epoch() -> int:
     return int(time.time())
 
 
+def unrepeated(tables: list) -> list:
+    """同じ表の並びが k 回繰り返されていれば 1 回分にする。
+
+    2026-11-27〜11-30 の取得は、期間タブ（「12/3まで」「12/4〜12/17」…）の表をすべて並べ、全店で 3 重になっていた。
+    直した読み取り（今日を含む期間の表だけ）と件数を比べるとき、繰り返しの分を「料金が大量に消えた」とみなさない。
+    """
+    n = len(tables)
+    for size in range(1, n // 2 + 1):
+        if n % size == 0 and all(tables[i:i + size] == tables[:size] for i in range(size, n, size)):
+            return tables[:size]
+    return tables
+
+
 def count_prices(shop: dict) -> int:
     return sum(
         1
-        for table in shop["regular"] + shop["solo"]
+        for table in unrepeated(shop["regular"]) + unrepeated(shop["solo"])
         for plan in table["plans"]
         for day in plan["days"]
         for price in day["prices"].values()
