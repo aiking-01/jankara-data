@@ -1568,10 +1568,24 @@ def _v3_chains_in_source(root: Path) -> set | None:
     return {shop.get("chain") for shop in shops if isinstance(shop, dict) and isinstance(shop.get("chain"), str)}
 
 
-def _v3_price_alerts(name: str, rows: list, v2_count) -> list[str]:
+def _v3_never_priced(rows: list, good_priced) -> bool:
+    """もともと金額を配っていない名前（JOYJOY＝公式が最低料金の目安だけ、JOYSOUND 直営＝店に問い合わせ）か。
+
+    金額のある店が 0 で、最後に正常だった公開（状態のファイルの good）にも金額のある店が無く、金額の無い店のほとんどが
+    決まった理由（V3_EXPECTED_UNKNOWN）のとき。崩れではないので知らせない（2026-12-02 の最初の公開で、この 2 つが
+    毎回 ::error:: になり、実行が毎回「失敗」と表示された）。金額のある店が 1 店でもあった名前は、今までどおり崩れとして知らせる。"""
+    if _v3_int(good_priced) or any(row.get("status") == "priced" for row in rows):
+        return False
+    odd = sum(1 for row in rows if not (row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN))
+    return odd <= len(rows) // 20
+
+
+def _v3_price_alerts(name: str, rows: list, v2_count, good_priced=None) -> list[str]:
     """チェーン全体が金額なしに崩れた・v2 の公開より大きく少ない（M1SILENT-01）。前日の公開とは比べない。
     知らせるだけ（前回の項目は残さない。SPEC 2.4 の P2）。原因の文は呼ぶ側が _v3_collapse_cause で足す。"""
     if not rows:
+        return []
+    if _v3_never_priced(rows, good_priced):
         return []
     priced = sum(1 for row in rows if row.get("status") == "priced")
     # data-3: 決まった理由の店を使える店に数えるのは、その名前に金額のある店が 1 店以上あるときだけ（0 なら崩れ。
@@ -2063,7 +2077,8 @@ def run_v3_validation(reference: str, today: date, *, repair: bool = False, root
         if priced is not None and name not in report.held:
             # 金額なしへの崩れ（P2）。知らせるだけで、前回の項目は残さない（不明の店は不明のまま配る）。
             # 文の「主な理由」は _v3_collapse_cause（期間・告知か壊れか）。最初の公開で必須の名前に金額のある店が 0 なら止める
-            messages = _v3_price_alerts(name, body.rows, v2_counts.get(name))
+            watched = _v3_watch_good(watch_old.get(name))
+            messages = _v3_price_alerts(name, body.rows, v2_counts.get(name), watched["priced"] if watched else None)
             first_required = name in v3format.REQUIRED_NAMES and name not in prev_files
             if first_required and priced == 0:
                 text = messages[0] if messages else (f"v3/{name}: 金額のある店がありません（{body.count} 店すべて不明）")

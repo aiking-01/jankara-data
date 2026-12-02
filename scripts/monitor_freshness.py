@@ -196,6 +196,10 @@ def _v3_price_issue(name: str, header: dict, lines: list[bytes], v2_count, good:
     usable = priced + (sum(1 for row in rows if row.get("status") == "unknown"
                            and row.get("reason") in V3_EXPECTED_UNKNOWN) if priced else 0)
     if usable == 0:
+        # もともと金額を配っていない名前（JOYJOY・JOYSOUND 直営）は崩れではない（validate_data.py の _v3_never_priced と同じ）
+        odd = sum(1 for row in rows if not (row.get("status") == "unknown" and row.get("reason") in V3_EXPECTED_UNKNOWN))
+        if not (good and good["priced"]) and odd <= len(rows) // 20:
+            return None
         return f"v3/{name}: 金額のある店がありません（{len(rows)} 店すべて不明）"
     ratio, least = V3_PRICED_FLOOR
     if _int(v2_count) and v2_count >= least and usable < v2_count * ratio:

@@ -467,7 +467,20 @@ class ValidateV3Tests(unittest.TestCase):
         expected = [{"status": "unknown", "reason": reason} for reason in
                     ("period_no_table", "contact_only", "price_hint_only", "closed", "tax_excluded")]
         self.assertEqual(v._v3_price_alerts("x", [{"status": "priced"}] + expected, 5), [])
-        self.assertTrue(v._v3_price_alerts("x", expected, 5)[0].startswith("v3/x: 金額のある店がありません（5 店すべて不明"))
+        # 金額のある店があったことのある名前（状態の good）が、決まった理由の店だけになったら崩れ
+        self.assertTrue(v._v3_price_alerts("x", expected, 5, 3)[0].startswith("v3/x: 金額のある店がありません（5 店すべて不明"))
+        # もともと金額を配っていない名前（JOYJOY＝目安だけ、JOYSOUND 直営＝問い合わせ）は崩れではない。
+        # 2026-12-02 の最初の公開で、この 2 つが毎回 ::error:: になり、実行が毎回「失敗」と表示された
+        self.assertEqual(v._v3_price_alerts("x", expected, 5), [])
+        hint = [{"status": "unknown", "reason": "price_hint_only"}] * 104 + [{"status": "unknown", "reason": "closed"}] * 2
+        self.assertEqual(v._v3_price_alerts("joyjoy", hint + [{"status": "unknown", "reason": "unreadable"}], 93), [])
+        contact = [{"status": "unknown", "reason": "contact_only"}] * 46 + [{"status": "unknown", "reason": "period_no_table"}] * 15
+        self.assertEqual(v._v3_price_alerts("joysound", contact, None), [])
+        # 読めない店が多い（決まった理由でない店が 5% を超える）なら、金額を配ったことが無くても知らせる
+        self.assertTrue(v._v3_price_alerts("x", hint + [{"status": "unknown", "reason": "unreadable"}] * 9, None))
+        self.assertTrue(v._v3_never_priced(hint, None))
+        self.assertFalse(v._v3_never_priced(hint, 10))
+        self.assertFalse(v._v3_never_priced(hint + [{"status": "priced"}], None))
         self.assertTrue(v._v3_price_alerts("x", expected * 40 + [{"status": "unknown", "reason": "unreadable"}] * 30, 126))
         self.assertTrue(v._v3_price_alerts("x", [{"status": "unknown", "reason": "conversion_error"}] * 2, None))
         self.assertEqual(v._v3_price_alerts("x", [], None), [])
