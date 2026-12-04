@@ -1065,6 +1065,12 @@ test('G2-conv-02: 表全体が会員の料金だと書いた店は、会員が�
   ]) assert.deepEqual(classes(note), ['学生', 'シニア'], note);
   // シニアは会員・非会員で同じと書いた店は、シニアを残す
   assert.deepEqual(classes('□上記はすべて会員様料金となります・シニア料金は会員、非会員同一料金です'), ['学生']);
+  assert.deepEqual(classes('□上記はすべて会員様料金となります・シニア料金は一般・会員とも同じです'), ['学生']);
+  // r7 G2-conv-02: 会員と非会員を比べていない「同じ」は、会員かどうかの話ではない。会員の金額をシニアに確定で残さない
+  for (const same of ['シニア料金は学生料金と同じです', 'シニア料金は全日同じです', 'シニア料金は平日・休日同一料金です']) {
+    assert.deepEqual(classes(`※上記はすべて会員様料金となります※${same}`), ['学生', 'シニア'], same);
+    assert.deepEqual(classes(`※学割・シニア料金は会員様料金です※${same}`).includes('シニア'), true, same);
+  }
   // 表全体のことでない文は今までどおり（学生だけを決める studentRule）
   assert.deepEqual(classes('・上記の学割・ひとり料金は会員価格です・シニア料金は会員、非会員同一料金です'), []);
   assert.deepEqual(classes('※学割は会員料金となります'), []);

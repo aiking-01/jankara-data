@@ -301,6 +301,8 @@ class Pages20261202Test(unittest.TestCase):
         u.stamp(shop, None, 1796185081)
         self.assertNotIn("tables_at", shop)
         self.assertNotIn("tables_at", publish.compact_shop(shop, 0))
+        # r7 G2-conv-05: 前の版の取得が付けた欄が記録に残っていても、配信 v2 には出さない
+        self.assertNotIn("tables_at", publish.compact_shop({**shop, "tables_at": 1}, 0))
 
     def test_v3_fixture_is_what_the_parser_reads(self):
         # tests/fixtures/v3/jankara/period_tabs_shops_20261202.json（v3 の変換の試験の入力）は、この 5 ページを
