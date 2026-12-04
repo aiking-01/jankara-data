@@ -308,6 +308,63 @@ class Pages20261202Test(unittest.TestCase):
                 self.assertEqual(record, json.loads(json.dumps(u.parse_shop(number, page_1202(number), DAY_1202))))
 
 
+def _with_solo_content(number, inner_html):
+    """1 つ目の 1 名様のタブ（data-hk-content="1"）の中身を inner_html にした 2026-12-02 のページ"""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(page_1202(number), "html.parser")
+    content = soup.select_one('.HitokaraPriceTab-content[data-hk-content="1"]')
+    content.clear()
+    content.append(BeautifulSoup(inner_html, "html.parser"))
+    return str(soup), soup
+
+
+class SoloTabTablesTest(unittest.TestCase):
+    """CJ-04: 1 名様のタブの中の表。div.sjkprice も読み、表らしいものがあるのに読めないタブは「読めていない」と記録する"""
+
+    def test_super_jankara_table_in_the_solo_tab_is_read(self):
+        from bs4 import BeautifulSoup
+        original = BeautifulSoup(page_1202(253), "html.parser")
+        sjk = original.select_one("#tab1 div.sjkprice")
+        html, _ = _with_solo_content(253, str(sjk))
+        shop = u.parse_shop(253, html, DAY_1202)
+        first = shop["period_tables"][0]
+        self.assertEqual(first["solo"], [u.parse_sjk_table(sjk)])
+        self.assertNotIn("solo_unread", first)
+        # 1 名様のタブの中の表を、期間の外の通常の表に入れない
+        self.assertEqual(shop["unperiod_tables"], {"regular": [], "solo": []})
+        self.assertEqual(shop["solo"], first["solo"])
+
+    def test_solo_tab_with_an_unreadable_table_is_marked(self):
+        for inner in ('<table class="hitokara"><tr><td>30分</td><td>330円</td></tr></table>',
+                      '<div class="sjkprice__wrapper"><p>30分 ¥330</p></div>',
+                      '<p>1名様 30分 330円</p>'):
+            with self.subTest(inner=inner):
+                html, _ = _with_solo_content(253, inner)
+                shop = u.parse_shop(253, html, DAY_1202)
+                first = shop["period_tables"][0]
+                self.assertEqual(first["solo"], [])
+                self.assertIs(first["solo_unread"], True)
+                # 後のタブ（静的には空）は「読めていない」にしない
+                self.assertEqual([p.get("solo_unread") for p in shop["period_tables"][1:]], [None, None])
+                # v2 の公開には新しい欄が出ない（period_tables ごと外す）
+                self.assertFalse(V2_ONLY & set(publish.compact_shop(shop, 0)))
+                self.assertNotIn("solo_unread", json.dumps(publish.compact_shop(shop, 0)))
+                # 検査（validate_data）は印のある記録も通す
+                shop.update({"checked_at": 1, "changed_at": 0, "missing_strike": 0, "closed": False})
+                issues = []
+                validate_data._jankara(shop, None, "253", issues)
+                self.assertEqual(issues, [])
+
+    def test_empty_solo_tabs_are_not_marked(self):
+        # 1 名様の欄が無い店（262）・後のタブが空の店は印を付けない（v2 の入力と changed_at の比較を変えない）
+        for number in PAGES_1202:
+            with self.subTest(number=number):
+                shop = u.parse_shop(number, page_1202(number), DAY_1202)
+                self.assertFalse(any("solo_unread" in p for p in shop["period_tables"]))
+        html, _ = _with_solo_content(253, '<p>1名様料金は通常料金と同じです。</p>')
+        self.assertFalse(any("solo_unread" in p for p in u.parse_shop(253, html, DAY_1202)["period_tables"]))
+
+
 class OldSourceShapeTest(unittest.TestCase):
     def test_publish_of_the_current_source_is_unchanged(self):
         # source/prices.json のうち、期間タブを読む前の形の記録（period_tables が無い）は、公開する日の表の選び直しで変わらない。

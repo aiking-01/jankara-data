@@ -26,7 +26,10 @@ const jst = (text) => Date.parse(`${text}+09:00`) / 1000;
 const TODAY = '2026-11-30';
 const WEEK = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 
-const mbShops = fixture('megabig_prices');
+// 見本の一部（mb-0937 など）は、取得が表の外の文（notices）とリンク（links）を書く前の古い形の記録。今の取得は表を読めた記録に
+// 必ず書き、変換は欄の無い記録を読まない（C7-07。下の試験）。表の読み方の試験には、空の欄を足した形で使う
+const mbOldShops = fixture('megabig_prices');
+const mbShops = Object.fromEntries(Object.entries(mbOldShops).map(([id, shop]) => [id, 'missing' in shop ? shop : { notices: [], links: [], ...shop }]));
 const uhShops = fixture('utahiro_prices');
 const jsShops = fixture('joysound_v2');
 const jjShops = fixture('joyjoy_prices');
@@ -274,6 +277,20 @@ test('メガビッグ: 見本の店の金額が v2 の変換と同じ（曜日�
     }
   }
   assert.ok(compared > 100, `金額のある行を ${compared} 行比べた`);
+});
+
+test('メガビッグ C7-07: notices・links の無い古い形の記録と、欄が null・型の違う記録は、告知が無いと決められないので読まない', () => {
+  for (const id of ['mb-0937', 'mb-1379', 'mb-1405']) {
+    assert.ok(!('notices' in mbOldShops[id]) && !('links' in mbOldShops[id]), id);
+    const row = MB.megabigRow(id, mbOldShops[id], { today: TODAY });
+    assert.deepEqual([row.status, row.reason], ['unknown', 'not_collected'], id);
+    // 空の欄を足した記録は読む（空の配列だけが「無い」）
+    assert.equal(MB.megabigRow(id, mbShops[id], { today: TODAY }).reason === 'not_collected', false, id);
+  }
+  for (const [key, value] of [['notices', null], ['notices', '年末年始特別料金'], ['links', null], ['links', {}], ['notices', [1]]]) {
+    const row = MB.megabigRow('mb-0907', { ...copy(mbShops['mb-0907']), [key]: value }, { today: TODAY });
+    assert.deepEqual([row.status, row.reason], ['unknown', 'not_collected'], `${key}=${JSON.stringify(value)}`);
+  }
 });
 
 test('メガビッグ: 曜日の区分は公式の列のとおり（月～金・祝前 = 平日側にも祝前、金～日・祝・祝前 = 週末側。ILIFE-02）', () => {

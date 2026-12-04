@@ -9,6 +9,8 @@ v3 の料金の本体の確認日時が v2 より何日も遅れていない（�
 料金の本体が金額なしに崩れている（v2 の公開の店数・最後に正常だった公開の金額のある店の数（dist/v3/price_watch.json）と
 比べる。conversion_error の店が多い）ことは知らせ（::warning::）にするだけで、失敗にしない（validate_data.py --stage v3 が
 意図して公開した本体。SPEC 2.4 の P2。POLICY-02）。
+元データの側（source/）では、店の一覧（chains.json）を最後に受け入れた日が古すぎないこと（取り直しが検査で戻され続けて
+いないか。ICRITIC-01）と、隔離が長い店の知らせ（validate_data.py が週に 1 回まで出す。AUTO-02）を確かめる。
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import argparse
 import hashlib
 import lzma
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -363,10 +366,68 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS,
     return issues
 
 
+# ---- 元データの側（source/seen.json・source/quarantine.json）----
+# 店の一覧は 6 日に 1 回取り直す（refresh.yml の seen.py list-due chains 6）。取り直した一覧が検査を通ると、validate_data.py が
+# seen.json の lists.chains_accepted に取り直した日時を残す。これがこの日数より古ければ知らせる（失敗にする）。
+# ふだんは 6〜7 日で進み、一覧の取得が 1〜2 日続けて失敗して翌日に取り直しても 9 日に届かないので、10 日なら誤って鳴らない。
+# 取り直しが 1 回でも検査で戻されると、次の取り直し（6 日後）の前にここで鳴る（戻したことは validate_data.py の ::error:: にも出る）
+LIST_MAX_DAYS = 10
+# validate_data.py が隔離の長い店を知らせた回（quarantine.json の notice.run が同じ GITHUB_RUN_ID）だけ、ここでも知らせる
+# （週に 1 回まで）。Actions の外では、知らせてからこの時間の内なら知らせる
+QUARANTINE_NOTICE_HOURS = 6
+
+
+def inspect_sources(source: Path, dist: Path, now: int) -> list[str]:
+    """店の一覧を最後に受け入れた日の古さと、隔離が長い店の知らせを確かめる。seen.json が無ければ（試験の dist など）見ない。"""
+    issues: list[str] = []
+    try:
+        lists = json.loads((source / "seen.json").read_text(encoding="utf-8")).get("lists")
+    except (OSError, ValueError, AttributeError):
+        lists = None
+    if isinstance(lists, dict):
+        accepted, label = lists.get("chains_accepted"), "一覧を取り直して検査を通った日時（seen.json の lists.chains_accepted）"
+        if not _int(accepted):
+            # 受け入れた日時を残し始める前の状態。最後に配った一覧の日時（manifest の chains.checked_at）で数える
+            try:
+                accepted = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))["files"]["chains"]["checked_at"]
+            except (OSError, ValueError, KeyError, TypeError):
+                accepted = None
+            label = "最後に配った店の一覧の日時（manifest の chains.checked_at）"
+        if _int(accepted) and 0 < accepted <= now + 3600:
+            age = now - accepted
+            if age > LIST_MAX_DAYS * 86400:
+                done = lists.get("chains")
+                tried = f"。最後に一覧を取り直したのは {_utc(done)}" if _int(done) and done > 0 else ""
+                issues.append(f"chains: 店の一覧を {age / 86400:.1f} 日受け入れていません（{label} {_utc(accepted)}、"
+                              f"上限 {LIST_MAX_DAYS} 日{tried}）。取り直した一覧が検査で前回に戻されているか、一覧の取得が"
+                              "失敗し続けています。refresh のログの validate_data.py の ::error:: と「Update shops」を見てください")
+            else:
+                print(f"chains: 店の一覧を最後に受け入れたのは {_utc(accepted)}（{age / 86400:.1f} 日前）")
+    try:
+        notice = json.loads((source / "quarantine.json").read_text(encoding="utf-8")).get("notice")
+    except (OSError, ValueError, AttributeError):
+        notice = None
+    run = os.environ.get("GITHUB_RUN_ID")
+    if not isinstance(notice, dict) or not _int(notice.get("at")):
+        fresh = False
+    elif run:
+        fresh = notice.get("run") == run  # ocr.yml の実行は、refresh の知らせをもう一度出さない
+    else:
+        fresh = 0 <= now - notice["at"] <= QUARANTINE_NOTICE_HOURS * 3600
+    if fresh:
+        keys = [key for key in notice.get("keys", []) if isinstance(key, str)]
+        issues.append(f"隔離して 7 日を超えた店が {len(keys)} 店あります（{', '.join(keys[:10])}"
+                      f"{' ほか' if len(keys) > 10 else ''}）。検査で外され、配られないままです。公式の表を確かめ、"
+                      "正しい変更なら README の「隔離した店」の手順で受け入れてください（同じ店の組では週に 1 回だけ知らせます）")
+    return issues
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
     parser.add_argument("--max-hours", type=float, default=72)
+    parser.add_argument("--source", type=Path, default=None,
+                        help="元データのフォルダ（seen.json・quarantine.json）。省略時は --dist の隣の source")
     args = parser.parse_args()
     if not 0 < args.max_hours <= 24 * 30:
         parser.error("--max-hours must be between 0 and 720")
@@ -374,13 +435,15 @@ def main() -> int:
     notices: list[str] = []
     v2_issues = inspect(args.dist, now, args.max_hours)
     v3_issues = inspect_v3(args.dist, now, notices=notices)
+    source_issues = inspect_sources(args.source or args.dist.parent / "source", args.dist, now)
     # v3 の知らせは失敗にしない（POLICY-02）。v2 の異常と v3 の異常は分けて数える（どちらの異常かを見分ける）
     for notice in notices:
         print(f"::warning::v3 の知らせ（失敗にはしません）: {notice}", flush=True)
-    if v2_issues or v3_issues:
-        for issue in v2_issues + v3_issues:
+    if v2_issues or v3_issues or source_issues:
+        for issue in v2_issues + v3_issues + source_issues:
             print(f"::error::{issue}", flush=True)
-        print(f"::error::配信の異常: v2 {len(v2_issues)} 件・v3 {len(v3_issues)} 件", flush=True)
+        extra = f"・元データ {len(source_issues)} 件" if source_issues else ""
+        print(f"::error::配信の異常: v2 {len(v2_issues)} 件・v3 {len(v3_issues)} 件{extra}", flush=True)
         return 1
     print("配信manifest/XZと正常確認日時は正常です", flush=True)
     return 0

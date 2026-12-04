@@ -1,0 +1,7 @@
+# Tesseract を使う OCR の試験（refresh.yml・data-safety.yml）と ROUND1 B-30 の読み取り（round1-b30.yml）の部品。
+# 版は == で固定する（SEC-02）。値は 2026-12-02 の refresh・data-safety の実行の pip の出力で、範囲の指定
+# "pillow>=10,<12" "numpy>=1.26,<3" "pytesseract>=0.3.13,<1" から実際に入っていた版
+pillow==11.3.0
+numpy==2.5.5
+pytesseract==0.3.13
+packaging==26.4

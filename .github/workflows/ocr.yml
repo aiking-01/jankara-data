@@ -9,15 +9,20 @@ on:
     # 3 日に 1 回 07:10 JST（前日 22:10 UTC）。料金画像はめったに変わらないので、公式サイトへのリクエストを抑える
     - cron: '10 22 */3 * *'
 
+# 権限は読むだけにし、ジョブごとに要るものだけを足す（SEC-01）。main に push するのは publish だけ（contents: write）、
+# issue を書くのは monitor だけ（issues: write）。push しないジョブの checkout は persist-credentials: false にして、
+# 第三者のコード（llama.cpp・pip の部品）を動かすジョブの .git/config に token を残さない
 permissions:
-  contents: write
-  issues: write
+  contents: read
 
 concurrency:
   group: ocr-read
   cancel-in-progress: false
 
 env:
+  # llama.cpp の版。変えるときは ocr/llama.sha256 も同じコミットで変える: GitHub のリリースの API
+  # （gh api repos/ggml-org/llama.cpp/releases/tags/<版> の assets の digest）にある llama-<版>-bin-ubuntu-x64.tar.gz の
+  # sha256 と、その行のファイル名の版を書き換える。片方だけ変えると、read の照合で止まる（照合していない実行ファイルは動かさない）
   LLAMA_TAG: b12063
   MODEL_REPO: https://huggingface.co/nakanishi08/Qwen3.5-ocr-jp-2b-GGUF/resolve/main
 
@@ -25,10 +30,14 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -38,8 +47,9 @@ jobs:
         with:
           node-version: '22'
 
+      # 版を固定した部品（requirements-ocr.txt。プロキシに使う requests・PySocks も入る。SEC-02）
       - name: Install Python packages
-        run: python -m pip install requests pypdfium2 pillow
+        run: python -m pip install -r requirements-ocr.txt
 
       - name: Configure crawl proxy
         env:
@@ -47,7 +57,6 @@ jobs:
           PROXY_TOKEN: ${{ secrets.PROXY_TOKEN }}
           PROXY_ENDPOINT: ${{ secrets.PROXY_ENDPOINT }}
         run: |
-          python -m pip install -q "requests>=2.32,<3" "PySocks>=1.7,<2"
           python scripts/proxy_env.py
 
       - name: Choose images to read
@@ -82,25 +91,31 @@ jobs:
     if: needs.plan.outputs.shards != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 340
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install Python packages
-        run: python -m pip install requests pillow
+        run: python -m pip install -r requirements-ocr.txt
 
       - uses: actions/download-artifact@v4
         with:
           name: work
           path: work
 
+      # モデル（約 2GB）。鍵は前のままにする（変えると resolve/main から取り直し、上流が更新していれば照合で止まる。SEC-05）。
+      # 前の版のキャッシュには、照合していない llama.cpp（models/llama）も入っているが、使わない（下の段で消す）
       - name: Restore model
         id: cache
         uses: actions/cache@v4
@@ -108,21 +123,42 @@ jobs:
           path: models
           key: qwen35ocr-jp-2b-q4km-${{ env.LLAMA_TAG }}
 
-      - name: Download model and llama.cpp
+      # llama.cpp は展開する前の tar.gz のままキャッシュに置き、毎回照合してから展開する（SEC-01）。
+      # 鍵に照合の値を入れるので、ocr/llama.sha256 を変えた回は取り直す
+      - name: Restore llama.cpp archive
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: llama-dist
+          key: llama-${{ env.LLAMA_TAG }}-${{ hashFiles('ocr/llama.sha256') }}
+
+      - name: Download model
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p models
           curl -fsSL -o models/model.gguf "$MODEL_REPO/qwen35ocr-jp-2b-q4_k_m.gguf"
           curl -fsSL -o models/mmproj.gguf "$MODEL_REPO/qwen35ocr-jp-2b-mmproj-f16.gguf"
-          curl -fsSL -o llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz"
-          mkdir -p models/llama && tar -xzf llama.tar.gz -C models/llama --strip-components=1
 
-      - name: Check model hashes
-        run: sha256sum -c ocr/models.sha256
+      - name: Download llama.cpp
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p llama-dist
+          curl -fsSL -o "llama-dist/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz" \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz"
+
+      # 照合に通らなければここで止まる（展開も起動もしない。ジョブが失敗するので、キャッシュにも保存されない）
+      - name: Check model and llama.cpp hashes, then unpack llama.cpp
+        run: |
+          sha256sum -c ocr/models.sha256
+          sha256sum -c ocr/llama.sha256
+          rm -rf models/llama llama
+          mkdir -p llama
+          tar -xzf "llama-dist/llama-$LLAMA_TAG-bin-ubuntu-x64.tar.gz" -C llama --strip-components=1
 
       - name: Start OCR server
         run: |
-          SERVER=$(find models/llama -name llama-server -type f | head -1)
+          SERVER=$(find llama -name llama-server -type f | head -1)
+          test -n "$SERVER"
           LD_LIBRARY_PATH=$(dirname "$SERVER") nohup "$SERVER" -m models/model.gguf --mmproj models/mmproj.gguf \
             --image-min-tokens 1024 --host 127.0.0.1 --port 11436 -c 8192 -n 4096 -t "$(nproc)" > server.log 2>&1 &
           for i in $(seq 1 120); do curl -sf http://127.0.0.1:11436/health && break; sleep 5; done
@@ -147,6 +183,9 @@ jobs:
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # main に push する（scripts/push_data.sh が checkout の残した GITHUB_TOKEN で push する）ジョブだけが書き込める
+    permissions:
+      contents: write
     # v3 の公開の結果（ok・partial・failed・skipped）と理由（v3_reasons）。v3 が失敗しても v2 は公開する（push_data.sh）
     # ので、monitor が通知に使う。skipped は v2 を公開できず v3 の段に進まなかった回（このジョブは失敗になる）
     outputs:
@@ -200,16 +239,21 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
+          persist-credentials: false
 
       - name: Check latest published manifest and XZ integrity
         id: freshness
         continue-on-error: true
         run: python3 scripts/monitor_freshness.py --max-hours 72
 
+      # v2（OCR・公開・配信の鮮度）の失敗だけをこの issue と赤い実行にする。v3 の知らせは次の段が別の issue に書く（AUTO-03）
       - name: Notify maintainers about OCR failure or recovery
         id: notification
         if: always()
@@ -231,11 +275,8 @@ jobs:
             failed=1
           elif [[ "$SHARDS" != '[]' && "$READ_RESULT" != "success" ]]; then
             failed=1
-          elif [[ "$V3_RESULT" != "ok" ]]; then
-            # v2 は公開できたが、v3 の公開が失敗したか、知らせることがある（v3 は前回のまま配られ続ける）
-            failed=1
           fi
-          # v3 の結果の読み方。publish が動かなかった・途中で止まった（時間切れで殺された）回は出力が空で、v3 の失敗とは限らない
+          # v3 の結果の読み方（本文に添えるだけ）。publish が動かなかった・途中で止まった（時間切れで殺された）回は出力が空で、v3 の失敗とは限らない
           case "${V3_RESULT:-}" in
             ok) v3_note='' ;;
             '') v3_note='v3 の結果がありません（publish が動かなかったか、途中で止まりました。v3 の失敗とは限りません。publish のログを見てください）' ;;
@@ -262,8 +303,68 @@ jobs:
             gh issue close "$current" --reason completed
           fi
 
-      - name: Fail when OCR or delivery is unhealthy
-        if: steps.notification.outcome == 'failure' || steps.freshness.outcome == 'failure' || needs.plan.result != 'success' || needs.publish.result != 'success' || (needs.plan.outputs.shards != '[]' && needs.read.result != 'success') || needs.publish.outputs.v3 != 'ok'
+      # v3 の知らせは、v2 とは別の題の issue に書く（v2 の失敗が毎日の v3 の知らせに埋もれないように。AUTO-03）。
+      # partial（公開はした。知らせることがある）・failed（公開できず、前回の v3 が配られ続ける）・skipped（v2 を公開できず
+      # v3 の段に進まなかった）はこの issue に書き、実行は失敗にしない（v3 を読むアプリはまだ配っていない。failed は
+      # ::error:: の注記を出す）。結果と理由（v3_reasons）が前回の書き込みと同じ間は書き足さない。ok の回に閉じる。
+      # 結果が空（publish が動かなかった・途中で止まった）回は v3 の issue に触れない（v2 の issue が知らせる）
+      - name: Report v3 notices
+        id: v3notice
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          V3_RESULT: ${{ needs.publish.outputs.v3 }}
+          V3_REASONS: ${{ needs.publish.outputs.v3_reasons }}
         run: |
-          echo "::error::OCR or published manifest is not healthy (publish=${{ needs.publish.result }} / v3=${{ needs.publish.outputs.v3 || 'none: publish did not report' }})."
+          set -euo pipefail
+          title='[Data CI] v3 notice (OCR)'
+          run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          case "${V3_RESULT:-}" in
+            ok) note='' ;;
+            '') echo "v3 の結果がありません（publish が動かなかったか、途中で止まりました）。v3 の issue には触れません"
+                exit 0 ;;
+            partial) note='v3 は公開しましたが、知らせることがあります（前回のまま残した名前・実データの試験・規則の期限など。publish のログの ::error::・::warning:: を見てください）' ;;
+            skipped) note='v2 を公開できなかったので、v3 の段に進んでいません（v2 の issue も見てください）' ;;
+            *) note='v2 は公開できましたが、v3 の公開に失敗しました（v3 は前回のまま配られ続けます）' ;;
+          esac
+          current="$(gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title=="[Data CI] v3 notice (OCR)") | .number' | head -n 1)"
+          if [[ "$V3_RESULT" == ok ]]; then
+            if [[ -n "$current" ]]; then
+              gh issue comment "$current" --body "v3 の知らせが無くなりました（v3=ok）: ${run_url}"
+              gh issue close "$current" --reason completed
+            fi
+            exit 0
+          fi
+          if [[ "$V3_RESULT" == partial ]]; then level=warning; else level=error; fi
+          echo "::${level}::v3=${V3_RESULT}（理由: ${V3_REASONS:-なし}）。issue「${title}」に書きます（この実行は v3 の知らせでは失敗にしません）"
+          # 前回と同じ結果と理由なら書き足さない（本文の最後の行の印で比べる。人のコメントは印が無いので数えない）
+          marker="<!-- v3-notice: ${V3_RESULT} / ${V3_REASONS:-} -->"
+          if [[ -n "$current" ]]; then
+            last="$(gh issue view "$current" --json body,comments \
+              --jq '[.body] + [.comments[].body] | map(select(contains("<!-- v3-notice:"))) | last // ""')"
+            last="${last//$'\r'/}"
+            if grep -qxF -- "$marker" <<<"$last"; then
+              echo "前回と同じ結果と理由なので、issue #${current} には書き足しません"
+              exit 0
+            fi
+          fi
+          body="$(printf 'v3 の公開の知らせです（v2 の公開とは別の issue です）。\n\n実行ログ: %s\n\nv3=%s\n%s\nv3 の理由: %s\n\n%s\n' \
+            "$run_url" "$V3_RESULT" "$note" "${V3_REASONS:-なし}" "$marker")"
+          if [[ -z "$current" ]]; then
+            gh issue create --title "$title" --body "$body"
+          else
+            gh issue comment "$current" --body "$body"
+          fi
+
+      # v2 の失敗と、通知の段の失敗だけで実行を失敗にする（v3 の知らせでは失敗にしない。AUTO-03）
+      - name: Fail when OCR or delivery is unhealthy
+        if: steps.notification.outcome == 'failure' || steps.v3notice.outcome == 'failure' || steps.freshness.outcome == 'failure' || needs.plan.result != 'success' || needs.publish.result != 'success' || (needs.plan.outputs.shards != '[]' && needs.read.result != 'success')
+        env:
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          V3_RESULT: ${{ needs.publish.outputs.v3 }}
+        run: |
+          echo "::error::OCR or published manifest is not healthy (publish=${PUBLISH_RESULT} / v3=${V3_RESULT:-none: publish did not report})."
           exit 1

@@ -102,11 +102,11 @@
       "pattern": "^[a-z][a-z0-9_]{0,31}$"
     },
     "str_id": {
-      "description": "店の id（文字列）。改行・制御文字を含まない",
+      "description": "店の id（文字列）。改行・制御文字（U+0000〜U+001F・U+007F〜U+009F）と行・段落の区切り（U+2028・U+2029）を含まない",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+$"
     },
     "int_id": {
       "description": "店の id（整数。ジャンカラの店番号）",

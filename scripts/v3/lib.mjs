@@ -68,6 +68,7 @@ export const REASONS = Object.freeze({
   period_choice: { scope: 'quote', certainty: 'range', text: 'この日にどの料金表を使うか公式で決まらないため、金額に幅があります' },
   hours_unknown: { scope: 'quote', certainty: 'note', text: '営業時間が分からないため閉店時刻は判定していません' },
   last_entry_unread: { scope: 'quote', certainty: 'note', text: '店の最終受付の時刻を読み取れません' },
+  slot_only: { scope: 'quote', certainty: 'note', text: 'フリータイム・パックの料金は載せていません。長い時間は、店にこれより安いプランがあるかもしれません' },
 });
 export const SHOP_REASONS = Object.freeze(Object.keys(REASONS).filter((code) => REASONS[code].scope === 'shop'));
 export const PERIOD_REASONS = Object.freeze(Object.keys(REASONS).filter((code) => REASONS[code].scope === 'period'));
@@ -488,6 +489,15 @@ const KNOWN = new Set(['$schema', '$id', '$defs', '$comment', '$ref', 'title', '
   'maxItems', 'uniqueItems', 'items', 'required', 'properties', 'additionalProperties', 'propertyNames',
   'minProperties', 'maxProperties']);
 
+// 誤りの文に出す値。JSON にできない値（BigInt・循環）でも投げない（lib の「誤ったデータでも投げない」の約束。C7-09）
+function showValue(value) {
+  try {
+    return String(JSON.stringify(value));
+  } catch {
+    return String(value);
+  }
+}
+
 function walk(schema, value, path, file, errors) {
   if (schema === true) return;
   if (schema === false) {
@@ -502,7 +512,7 @@ function walk(schema, value, path, file, errors) {
   }
   for (const part of schema.allOf ?? []) walk(part, value, path, file, errors);
   if (schema.anyOf && !schema.anyOf.some((part) => !collect(part, value, path, file).length)) {
-    errors.push(`${here}: 書ける形のどれにも合いません（${JSON.stringify(value)?.slice(0, 80)}）`);
+    errors.push(`${here}: 書ける形のどれにも合いません（${showValue(value).slice(0, 80)}）`);
   }
   if (schema.oneOf) {
     const results = schema.oneOf.map((part) => collect(part, value, path, file));
@@ -520,7 +530,7 @@ function walk(schema, value, path, file, errors) {
     errors.push(`${here}: ${JSON.stringify(schema.const)} でなければなりません`);
   }
   if (schema.enum && !schema.enum.some((option) => sameValue(option, value))) {
-    errors.push(`${here}: ${JSON.stringify(value)?.slice(0, 60)} は書ける値ではありません`);
+    errors.push(`${here}: ${showValue(value).slice(0, 60)} は書ける値ではありません`);
   }
   if (schema.type && ![].concat(schema.type).some((type) => typeOk(type, value))) {
     errors.push(`${here}: 型が違います（${[].concat(schema.type).join('|')} が要ります）`);
@@ -530,7 +540,7 @@ function walk(schema, value, path, file, errors) {
     const length = [...value].length;
     if (schema.minLength !== undefined && length < schema.minLength) errors.push(`${here}: 短すぎます`);
     if (schema.maxLength !== undefined && length > schema.maxLength) errors.push(`${here}: 長すぎます`);
-    if (schema.pattern && !new RegExp(schema.pattern, 'u').test(value)) errors.push(`${here}: 書き方が違います（${JSON.stringify(value).slice(0, 60)}）`);
+    if (schema.pattern && !new RegExp(schema.pattern, 'u').test(value)) errors.push(`${here}: 書き方が違います（${showValue(value).slice(0, 60)}）`);
   }
   if (typeof value === 'number') {
     if (schema.minimum !== undefined && value < schema.minimum) errors.push(`${here}: ${schema.minimum} 以上です`);
@@ -891,6 +901,59 @@ function commonSetErrors(rows) {
 }
 
 // 本体の文字列を確かめる。{errors, header, rows}。precedenceFor(name) でチェーンの優先を渡せる
+// 小数を書ける欄（料金の行と chains の行の最上位の緯度・経度。SPEC 3.1。format.py の COORD_KEYS）
+const COORD_KEYS = new Set(['lat', 'lng']);
+const NO_KEYS = new Set();
+
+// 1 行の文字の検査。JSON.parse の後では見えないもので、公開の組み直し（format.py の rebuild）が誤りにするもの（C7-03〜05）:
+// 同じ object に同じキーが 2 つ、整数でない数の書き方（小数点・指数。"1.0"・"1e9"・"-0.0"。floatKeys の最上位の欄だけは許す）、
+// 対になっていないサロゲート（キー・値の文字列）。line は JSON.parse に通った 1 行。誤りの文の配列を返す（同じ文は 1 つ）。
+// 再帰しない（深い入れ子でも投げない）
+export function rawLineProblems(line, { floatKeys = NO_KEYS } = {}) {
+  const problems = new Set();
+  const stack = []; // object は {keys, key, expectKey}、配列は null
+  let i = 0;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === '{') {
+      stack.push({ keys: new Set(), key: null, expectKey: true });
+      i += 1;
+    } else if (c === '[') {
+      stack.push(null);
+      i += 1;
+    } else if (c === '}' || c === ']') {
+      stack.pop();
+      i += 1;
+    } else if (c === ',') {
+      if (stack.at(-1)) stack.at(-1).expectKey = true;
+      i += 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < line.length && line[j] !== '"') j += line[j] === '\\' ? 2 : 1;
+      const text = JSON.parse(line.slice(i, j + 1));
+      if (!text.isWellFormed()) problems.add('対になっていないサロゲートがあります');
+      const top = stack.at(-1);
+      if (top?.expectKey) {
+        if (top.keys.has(text)) problems.add(`同じキー ${JSON.stringify(text).slice(0, 60)} が 2 つあります`);
+        top.keys.add(text);
+        top.key = text;
+        top.expectKey = false;
+      }
+      i = j + 1;
+    } else if (c === '-' || (c >= '0' && c <= '9')) {
+      let j = i + 1;
+      while (j < line.length && '0123456789.eE+-'.includes(line[j])) j += 1;
+      const token = line.slice(i, j);
+      const coord = stack.length === 1 && stack[0] !== null && floatKeys.has(stack[0].key);
+      if (/[.eE]/.test(token) && !coord) problems.add(`整数でない数の書き方があります（${token.slice(0, 30)}）`);
+      i = j;
+    } else {
+      i += 1;
+    }
+  }
+  return [...problems];
+}
+
 export function checkLines(text, { name, precedence } = {}) {
   const errors = [];
   if (!text.endsWith('\n')) errors.push('最後の行も改行で終わります');
@@ -899,13 +962,23 @@ export function checkLines(text, { name, precedence } = {}) {
   const lines = text.replace(/\n$/, '').split('\n');
   let header;
   const rows = [];
+  let floatKeys = NO_KEYS;
   lines.forEach((line, i) => {
     if (Buffer.byteLength(line) > LIMITS.lineBytes) errors.push(`${i + 1} 行目: 1 MiB を超えています`);
+    let value;
     try {
-      (i === 0 ? (value) => { header = value; } : (value) => rows.push(value))(JSON.parse(line));
+      value = JSON.parse(line);
     } catch (error) {
       errors.push(`${i + 1} 行目: JSON として読めません（${error.message}）`);
+      return;
     }
+    if (i === 0) {
+      header = value;
+      floatKeys = isObject(header) && ['prices', 'chains'].includes(kindOf(header.name)) ? COORD_KEYS : NO_KEYS;
+    } else {
+      rows.push(value);
+    }
+    errors.push(...rawLineProblems(line, { floatKeys: i === 0 ? NO_KEYS : floatKeys }).map((message) => `${i + 1} 行目: ${message}`));
   });
   if (!header) return { errors: [...errors, '見出し行がありません'], header, rows };
   errors.push(...validateHeader(header, name).map((message) => `1 行目 ${message}`));

@@ -302,17 +302,19 @@ class RepublishTest(PublishTestCase):
         # 読めない記録は書き直す（ほかの名前は今の seq から始め直す）
         self.assertEqual(self.history()["bigecho"], [NOW])
 
-    def test_delta_path_with_different_bytes_stops(self):
+    def test_delta_path_with_different_bytes_is_kept_and_rev_moves_on(self):
+        # 差分のパスに違う中身（中断した公開の残り）があれば、書き換えずに rev を進めて作り直す（C7-10）
         self.fx.publish()
         change_jankara(self.fx, "v1")
         path = self.fx.out / publish_v3.delta_path("jankara", NOW, NOW + 60)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"other bytes")
-        before = self.fx.snapshot()
         result = self.fx.publish(NOW + 60)
-        self.assertEqual(result.code, 1)
-        self.assertIn("違う中身が既にあります", result.errors[0])
-        self.assertEqual(self.fx.snapshot(), before)
+        manifest = self.assertPublished(result)
+        self.assertEqual(path.read_bytes(), b"other bytes")
+        self.assertEqual((manifest["rev"], manifest["files"]["jankara"]["seq"]), (NOW + 61, NOW + 61))
+        self.assertEqual(sorted(manifest["files"]["jankara"]["d"]), [str(NOW)])
+        self.assertTrue(any("違う中身が既にありました" in message for message in result.warnings), result.warnings)
 
     def test_rev_does_not_go_down(self):
         self.fx.publish()
@@ -559,12 +561,31 @@ class InterruptionTest(PublishTestCase):
         result = self.fx.publish(NOW + 120 + DAY)
         self.assertEqual(sorted(result.deleted), sorted(orphans))
 
-    def test_same_path_with_different_bytes_stops(self):
+    def test_same_path_with_different_bytes_is_kept_and_rev_moves_on(self):
+        # 本体のパスに違う中身（中断した公開の残り）があれば、書き換えずに rev を進めて作り直す（C7-10）
         self.fx.publish()
         self.change_bigecho()
-        (self.fx.out / "f" / f"bigecho.{NOW + 60}.jsonl.xz").write_bytes(b"other bytes")
-        before = self.fx.snapshot()
+        for rev in (NOW + 60, NOW + 61):
+            (self.fx.out / "f" / f"bigecho.{rev}.jsonl.xz").write_bytes(b"other bytes")
         result = self.fx.publish(NOW + 60)
+        manifest = self.assertPublished(result)
+        self.assertEqual((manifest["rev"], manifest["files"]["bigecho"]["seq"]), (NOW + 62, NOW + 62))
+        for rev in (NOW + 60, NOW + 61):
+            self.assertEqual((self.fx.out / "f" / f"bigecho.{rev}.jsonl.xz").read_bytes(), b"other bytes")
+        self.assertTrue(any("違う中身が既にありました" in message for message in result.warnings), result.warnings)
+        # 次の回は rev を下げない（時計は前の rev より遅れたまま）
+        change_jankara(self.fx, "v1")
+        self.assertEqual(self.assertPublished(self.fx.publish(NOW + 60))["rev"], NOW + 63)
+
+    def test_same_path_with_different_bytes_stops_after_retries(self):
+        # rev を REV_RETRIES 回進めても空いたパスが無ければ、何も書き換えずに止める
+        self.fx.publish()
+        self.change_bigecho()
+        for rev in range(NOW + 60, NOW + 63):
+            (self.fx.out / "f" / f"bigecho.{rev}.jsonl.xz").write_bytes(b"other bytes")
+        before = self.fx.snapshot()
+        with mock.patch.object(publish_v3, "REV_RETRIES", 2):
+            result = self.fx.publish(NOW + 60)
         self.assertEqual(result.code, 1)
         self.assertIn("違う中身が既にあります", result.errors[0])
         self.assertEqual(self.fx.snapshot(), before)

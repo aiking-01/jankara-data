@@ -185,6 +185,24 @@ class ParsePageTests(unittest.TestCase):
         # 日付の無い文、時刻や金額だけの文は告知にしない
         self.assertEqual(u.text_notices("※料金・時間は予告なく変更となる場合がございます。※30分 11:00〜18:00 1,210円", date(2026, 12, 2)), [])
 
+    def test_times_and_fractions_are_not_dates(self):
+        # BE-05: 料金欄の「19:00/30分」の 00/30 や「1/2時間」を日付として読まない（前者は期間不明の告知で店がずっと隠れ、
+        # 後者は 2027-01-02 の告知になっていた）
+        today = date(2026, 12, 2)
+        self.assertEqual(u.text_notices("※30分 19:00/30分 1,210円", today), [])
+        self.assertEqual(u.text_notices("※1/2時間無料", today), [])
+        self.assertEqual(u.text_notices("※30分料金 20:00/60分", today), [])
+        # 日付の後に空白と時刻が続く文は、空白を消しても 12/31 と読まない（12/3 の告知）
+        [notice] = u.text_notices("※12/3 18:00から特別料金", today)
+        self.assertEqual(notice["from"], at("2026-12-03T00:00"))
+        [notice] = u.text_notices("※12/1~12/3 18:00まで特別料金", today)
+        self.assertEqual((notice["from"], notice["until"]), (at("2026-12-01T00:00"), at("2026-12-04T06:00")))
+        # 今までどおり読む形
+        [notice] = u.text_notices("※12月25日(金)～1月3日(日)までは週末料金でのご案内となります", today)
+        self.assertEqual((notice["from"], notice["until"]), (at("2026-12-25T00:00"), at("2027-01-04T06:00")))
+        [notice] = u.text_notices("※2026/12/1~2027/1/3は特別料金", today)
+        self.assertEqual((notice["from"], notice["until"]), (at("2026-12-01T00:00"), at("2027-01-04T06:00")))
+
     def test_real_pages_of_2026_12_02(self):
         # 2026-12-02 に取った全文のページ。秋津店は昼・夜とも問い合わせ（年末年始の告知もある）、青葉台店は表と年末年始の告知、
         # 品川港南口店は表と年末年始の告知（「別表よりご確認ください」）と日付のない注意書き

@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import unicodedata
@@ -296,13 +297,34 @@ def write_json(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
+def committed_rows() -> dict:
+    """最後にコミットした chains.json（git の HEAD）のメガビッグの行。読めなければ空。"""
+    try:
+        shown = subprocess.run(["git", "show", f"HEAD:./{CHAIN_FILE.name}"], cwd=CHAIN_FILE.parent,
+                               capture_output=True, timeout=60)
+        doc = json.loads(shown.stdout) if not shown.returncode else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    shops = doc.get("shops") if isinstance(doc, dict) else None
+    return {row["id"]: row for row in shops or [] if isinstance(row, dict) and row.get("chain") == CHAIN and row.get("id")}
+
+
 def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None) -> bool:
-    """取得して保存する。通信の失敗がなければ True（締め切りで残した店は失敗に数えない）。"""
+    """取得して保存する。通信の失敗がなければ True（締め切りで残した店は失敗に数えない）。
+
+    一覧の行は前回の chains.json から引き継ぎ、今回取った店の行だけを読んだ内容に替える（取らなかった店・失敗した店の
+    行はそのまま残る）。"""
     now = int(time.time()) if now is None else now
     old_chains = read_json(CHAIN_FILE, {"schema_version": 1, "updated_at": 0, "shops": []})
     old_prices = read_json(PRICE_FILE, {"schema_version": 1, "updated_at": 0, "shops": {}})
     previous = {row["id"]: row for row in old_chains.get("shops", []) if row.get("chain") == CHAIN}
     prices = dict(old_prices.get("shops", {}))
+    if not previous and prices:
+        # 料金の記録はあるのに一覧の行がない＝ほかの手順が chains.json を書き直して行を落とした。その日に取った店の行だけを
+        # 書くと、検査が店の数の減少で chains.json 全体を前回に戻してしまう（ICRITIC-01）
+        previous = committed_rows()
+        if previous:
+            log(f"メガビッグ: chains.json に行がないので、最後にコミットした一覧の {len(previous)} 店の行を引き継ぎます")
     rows = dict(previous)
     fetcher = fetcher or net.Fetcher(USER_AGENT, label="メガビッグ")
 

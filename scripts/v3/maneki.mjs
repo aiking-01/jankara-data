@@ -143,6 +143,8 @@ export function laterCloseOnly(text, { firstStart, latestEnd }) {
   if (!/営業|閉店|まで/.test(clean)) return false;
   const times = [...clean.matchAll(/(翌朝?)?(\d{1,2})(?::(\d{2})|時(?!間))/g)];
   if (!times.length) return false;
+  // 開店・始まりの時刻（「※土日は10時から営業」「10:00より」「9時~」）の文は、閉店が遅い日の文ではない（MK-03）
+  if (times.some((match) => /^(?:から|より|[~〜]|開店|OPEN)/.test(clean.slice(match.index + match[0].length)))) return false;
   for (const match of times) {
     let value = Number(match[2]) * 60 + Number(match[3] ?? 0);
     if (match[1] || value < firstStart) value += 1440;
@@ -239,6 +241,7 @@ export function readPatternTable(raw) {
   });
 
   const out = [];
+  const laterRows = new Map(); // 「(週末5:00)」を読んだ行（group → 語）。最後の帯でなければ読まない（MK-01）
   const clockOf = (clock) => Number(clock.slice(0, -3)) * 60 + Number(clock.slice(-2));
   for (const row of rows) {
     const group = /^(昼|夜)通常$/.exec(row.name)?.[1];
@@ -261,12 +264,20 @@ export function readPatternTable(raw) {
     }
     const window = parseWindow(`${row.times[0].text}~${row.times[1].text}`);
     if (!window || window.from === 'OPEN' || window.to === 'CLOSE') return { reason: 'unreadable', detail: `pattern-time ${group}` };
+    // 「(週末5:00)」を通すのは、夜の行の終わりの時刻に付いたもの（その時刻の近く）で、帯の終わり以後・翌日の正午までの時刻だけ。
+    // 昼の行の終わり・夜の行の始まりに付いたものは、帯の境が変わる話（週末は昼が 20 時まで・夜が 17 時から）かもしれない（MK-01）。
+    // 夜の行が最後の帯であることは、行を全部読んだ後に確かめる
+    const distance = (a, b) => Math.hypot(centerX(a) - centerX(b), centerY(a) - centerY(b));
     for (const token of later) {
       const m = LATER_CELL.exec(token.text);
       let value = Number(m[2]) * 60 + Number(m[3]);
       if (m[1] || value < clockOf(window.from)) value += 1440;
-      if (value < clockOf(window.to)) return { reason: 'notice_unclear', detail: `pattern-row-note ${group} ${row.others.map((item) => item.text).join(' ')}`.slice(0, 200) };
+      const nearEnd = distance(token, row.times[1]) < distance(token, row.times[0]);
+      if (group !== '夜' || !nearEnd || value < clockOf(window.to) || value > 1440 + 12 * 60) {
+        return { reason: 'notice_unclear', detail: `pattern-row-note ${group} ${row.others.map((item) => item.text).join(' ')}`.slice(0, 200) };
+      }
     }
+    if (later.length) laterRows.set(group, later.map((token) => token.text).join(' '));
     for (const token of later) row.used.add(token);
     const cells = row.cells.map((list) => {
       if (list.length !== 1) return '?';
@@ -286,6 +297,8 @@ export function readPatternTable(raw) {
     if (minutes(out[i].window.from) < minutes(out[i - 1].window.to)) return { reason: 'unreadable', detail: 'pattern-band-overlap' };
   }
   if (minutes(out.at(-1).window.to) - 1440 > minutes(out[0].window.from)) return { reason: 'unreadable', detail: 'pattern-band-overlap' };
+  const notLast = out.slice(0, -1).find((item) => laterRows.has(item.group));
+  if (notLast) return { reason: 'notice_unclear', detail: `pattern-row-note ${notLast.group} ${laterRows.get(notLast.group)}`.slice(0, 200) };
 
   // 題の行（2名様以上・お1人様利用・注文の条件）
   const titleLine = tokens.filter((token) => Math.abs(centerY(token) - centerY(title)) < 8
@@ -541,6 +554,26 @@ const DAY = 86400000;
 const dayOf = (year, month, day) => Date.UTC(year, month - 1, day) / DAY;
 const lastDayOf = (year, month) => new Date(Date.UTC(year, month, 0)).getUTCDate();
 const noticeText = (raw) => (raw ?? '').normalize('NFKC').replace(/(\d)\s+(?=\d)/g, '$1_').replace(/\s+/g, '');
+// 月・日の数字の間に空白が入った日付（PDF の字間。河原町本店の「1 2月1 日」「1月1 0日」「1月1 1 日」。IMUTATE-02）。
+// noticeText は数字の間の空白を「_」にして別々の数として残すので、「1_2月1日」は 2 月 1 日と読まれ、「1月1_0日」は読まれない。
+// つなぐ（12 月・10 日）と、別々の数（1 と 2 月）を誤ってつなぐことがあり（「12月1 2日」は 12 日か 1 日と 2 日か決まらない）、
+// どちらの読みか文字だけでは決まらないので、こういう告知は日付を読まず、店を不明（notice_unclear）にする。
+// 止めるのは、月・日の直前の 1 桁どうしをつなぐと月（1〜12）・日（1〜31）になるときだけ。つないでも月・日にならない並び
+// （料金表の「5 5月~金」= 55 と 月~金、「特別2 1月3日」= 21）は、前の数が別の欄の数なので今までどおり読む。
+// 「月/日」の形（カレンダーの枠の「通常1 1/17」）は、今のデータでは枠の語と日付なので止めない
+const SPLIT_DATE = /(?<![\d/.,:])(\d)_(\d)(?=([月日]))/g;
+function splitDateOf(clean) {
+  for (const match of clean.matchAll(SPLIT_DATE)) {
+    const joined = Number(match[1] + match[2]);
+    if (joined >= 1 && joined <= (match[3] === '月' ? 12 : 31)) return match[0];
+  }
+  return null;
+}
+// periodsFromNotices が日付を読む告知（skip を除く notices と、news のすべて）に、字間の割れた日付があればその文（IMUTATE-02）
+function splitDateNotice(shop, skip = () => false) {
+  const notices = [...(shop.notices ?? []).filter((notice) => notice?.text && !skip(notice)), ...(shop.news ?? []).filter((notice) => notice?.text)];
+  return notices.find((notice) => splitDateOf(noticeText(notice.text)))?.text ?? null;
+}
 const stripDays = (text) => text.replace(/\([^()]{0,6}\)/g, '');
 
 function dateItems(text) {
@@ -626,12 +659,14 @@ function yearRules(readDay, reference) {
 export function noticeSpans(items, readDay) {
   const spans = [];
   let undated = null;
+  let splitDate = null; // 字間の割れた日付のある節（IMUTATE-02。呼び出し側が店を notice_unclear にする）
   for (const { text: raw, reference, tag } of items) {
     // 表示の文: 全体が短ければ全体、長ければその節（noticeText は空白を消すだけなので、節の数は同じ）
     const whole = String(raw ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim();
     const parts = whole.split(/[。※◆■●★☆]/);
     for (const [index, clause] of noticeText(raw).split(/[。※◆■●★☆]/).entries()) {
       const display = shown(whole.length <= TEXT_LIMIT ? whole : parts[index]);
+      if (splitDate === null && splitDateOf(clause)) splitDate = clause;
       const found = yearRules(readDay, reference).map((yearOf) => spansOf(clause, dateItems(clause), yearOf));
       const hedges = [...clause.matchAll(HEDGES)].map((match) => [match.index, match.index + match[0].length]);
       const picked = new Set();
@@ -651,7 +686,7 @@ export function noticeSpans(items, readDay) {
       for (const span of picked) if (span.end >= readDay) spans.push({ start: span.start, end: span.end, text: display, ...(tag ? { tag } : {}) });
     }
   }
-  return { undated, spans };
+  return { undated, spans, splitDate };
 }
 
 // ---- 店の記録の確かめ ----
@@ -664,13 +699,25 @@ const STATUS_REASON = {
   'several-pdfs': 'unreadable', 'unreadable-pdf': 'unreadable',
 };
 
+// 取得が PDF を読んだ店に必ず書く欄（update_maneki_prices.py の店の記録と extract_pdf）。告知（notices・news）と、
+// 絵のページ（料金が画像）を見分けるページの統計（pages）。欄が無い・null・型が違う店は、告知が無い・絵のページが無いと
+// 決められないので読まない（C7-07。空の配列だけが「無い」）。要素も、告知は text が文字列のオブジェクト、ページはオブジェクトだけ
+const isNoticeList = (list) => Array.isArray(list) && list.every((notice) => notice && typeof notice === 'object' && typeof notice.text === 'string');
+const isPageList = (list) => Array.isArray(list) && list.every((page) => page && typeof page === 'object' && !Array.isArray(page));
+function missingFields(shop) {
+  return [['notices', isNoticeList], ['news', isNoticeList], ['pages', isPageList], ['tables', Array.isArray]]
+    .filter(([key, ok]) => !ok(shop[key])).map(([key]) => key);
+}
+
 // 読む前に確かめる。読まない店は unknown の行、読めるなら null
 function recordRow(id, shop, looks) {
   if (!shop || shop.extract !== EXTRACT_VERSION) return unknown(id, 'not_collected', 'old-extract');
   if (shop.status) return unknown(id, STATUS_REASON[shop.status] ?? 'unreadable', shop.status);
   if (shop.pdfs !== 1) return unknown(id, shop.pdfs ? 'unreadable' : 'not_collected', shop.pdfs ? 'several-pdfs' : 'no-pdf');
-  if ([...(shop.notices ?? []), ...(shop.news ?? [])].some((notice) => notice?.cut)) return unknown(id, 'notice_unclear', 'notice-cut');
-  for (const page of shop.pages ?? []) {
+  const missing = missingFields(shop);
+  if (missing.length) return unknown(id, 'not_collected', `fields-missing ${missing.join(',')}`);
+  if ([...shop.notices, ...shop.news].some((notice) => notice.cut)) return unknown(id, 'notice_unclear', 'notice-cut');
+  for (const page of shop.pages) {
     if (page.table && (page.image_area ?? 0) >= VISUAL_AREA) return unknown(id, 'unreadable', 'image_only (image-on-table)');
     if (isVisual(page) && !looks.has(page.look)) return unknown(id, 'unreadable', 'image_only (image-page)');
   }
@@ -946,6 +993,8 @@ function rowFromV2(id, shop, converted, readDay) {
     tables.push(solo);
     soloIndex = 1;
   }
+  const splitNotice = splitDateNotice(shop);
+  if (splitNotice) return unknown(id, 'notice_unclear', `notice-date-gap ${shown(splitNotice)}`);
   const notice = periodsFromNotices(shop, readDay);
   if (notice.reason) return unknown(id, notice.reason, notice.detail);
   const unclear = notes.find((note) => note.kind === 'unclear');
@@ -1075,6 +1124,8 @@ function rowFromCalendar(id, shop, readDay) {
   if (!raw.length) return unknown(id, 'unreadable', 'pattern-not-in-calendar');
   const { tables, index } = dedupeTables(raw);
 
+  const splitNotice = splitDateNotice(shop, isCalendarNotice);
+  if (splitNotice) return unknown(id, 'notice_unclear', `notice-date-gap ${shown(splitNotice)}`);
   const notice = periodsFromNotices(shop, readDay, {
     skip: isCalendarNotice,
     calendar: { first: dayNumber(calendar.days[0].date), last: dayNumber(calendar.days.at(-1).date) },
@@ -1141,10 +1192,14 @@ export function looksAsRead(shops, { updatedAt = null, today = null } = {}) {
     const date = readDateOf(shop, { updatedAt, today });
     if (isDate(date ?? '')) readDays.set(id, dayNumber(date));
   }
-  if (!readDays.size) return commonLooks(shops, dayNumber(today));
+  // ページの統計が配列でない・オブジェクトでない要素がある店（recordRow が読まない店）は、共通の画像を数えるときも
+  // ページが無いものとする（v2 の commonLooks は配列のオブジェクトを前提にする。1 店の形の違いで全体を止めない。C7-07）
+  const usable = Object.fromEntries(Object.entries(shops ?? {}).map(([id, shop]) => [id,
+    !shop || typeof shop !== 'object' || !('pages' in shop) || isPageList(shop.pages) ? shop : { ...shop, pages: [] }]));
+  if (!readDays.size) return commonLooks(usable, dayNumber(today));
   const ref = Math.max(...readDays.values());
   const shifted = {};
-  for (const [id, shop] of Object.entries(shops ?? {})) {
+  for (const [id, shop] of Object.entries(usable)) {
     const lag = ref - (readDays.get(id) ?? ref);
     shifted[id] = !shop?.pages || !lag ? shop : {
       ...shop,

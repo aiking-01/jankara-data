@@ -91,8 +91,8 @@ class RepairTests(unittest.TestCase):
         self.addCleanup(v.REPAIRED.clear)
 
     def test_many_changed_shops_is_only_a_warning_when_repairing(self):
-        old = {"shops": {f"be-{i}": {"sections": [], "hours": "9:00"} for i in range(100)}}
-        new = {"shops": {f"be-{i}": {"sections": [], "hours": "10:00"} for i in range(100)}}
+        old = {"shops": {f"be-{i}": {"sections": [], "hours": "9:00", "notice": "", "price_notes": []} for i in range(100)}}
+        new = {"shops": {f"be-{i}": {"sections": [], "hours": "10:00", "notice": "", "price_notes": []} for i in range(100)}}
         v.REPAIR = True
         v.WARNINGS.clear()
         issues = []
@@ -141,8 +141,8 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(list(json.loads(be.read_text(encoding="utf-8"))["shops"]), ["be-1"])
             self.assertEqual(json.loads(mn.read_text(encoding="utf-8"))["updated_at"], 1)
             state = seen.load(state_file)
-            # 外した店は確かめていない扱い、戻したチェーンは前回の日時のまま
-            self.assertEqual(state["files"]["source/chain_prices.json"], {"be-1": 2})
+            # 戻したチェーンは前回の日時のまま。外して隔離した店は取得の日時を残す（毎回「新しい店」として取り直さない。AUTO-02）
+            self.assertEqual(state["files"]["source/chain_prices.json"], {"be-1": 2, "be-2": 2})
             self.assertEqual(state["files"]["source/maneki_prices.json"], {"mn-1": 1, "mn-2": 1})
             # 外した店は最後に通った記録と一緒に隔離し、翌日戻ってきたらそれと比べる
             self.assertEqual(v.QUARANTINE["chain_prices"], {"be-2": {"checked_at": 1}})
@@ -274,6 +274,18 @@ class CrawlPlanTests(unittest.TestCase):
     def test_late_shops_are_fetched_beyond_the_quota(self):
         last = {f"s{i}": 8 * DAY for i in range(6)}
         self.assertEqual(len(self.plan(last)), 6)
+
+    def test_late_slots_go_to_shops_that_are_still_delivered(self):
+        # 割り当てを超えて取る枠（7〜14 日の店の数）は、まだ配っている 7〜14 日の店に使う。14 日以上の店は publish.py が
+        # どうせ配らないので、先に枠を使わせない（AUTO-05）。取る店の数は変えない
+        last = {"old1": 20 * DAY, "old2": 19 * DAY, "old3": 18 * DAY,
+                "late1": 9 * DAY, "late2": 8 * DAY, "late3": 8 * DAY}
+        due = self.plan(last)
+        self.assertEqual(len(due), 3)
+        self.assertEqual(sorted(due), ["late1", "late2", "late3"])
+        # 割り当てに余りがあれば、その分は今までどおり古い順に取る（14 日以上の店も）
+        last.update({f"new{i}": DAY for i in range(6)})
+        self.assertEqual(self.plan(last), ["late1", "late2", "late3", "old1"])
 
     def test_new_and_forced_shops_are_always_fetched(self):
         now = 100 * DAY

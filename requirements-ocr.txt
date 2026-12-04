@@ -1,0 +1,11 @@
+# ocr.yml（カラオケ館の画像・まねきねこの PDF を読むジョブ）の部品。版は == で固定する（SEC-02）。
+# 値は ocr.yml の直近の成功した実行（2026-11-29、run 46218299793）の pip の出力で実際に入っていた版。
+# PySocks はその記録に出ない（-q で入れていた）ので、refresh の記録（2026-12-02、run 46794204151）の版
+requests==2.34.2
+pypdfium2==5.15.2
+pillow==13.0.0
+PySocks==1.7.1
+certifi==2026.11.20
+charset_normalizer==3.5.3
+idna==3.20
+urllib3==2.8.0

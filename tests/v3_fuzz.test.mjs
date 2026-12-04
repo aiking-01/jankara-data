@@ -996,40 +996,54 @@ test('checkLines: 本体の文字を乱数で 1 つ変える・消す・足す�
   assert.deepEqual(thrown.slice(0, 5), [], `種 ${SEED + 5}`);
 });
 
-// ---- 見つけた食い違い（todo。SPEC と lib の検査が合わない。公開の Python の組み直しで止まるものと、止まらないものがある） ----
+// ---- 見つけた食い違い（C7-02〜05・09。SPEC と lib の検査が合わなかったもの。直したので todo を外した） ----
 
-test('checkLines: 同じキーが 2 つある行は誤り（SPEC 3.1・format.py は誤りにする）', { todo: 'C7-03: JSON.parse は後のキーで上書きするので見逃す' }, () => {
+test('checkLines: 同じキーが 2 つある行は誤り（SPEC 3.1・format.py は誤りにする）', () => {
   const header = L.canonicalJson(L.headerFor('bigecho'));
   for (const line of [
     '{"id":"a","id":"b","reason":"closed","status":"unknown"}',
     '{"id":"a","reason":"closed","status":"priced","status":"unknown"}',
+    '{"id":"a","notices":[{"from":null,"text":"x","text":"y","to":null}],"reason":"closed","status":"unknown"}',
   ]) {
     assert.ok(L.checkLines(`${header}\n${line}\n`, { name: 'bigecho' }).errors.length > 0, line);
   }
+  // 別の object の同じキー・文字列の中のキーに似た文字は誤りにしない
+  const ok = '{"detail":"\\"id\\":1,{\\"a\\":[","id":"a","notices":[{"from":null,"text":"x","to":null},{"from":null,"text":"y","to":null}],"reason":"closed","status":"unknown"}';
+  assert.deepEqual(L.checkLines(`${header}\n${ok}\n`, { name: 'bigecho' }).errors, []);
+  assert.ok(L.checkLines(`{"format":3,${header.slice(1)}\n${ok}\n`, { name: 'bigecho' }).errors.length > 0);
 });
 
-test('checkLines: 整数の欄に小数の書き方（1.0・1e9・-0.0）は誤り（SPEC 3.1「数は整数だけ」・format.py は誤りにする）', { todo: 'C7-04: JSON.parse の後では 1.0 と 1 を区別できない' }, () => {
+test('checkLines: 整数の欄に小数の書き方（1.0・1e9・-0.0）は誤り（SPEC 3.1「数は整数だけ」・format.py は誤りにする）', () => {
   const header = L.canonicalJson(L.headerFor('bigecho'));
-  for (const extra of [',"changed_at":1796012345.0', ',"changed_at":1.796012345e9', ',"changed_at":-0.0']) {
+  for (const extra of [',"changed_at":1796012345.0', ',"changed_at":1.796012345e9', ',"changed_at":-0.0', ',"changed_at":1796012345E0']) {
     const line = `{"id":"a","reason":"closed","status":"unknown"${extra}}`;
     assert.ok(L.checkLines(`${header}\n${line}\n`, { name: 'bigecho' }).errors.length > 0, line);
   }
+  // 緯度・経度（料金の行と chains の行の最上位の lat・lng）だけは小数を書ける（SPEC 3.1。format.py と同じ）。見出しは整数だけ
+  const notInteger = (text, name) => L.checkLines(text, { name }).errors.filter((message) => message.includes('整数でない数'));
+  const coords = '{"id":"a","lat":35.0,"lng":139.70001,"reason":"closed","status":"unknown"}';
+  assert.deepEqual(notInteger(`${header}\n${coords}\n`, 'bigecho'), []);
+  const chains = L.canonicalJson(L.headerFor('chains'));
+  assert.deepEqual(notInteger(`${chains}\n${coords}\n`, 'chains'), []);
+  const nested = '{"id":"a","notices":[{"from":null,"lat":1.5,"text":"x","to":null}],"reason":"closed","status":"unknown"}';
+  assert.equal(notInteger(`${header}\n${nested}\n`, 'bigecho').length, 1);
+  assert.equal(notInteger(`${header.replace('"format":3', '"format":3.0')}\n${coords}\n`, 'bigecho').length, 1);
 });
 
-test('validateRow: 文字列の id に C1 制御文字・改行の文字（U+0085・U+2028・U+2029）は誤り（SPEC 3.3「改行・制御文字を含まない」）', { todo: 'C7-02: str_id の pattern は U+0000-001F と U+007F だけを外す' }, () => {
+test('validateRow: 文字列の id に C1 制御文字・改行の文字（U+0085・U+2028・U+2029）は誤り（SPEC 3.3「改行・制御文字を含まない」）', () => {
   for (const id of ['be-\u0085', 'be-\u0080x', 'be-\u009f', 'be- ', 'be- ']) {
     assert.ok(L.validateRow({ id, status: 'unknown', reason: 'closed' }, optionsFor('bigecho')).length > 0, JSON.stringify(id));
   }
 });
 
-test('checkLines: 対になっていないサロゲートを含む行は誤り（決まった書き方・UTF-8 にできない。format.py は誤りにする）', { todo: 'C7-05: checkLines は通し、公開の組み直しで初めて止まる' }, () => {
+test('checkLines: 対になっていないサロゲートを含む行は誤り（決まった書き方・UTF-8 にできない。format.py は誤りにする）', () => {
   const header = L.canonicalJson(L.headerFor('bigecho'));
   for (const line of ['{"id":"a\\ud800","reason":"closed","status":"unknown"}', '{"detail":"x\\udc00","id":"a","reason":"closed","status":"unknown"}']) {
     assert.ok(L.checkLines(`${header}\n${line}\n`, { name: 'bigecho' }).errors.length > 0, line);
   }
 });
 
-test('validateRow: JSON に無い値（BigInt）でも例外を投げず誤りを返す（lib の「誤ったデータでも投げない」の約束）', { todo: 'C7-09: 誤りの文を作る JSON.stringify が BigInt で投げる。JSON から来ないので実害は小さい' }, () => {
+test('validateRow: JSON に無い値（BigInt）でも例外を投げず誤りを返す（lib の「誤ったデータでも投げない」の約束）', () => {
   assert.ok(L.validateRow({ id: 'a', status: 'unknown', reason: 10n }, optionsFor('bigecho')).length > 0);
 });
 
@@ -1168,7 +1182,7 @@ test('変換の性質（実データ）: 2 回かけても同じ・入力を書�
       if (d0.length) problems.push(`${name}: 同じ入力で 2 回目が違う ${d0.length} 店（${d0.slice(0, 3).join(', ')}）`);
       for (let round = 0; round < (DEEP ? 3 : 1); round += 1) {
         const shuffled = rowMap(name, a.convert(a.make(doc, r.shuffle(entries)), TODAY));
-        // detail（画面に出さない内部の理由）だけの違いは下の todo の試験で数える（C7-08）
+        // detail（画面に出さない内部の理由）だけの違いは下の試験で数える（C7-08。直ったので todo を外した）
         const d1 = diffMaps(withoutDetail(full), withoutDetail(shuffled));
         if (d1.length) problems.push(`${name}: 店の順を入れ替えると違う ${d1.length} 店（${d1.slice(0, 3).join(', ')}）\n    ${firstDifference(full.get(d1[0]), shuffled.get(d1[0]))}`);
         const today = r.pick(['2026-12-03', '2026-12-29', '2027-01-04', '2027-01-31', '2027-03-01', '2027-06-30']);
@@ -1257,10 +1271,11 @@ test('変換の性質（実データ）: 1 店の元データを壊しても（�
 // 元データの欄が無い・null の店（取得の形が変わった・古い記録）は、告知が無いとみなさない（SPEC 5.11 のジャンカラの決まりと同じ考え。
 // 「特別期間の表が無ければ、その期間に通常料金を出さない」）。告知の欄を消すと、不明だった店が金額のある店になる・期間が消える、を数える
 test('変換の性質（実データ）: 告知の欄が無い・null の店を「告知なし」として金額を出さない',
-  { skip: !HAS_SOURCE && '実データ（source/）がありません', todo: 'C7-07: ビッグエコーの notice・歌広場の notices・まねきねこの news は、欄が無い・null だと告知なしとして読む', timeout: 120000 }, async () => {
+  { skip: !HAS_SOURCE && '実データ（source/）がありません', timeout: 120000 }, async () => {
     const adapters = await chainAdapters();
     const found = [];
-    const fields = { jankara: ['alert_texts', 'alerts'], bigecho: ['notice'], maneki: ['news', 'notices'], megabig: ['notices'], utahiro: ['notices'], joysound: ['notices'] };
+    // まねきねこの pages は、絵のページ（料金が画像）を見分ける欄。無いと文字の表だけを読む（C7-07）。ビッグエコーの price_notes も告知を読む場所
+    const fields = { jankara: ['alert_texts', 'alerts'], bigecho: ['notice', 'price_notes'], maneki: ['news', 'notices', 'pages'], megabig: ['notices'], utahiro: ['notices'], joysound: ['notices'] };
     const r = rngOf(SEED + 8);
     const periods = (row) => [row.schedule?.regular, row.schedule?.solo].filter(Boolean).flatMap((p) => p.periods).length;
     for (const [name, keys] of Object.entries(fields)) {
@@ -1271,11 +1286,16 @@ test('変換の性質（実データ）: 告知の欄が無い・null の店を�
       const entries = DEEP ? a.list(doc) : pickEntries(r, a.list(doc), 60);
       const before = rowMap(name, a.convert(a.make(doc, entries), TODAY));
       for (const field of keys) {
-        for (const mode of ['delete', 'null']) {
+        // 型の違い（数・オブジェクト・文字列と配列の取り違え）も、欄が無いのと同じに扱う
+        for (const mode of ['delete', 'null', 'number', 'object', 'swapped']) {
           const changed = entries.map(([id, shop]) => {
             const copy = clone(shop);
+            if (!copy || typeof copy !== 'object' || !(field in copy)) return [id, copy];
             if (mode === 'delete') delete copy[field];
-            else copy[field] = null;
+            else if (mode === 'null') copy[field] = null;
+            else if (mode === 'number') copy[field] = 0;
+            else if (mode === 'object') copy[field] = {};
+            else copy[field] = typeof copy[field] === 'string' ? [copy[field]] : JSON.stringify(copy[field]);
             return [id, copy];
           });
           const after = rowMap(name, a.convert(a.make(doc, changed), TODAY));
@@ -1292,7 +1312,7 @@ test('変換の性質（実データ）: 告知の欄が無い・null の店を�
   });
 
 test('変換の性質（実データ）: 店の順を入れ替えても、detail を含めて本体のバイト列が同じ（06 §1 の差分配信のため）',
-  { skip: !HAS_SOURCE && '実データ（source/）がありません', todo: 'C7-08: メガビッグの「ほかの店の告知の期間の中で取った表」の detail が、同じ始まり・同じ確認日時で終わりの違う告知の並びに依る', timeout: 120000 }, async () => {
+  { skip: !HAS_SOURCE && '実データ（source/）がありません', timeout: 120000 }, async () => {
     const adapters = await chainAdapters();
     const r = rngOf(SEED + 9);
     const found = [];

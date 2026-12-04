@@ -51,10 +51,11 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
+        # 版は requirements*.txt で == に固定してある（SEC-02）
         run: |
           python -m pip install -r requirements.txt
           # OCR関連のテストもRefreshで実行するため、data-safety.ymlと同じ依存関係を入れる。
-          python -m pip install "pillow>=10,<12" "numpy>=1.26,<3" "pytesseract>=0.3.13,<1"
+          python -m pip install -r requirements-tesseract.txt
 
       # v2 の関門（落ちると巡回も v2 の公開もしない）。v3 の試験（tests/test_v3_*.py）は入れない: v3 の失敗や、v3 の試験が
       # 縛られている実データ（chains.json など）の変化で、巡回と v2 の公開を止めない。v3 の試験は data-safety.yml が PR と
@@ -64,6 +65,10 @@ jobs:
         env:
           JANKARA_TESTING: '1'
         run: |
+          # 試験の出力に出る ::error:: などを、本物の注記にしない（AUTO-04）。試験の間だけ、推測できない合言葉で止める
+          stop_token="$(python -I -c 'import secrets; print(secrets.token_hex(16))')"
+          echo "::stop-commands::${stop_token}"
+          trap 'echo "::${stop_token}::"' EXIT
           python - <<'EOF'
           import sys
           import unittest
@@ -81,8 +86,8 @@ jobs:
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_TOKEN: ${{ secrets.PROXY_TOKEN }}
           PROXY_ENDPOINT: ${{ secrets.PROXY_ENDPOINT }}
+        # requests・PySocks は requirements.txt（版を固定）で入れてある
         run: |
-          python -m pip install -q "requests>=2.32,<3" "PySocks>=1.7,<2"
           python scripts/proxy_env.py
 
       - name: Update shops
@@ -200,12 +205,17 @@ jobs:
         continue-on-error: true
         run: python scripts/monitor_freshness.py --max-hours 72
 
+      # v2 の公開か配信の確認が失敗したときだけ、この issue と赤い実行にする。v3 の知らせ（partial・failed・skipped）は
+      # 次の段が別の題の issue に書く（AUTO-03）。値は env で渡し、run: の中に ${{ }} を展開しない（SEC-04）
       - name: Notify maintainers about refresh failure or recovery
         if: always()
         id: notification
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          FRESHNESS_OUTCOME: ${{ steps.freshness.outcome }}
+          V3_RESULT: ${{ steps.publish.outputs.v3 }}
           V3_REASONS: ${{ steps.publish.outputs.v3_reasons }}
         shell: bash
         run: |
@@ -214,13 +224,11 @@ jobs:
           # 一部の店やチェーンの取得失敗は、公開の検査がその店かチェーンだけを外して吸収する。
           # 長く取れないチェーンは publish.py が 14 日で金額を配るのをやめるので、人の対応は要らない。
           # 通知するのは、公開そのものか配信の確認が失敗したときだけ
-          for outcome in "${{ steps.publish.outcome }}" "${{ steps.freshness.outcome }}"; do
+          for outcome in "$PUBLISH_OUTCOME" "$FRESHNESS_OUTCOME"; do
             if [[ "$outcome" != "success" ]]; then failed=1; fi
           done
-          # v3 だけが失敗した回（v2 は公開できた）も知らせる。v3 は前回のまま配られ続ける
-          v3='${{ steps.publish.outputs.v3 }}'
-          if [[ "${{ steps.publish.outcome }}" == "success" && "$v3" != "ok" ]]; then failed=1; fi
-          # v3 の結果の読み方（ocr.yml と同じ）
+          # v3 の結果の読み方（本文に添えるだけ。ocr.yml と同じ）
+          v3="${V3_RESULT:-}"
           case "$v3" in
             ok) v3_note='' ;;
             '') v3_note='v3 の結果がありません（publish が途中で止まりました。v3 の失敗とは限りません。publish のログを見てください）' ;;
@@ -235,7 +243,7 @@ jobs:
           if [[ "$failed" == 1 ]]; then
             body="$(printf 'Refreshの失敗・配信鮮度の異常を検出しました。\n\n実行ログ: %s\n\npublish=%s / v3=%s / manifest=%s\n%s\n\n個別ステップの結果と公開manifestを確認してください。古い正常データは残し、検査を無効化しないでください。\n' \
               "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              "${{ steps.publish.outcome }}" "${v3:-none}" "${{ steps.freshness.outcome }}" "$v3_note")"
+              "$PUBLISH_OUTCOME" "${v3:-none}" "$FRESHNESS_OUTCOME" "$v3_note")"
             if [[ -z "$current" ]]; then
               gh issue create --title "$title" --body "$body"
             else
@@ -246,8 +254,67 @@ jobs:
             gh issue close "$current" --reason completed
           fi
 
-      - name: Fail run when a step failed
-        if: steps.publish.outcome == 'failure' || steps.freshness.outcome == 'failure' || steps.notification.outcome == 'failure' || (steps.publish.outcome == 'success' && steps.publish.outputs.v3 != 'ok')
+      # v3 の知らせは、v2 とは別の題の issue に書く（v2 の失敗が毎日の v3 の知らせに埋もれないように。AUTO-03）。
+      # partial（公開はした。知らせることがある）・failed（公開できず、前回の v3 が配られ続ける）・skipped（v2 を公開できず
+      # v3 の段に進まなかった）はこの issue に書き、実行は失敗にしない（v3 を読むアプリはまだ配っていない。failed は
+      # ::error:: の注記を出す）。結果と理由（v3_reasons）が前回の書き込みと同じ間は書き足さない。ok の回に閉じる。
+      # 結果が空（publish が動かなかった・途中で止まった）回は v3 の issue に触れない（v2 の issue が知らせる）
+      - name: Report v3 notices
+        id: v3notice
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          V3_RESULT: ${{ steps.publish.outputs.v3 }}
+          V3_REASONS: ${{ steps.publish.outputs.v3_reasons }}
         run: |
-          echo "::error::Publishing, v3 publishing (v3=${{ steps.publish.outputs.v3 }}) or manifest validation failed. Published data remains protected."
+          set -euo pipefail
+          title='[Data CI] v3 notice'
+          run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          case "${V3_RESULT:-}" in
+            ok) note='' ;;
+            '') echo "v3 の結果がありません（publish が動かなかったか、途中で止まりました）。v3 の issue には触れません"
+                exit 0 ;;
+            partial) note='v3 は公開しましたが、知らせることがあります（前回のまま残した名前・実データの試験・規則の期限など。publish のログの ::error::・::warning:: を見てください）' ;;
+            skipped) note='v2 を公開できなかったので、v3 の段に進んでいません（v2 の issue も見てください）' ;;
+            *) note='v2 は公開できましたが、v3 の公開に失敗しました（v3 は前回のまま配られ続けます）' ;;
+          esac
+          current="$(gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title=="[Data CI] v3 notice") | .number' | head -n 1)"
+          if [[ "$V3_RESULT" == ok ]]; then
+            if [[ -n "$current" ]]; then
+              gh issue comment "$current" --body "v3 の知らせが無くなりました（v3=ok）: ${run_url}"
+              gh issue close "$current" --reason completed
+            fi
+            exit 0
+          fi
+          if [[ "$V3_RESULT" == partial ]]; then level=warning; else level=error; fi
+          echo "::${level}::v3=${V3_RESULT}（理由: ${V3_REASONS:-なし}）。issue「${title}」に書きます（この実行は v3 の知らせでは失敗にしません）"
+          # 前回と同じ結果と理由なら書き足さない（本文の最後の行の印で比べる。人のコメントは印が無いので数えない）
+          marker="<!-- v3-notice: ${V3_RESULT} / ${V3_REASONS:-} -->"
+          if [[ -n "$current" ]]; then
+            last="$(gh issue view "$current" --json body,comments \
+              --jq '[.body] + [.comments[].body] | map(select(contains("<!-- v3-notice:"))) | last // ""')"
+            last="${last//$'\r'/}"
+            if grep -qxF -- "$marker" <<<"$last"; then
+              echo "前回と同じ結果と理由なので、issue #${current} には書き足しません"
+              exit 0
+            fi
+          fi
+          body="$(printf 'v3 の公開の知らせです（v2 の公開とは別の issue です）。\n\n実行ログ: %s\n\nv3=%s\n%s\nv3 の理由: %s\n\n%s\n' \
+            "$run_url" "$V3_RESULT" "$note" "${V3_REASONS:-なし}" "$marker")"
+          if [[ -z "$current" ]]; then
+            gh issue create --title "$title" --body "$body"
+          else
+            gh issue comment "$current" --body "$body"
+          fi
+
+      # v2 の公開・配信の確認・通知の段の失敗だけで実行を失敗にする（v3 の知らせでは失敗にしない。AUTO-03）
+      - name: Fail run when a step failed
+        if: steps.publish.outcome == 'failure' || steps.freshness.outcome == 'failure' || steps.notification.outcome == 'failure' || steps.v3notice.outcome == 'failure'
+        env:
+          V3_RESULT: ${{ steps.publish.outputs.v3 }}
+        run: |
+          echo "::error::Publishing, manifest validation or the notification failed (v3=${V3_RESULT:-none}). Published data remains protected."
           exit 1

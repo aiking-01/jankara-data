@@ -131,6 +131,32 @@ class RawAndPublishedTests(unittest.TestCase):
         v._maneki_raw({"tables": []}, {"tables": [[["30分", 1, 2, 3, 4]]]}, "mn-x", issues)
         self.assertTrue(any("突然消失" in issue for issue in issues))
 
+    def test_announcement_fields_are_required(self):
+        # C7-07: 変換は告知の欄の無い店を「告知なし」とせず読まないので、取得が必ず書く欄の欠けは取得の異常にする（空の値は通す）
+        page = {"chars": 10, "paths": 0, "images": 0, "table": True, "image_area": 0.0}
+        cases = [
+            (v._bigecho_raw, "be-1", {"sections": [], "notice": "", "price_notes": []}, ("notice", "price_notes")),
+            (v._maneki_raw, "mn-x", {"tables": [], "extract": 2, "pdfs": 1, "notices": [], "news": [], "pages": [page]},
+             ("notices", "news", "pages")),
+            (v._megabig_raw, "mb-1", None, ("notices", "links")),
+        ]
+        megabig = {"sections": [{"header": ["30分", "会員"], "rows": [["月～金", "300"]]}], "notices": [], "links": []}
+        for check, key, record, fields in cases:
+            record = record or megabig
+            issues = []
+            check(record, None, key, issues)
+            self.assertEqual(issues, [], key)
+            for field in fields:
+                for broken in ({k: x for k, x in record.items() if k != field}, {**record, field: None}):
+                    issues = []
+                    check(broken, None, key, issues)
+                    self.assertTrue(issues, f"{key} {field}")
+        # 状態のある記録（PDF を読んでいない）は欄が無くてよい（閉店の記録は取得が news も書かない）
+        issues = []
+        v._maneki_raw({"tables": [], "extract": 2, "status": "no-pdf", "pdfs": 0, "news": []}, None, "mn-x", issues)
+        v._maneki_raw({"status": "closed", "checked_at": 1, "extract": 2, "tables": []}, None, "mn-x", issues)
+        self.assertEqual(issues, [])
+
     def test_ocr_output_without_table_rejected(self):
         issues = []
         v._ocr({"chain": "カラオケ館", "reads": ["Gateway timeout and this is not a price table"], "url": "https://karaokekan.net/x"},

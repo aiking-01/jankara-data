@@ -9,6 +9,11 @@ publish.py は、長く確かめられていない店の金額を配らない（
 tried には、取りに行ったのに確かめられなかった店（通信の失敗など）を {最後に試した日時, 続けて失敗した回数} で残す。
 crawl_plan.py は、失敗が続く店を毎回は取りに行かない（公式サイトへの無駄なリクエストを減らす）。
 lists には、店の一覧を最後に取り直せた日時を残す（週 1 回の取り直しを、曜日ではなく経過日数で決める）。
+lists の chains_accepted は、取り直した一覧が検査を通った（前回に戻されなかった）日時、chains_rejected は検査が
+前回に戻した取り直しの日時（どちらも validate_data.py が書く）。
+検査が一覧を前回に戻しても lists.chains は進めたままにする（戻すと翌日また一覧を取り直し、公式サイトへの取得が増える）。
+戻されたことは、chains_accepted が古くなることで monitor_freshness.py が知らせる。
+検査で外して隔離した店（source/quarantine.json）は、元データに無くても日時を残す（毎回「新しい店」として取り直さない）。
 
 使い方:
   python scripts/seen.py mark                 確かめた日時を移し、失敗の記録を更新する
@@ -26,6 +31,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SEEN_FILE = ROOT / "source" / "seen.json"
 SCHEMA_VERSION = 1
+QUARANTINE_FILE = "source/quarantine.json"
+# 店の一覧を取り直して、検査を通った日時（lists の名前）
+LIST_ACCEPTED = "chains_accepted"
+# 取り直したが検査が前回に戻した回の lists.chains（その取り直しを後で受け入れたことにしない）
+LIST_REJECTED = "chains_rejected"
 # 配信名と元データ。カラオケ館（OCR）、BanBan と ROUND1（目視の承認）は巡回の仕組みが別なので含めない
 TRACKED = {
     "jankara": "source/prices.json",
@@ -87,14 +97,31 @@ def block_for(doc: dict, previous: dict) -> dict:
     return {key: max(previous.get(key, 0), checked_at(item)) for key, item in records(doc).items()}
 
 
+def quarantined(root: Path = ROOT) -> dict[str, set]:
+    """validate_data.py の修復が元データから外して隔離した店（元データのパス → ID）。読めなければ空。"""
+    try:
+        sources = json.loads((root / QUARANTINE_FILE).read_text(encoding="utf-8")).get("sources")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(sources, dict):
+        return {}
+    return {f"source/{name}.json": set(block) for name, block in sources.items() if isinstance(block, dict)}
+
+
 def mark(root: Path = ROOT, path: Path | None = None) -> dict:
     state = load(path)
+    held = quarantined(root)
     for source in TRACKED.values():
         file = root / source
         if not file.exists():
             continue
         doc = json.loads(file.read_text(encoding="utf-8"))
-        state["files"][source] = block = block_for(doc, state["files"].get(source, {}))
+        previous = state["files"].get(source, {})
+        state["files"][source] = block = block_for(doc, previous)
+        # 隔離した店は元データに無いが、最後に取りに行った日時を残して 3 日に 1 回の周期で取る（AUTO-02）
+        for key in held.get(source, ()):
+            if key not in block and key in previous:
+                block[key] = previous[key]
         # 試した後に確かめられた店は失敗の記録を消す。確かめられなかった店は失敗の回数を 1 つ増やす
         tried = state["tried"].get(source, {})
         for key, (attempt, failures) in list(tried.items()):

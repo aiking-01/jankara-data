@@ -31,7 +31,8 @@ dist/v3/f/<name>.<from>-<to>.d.xz（差分）（schema/v3/SPEC.md 2 章）。
    変わった名前は、その名前の前の版（dist/v3/history.json の、manifest が指したことのある seq の新しい 7 つ）それぞれから
    差分を作り、自分で当てて今の版になることを確かめ、xz が本体の xz の半分未満なら f/<name>.<from>-<rev>.d.xz に書いて
    項目の d に {"<from>": {"xz", "size"}} を載せる。前の版の本体は dist/v3/f/ に残したものを読む（git の履歴は読まない）。
-   同じパスに違うバイト列があれば、何も書き換えずに失敗する。f/ を書いてから manifest を書き、それから history.json を書く。
+   同じパスに違うバイト列（manifest を書く前に止まった公開の残り）があれば、そのパスは書き換えず、rev を 1 つ進めて作り直す
+   （REV_RETRIES 回まで。超えたら何も書き換えずに失敗する）。f/ を書いてから manifest を書き、それから history.json を書く。
    files が前回とまったく同じなら manifest を書き直さない（新しい rev を出さない）。
 4. 古い f/ を片付ける。今の manifest が指す本体と差分、history.json の版の本体（差分の基点）、manifest から外れて 24 時間以内のものは残す。
    外れた時刻は dist/v3/retired.json（{"f/<file>": 外れた UNIX 秒}）に残す。記録の無いファイルは、見つけた時刻から数える。
@@ -40,7 +41,7 @@ dist/v3/f/<name>.<from>-<to>.d.xz（差分）（schema/v3/SPEC.md 2 章）。
 使い方: python scripts/v3/publish_v3.py [--root <jankara-data>] [--now <UNIX 秒>]
 終了コード: 0 は manifest が正しい組を指している（検査に通らず前回のまま残した名前があっても 0。::error:: で知らせる）。
 1 は manifest を書き換えていない（前回の manifest が指す組はそのまま。必須の名前がそろわない、前の manifest が読めない、
-同じパスに違う中身、lib を動かせない、書いた f/ を読み直せない）。f/ に書いた新しいファイルは残りうるが、manifest から
+rev を進めても同じパスに違う中身、lib を動かせない、書いた f/ を読み直せない）。f/ に書いた新しいファイルは残りうるが、manifest から
 指されないので、片付けが 24 時間後に消す（CI では push_data.sh が dist/v3 を前回に戻す）。manifest を書いた後の
 history.json・retired.json の書き込みで止まった回も、manifest は正しい組を指している（次の回が前の manifest から作り直す）。
 """
@@ -71,6 +72,9 @@ ROOT = HERE.parents[1]
 LIB = HERE / "lib.mjs"
 JST = timezone(timedelta(hours=9))
 RETIRE_SECONDS = 24 * 3600
+# 書くパスに違う中身が既にある（中断した公開の残り）とき、rev を 1 つずつ進めてやり直す回数の上限（C7-10）。
+# 残りは中断 1 回につき 1 つの rev にしかできないので、これを超えるのは中断が続いた・外から書かれたときだけ（公開を止める）
+REV_RETRIES = 50
 RETIRED_FILE = "retired.json"
 # build/v3 の、前回の項目を残す名前の記録（convert_v3.mjs と validate_data.py --stage v3 --repair が書く）
 CONVERT_FILE = "convert.json"
@@ -416,6 +420,11 @@ def _with_deltas(entry: dict, deltas: dict) -> dict:
     return fixed
 
 
+def _differs(path: Path, data: bytes) -> bool:
+    """path に data と違う中身が既にあるか。"""
+    return path.exists() and path.read_bytes() != data
+
+
 def make_deltas(out: Path, name: str, body: v3.Body, body_xz: int, seq: int, bases: list) -> tuple[dict, dict]:
     """前の版 bases から今の版（seq）への差分。(d, {パス: xz のバイト列})。
 
@@ -619,19 +628,36 @@ def _publish(root, build, out, manifest_path, previous, now, node, lib, work, re
         _write_history(out, new_history)
         collect_garbage(out, referenced(files, new_history), previous_paths, now, result, previous["rev"])
         return
+    # 書くパス（f/<name>.<rev>.jsonl.xz と f/<name>.<from>-<rev>.d.xz）に違う中身が既にあれば、それは前の manifest より新しい
+    # rev の、manifest を書く前に止まった公開の残り（前の manifest・history の seq は前の rev 以下なので、指されていない）。
+    # 同じパスは書き換えず、rev を 1 つ進めて作り直す（時計が前の rev より遅れている間は rev が前の rev + 1 に決まり、
+    # 中断の後に本体が変わると、時計が追いつくまで同じパスにぶつかり続けるため。C7-10）。同じ中身ならそのまま使う
     rev = max((previous["rev"] if previous else 0) + 1, now)
-    writes, delta_writes = {}, {}
-    for name, data in changed.items():
-        files[name]["seq"] = rev
-        bases = [seq for seq in history.get(name, []) if seq < rev][-DELTA_BASES:]
-        deltas, found = make_deltas(out, name, bodies[name], len(data), rev, bases)
-        files[name] = _with_deltas(files[name], deltas)
-        for rel, delta in sorted(found.items()):
-            delta_writes[out / rel] = (name, delta)
-        writes[out / file_path(name, rev)] = (name, data)
-    for path, (_, data) in [*writes.items(), *delta_writes.items()]:
-        if path.exists() and path.read_bytes() != data:
-            raise PublishError(f"f/{path.name} に違う中身が既にあります（同じパスは書き換えません）")
+    planned = {name: files[name] for name in changed}
+    clashes = []
+    for _ in range(REV_RETRIES + 1):
+        writes, delta_writes = {}, {}
+        clash = next((out / file_path(name, rev) for name, data in changed.items()
+                      if _differs(out / file_path(name, rev), data)), None)
+        if clash is None:
+            for name, data in changed.items():
+                bases = [seq for seq in history.get(name, []) if seq < rev][-DELTA_BASES:]
+                deltas, found = make_deltas(out, name, bodies[name], len(data), rev, bases)
+                files[name] = _with_deltas({**planned[name], "seq": rev}, deltas)
+                for rel, delta in sorted(found.items()):
+                    delta_writes[out / rel] = (name, delta)
+                writes[out / file_path(name, rev)] = (name, data)
+            clash = next((path for path, (_, data) in delta_writes.items() if _differs(path, data)), None)
+        if clash is None:
+            break
+        clashes.append(f"f/{clash.name}")
+        rev += 1
+    else:
+        raise PublishError(f"{clashes[-1]} に違う中身が既にあります（同じパスは書き換えません。rev を {REV_RETRIES} 回進めても"
+                           f"空いたパスがありません: {', '.join(clashes[:3])} ほか）")
+    if clashes:
+        result.warnings.append(f"{', '.join(clashes[:3])}{' ほか' if len(clashes) > 3 else ''} に違う中身が既にありました"
+                               f"（manifest を書く前に止まった公開の残り）。書き換えずに rev を {rev} まで進めて公開します")
     manifest = {"format": v3.FORMAT, "rev": rev, "published_at": now, "requires": [], "files": files}
     errors = run_lib({"manifest": manifest}, node=node, lib=lib, work=work)["manifest"]
     if errors:

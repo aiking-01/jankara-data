@@ -356,6 +356,45 @@ test('noticeSpans: 年は、店を読んだ日に近い年と、告知の日の 
   assert.equal(undated, '年末年始は料金が異なる場合がございます');
 });
 
+// ---- IMUTATE-02: 字間の空いた日付（「1 2月1 日」「1月1 0日」）----
+
+// 河原町本店の 2026-12-02 の PDF の 2 ページ目（source/maneki_prices.json の notices[1] の文そのまま）。12/1〜1/11 の全日に
+// 「特別平日・特別土曜・特別金曜・特別日曜」が付いた営業カレンダーで、日付の字間が空いている
+const KAWARAMACHI = 'mn-kawaramachi-honten-store';
+const KAWARAMACHI_CALENDAR = "月 火 水 木 金 土 日 1 2月1 日 1 2月2日 1 2月3日 1 2月4日 1 2月5日 1 2月6日 1 2月7日 1 2月8日 1 2月9日 12月1 0日 1 2月1 1 日 1 2月1 2日 1 2月1 3日 1 2月1 4日 1 2月1 5日 1 2月1 6日 1 2月1 7日 1 2月1 8日 1 2月1 9日 1 2月2 0日 1 2月2 1 日 1 2月2 2日 1 2月2 3日 1 2月2 4日 1 2月2 5日 1 2月2 6日 1 2月2 7日 1 2月2 8日 1 2月2 9日 1 2月3 0日 1 2月3 1 日 1月1 日 1月2日 1月3日 1月4日 1月5日 1月6日 1月7日 1月8日 1月9日 1月1 0日 1月1 1 日 12月営業カレンダー 特別平日 特別平日 特別土曜 特別土曜 特別土曜 特別土曜 特別土曜 特別土曜 特別土曜 特別土曜 特別平日 特別平日 特別平日 特別土曜 特別土曜 特別日曜 特別平日 特別平日 特別土曜 特別日曜 特別平日 特別平日 特別平日 特別金曜 特別金曜 特別土曜 特別日曜 特別平日 特別平日 特別平日 特別平日 特別金曜 特別土曜 特別平日 特別平日 特別平日 特別金曜 特別平日 特別平日 特別金曜 特別土曜 特別日曜";
+
+test('IMUTATE-02: 字間の空いた日付の告知は、読んだ日をずらしても店を notice_unclear にする（12 月の日を 2 月と読み、1/10・1/11 に通常の表を出さない）', () => {
+  for (const days of [0, 30, 40]) {
+    const shop = shop2(KAWARAMACHI);
+    shop.notices = [...shop.notices, { page: 2, table: false, text: KAWARAMACHI_CALENDAR }];
+    shop.last_modified = 'Tue, 01 Dec 2026 02:24:28 GMT';
+    shop.checked_at = 1796179510 + days * 86400; // 2026-12-02 の取得から 0・30・40 日（PDF は変わらない）
+    const today = jstDate(shop.checked_at);
+    const row = convertShop(KAWARAMACHI, shop, { today, readDate: today, looks: LOOKS2 });
+    assertValid(row);
+    assert.deepEqual([row.status, row.reason], ['unknown', 'notice_unclear'], `${days} ${row.detail ?? ''}`);
+    assert.match(row.detail, /^notice-date-gap /, String(days));
+  }
+});
+
+test('IMUTATE-02: noticeSpans は、つなぐと月・日になる字間の空いた数字（「1 2月」「1月1 0日」「1月1 1 日」）を splitDate に返す', () => {
+  const today = dayNumber('2026-12-02');
+  for (const text of ['1 2月1 日～1 2月3日は特別料金です', '1月1 0日は特別料金です', '1月1 1 日・12日は休業します', '1 2月1日は特別料金です']) {
+    const { splitDate } = noticeSpans([{ text, reference: null }], today);
+    assert.ok(splitDate, text);
+  }
+  // つないでも月・日にならない並び（前の数は別の欄の数）は、今までどおり後ろの日付を読む
+  let found = noticeSpans([{ text: '特別2 1月3日は特別料金です', reference: null }], today);
+  assert.equal(found.splitDate, null);
+  assert.deepEqual(found.spans.map((span) => [fromDayNumber(span.start), fromDayNumber(span.end)]), [['2027-01-03', '2027-01-03']]);
+  // 料金表の数字の並び（「5 5月~金」= 55 と 月~金）・時刻（「1 0:00」）・字間の無い日付は止めない
+  for (const text of ['未実施 18:00 翌7:00 5 5月~金・祝前 土・日・祝', '1 0:00から営業 12月24日は特別料金', '12月24日・25日は特別料金です']) {
+    assert.equal(noticeSpans([{ text, reference: null }], today).splitDate, null, text);
+  }
+  // 月/日 の形（カレンダーの「通常1 1/17」= 枠の語と日付）は、字間の割れと区別できないが、今のデータでは枠の語なので止めない
+  assert.equal(noticeSpans([{ text: '通常1 1/17 1/18', reference: null }], today).splitDate, null);
+});
+
 // ---- 変換した日（today）に依らない（SPEC 5.8「変換した日」） ----
 
 test('変換した日に依らない: 写した 23 店と、告知を足した店の出力は、today を 2026-11-30 から 2026-12-31 まで進めてもバイト単位で同じ', () => {
@@ -946,6 +985,49 @@ test('パターンの表: 時間帯の欄の「(週末6:00)」は帯の終わり
   const shop = shopOf('mn-kawaguchi-ryoke-store');
   for (const token of shop.tables[0]) if (token[0] === '（週末5:00）') token[0] = '（週末1:00）';
   assert.deepEqual(reasonOf(convert('mn-kawaguchi-ryoke-store', shop)), ['unknown', 'notice_unclear', 'pattern-row-note 夜 (週末1:00)']);
+});
+
+test('MK-01: 時間帯の欄の「(週末h:mm)」を通すのは、夜の行（最後の帯）の終わりの時刻に付いたものだけ。昼の行・始まりの時刻の横は読まない', () => {
+  const moroyama = (edit) => {
+    const shop = shop2('mn-moroyama-store');
+    edit(shop.tables[0]);
+    return convert2('mn-moroyama-store', shop);
+  };
+  // 昼の行の終わり（18:00）の右の「（週末20:00）」（夜の行の「0:00（週末6:00）」と同じ並び）: 週末は昼の料金が 20 時までとも読め、
+  // 夜の帯と重なる
+  let row = moroyama((raw) => {
+    const end = raw.find((t) => t[0] === '18:00' && t[2] === 262.8);
+    end[1] = 134.8;
+    end[3] = 153;
+    raw.push(['（週末20:00）', 158.2, 262.1, 198.6, 269.3]);
+  });
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'pattern-row-note 昼 (週末20:00)']);
+  // 夜の行の始まり（18:00）のすぐ下の「（週末17:00）」: 週末は夜が 17 時からとも読める（前は 1440 分を足して閉店とみなし通していた）
+  row = moroyama((raw) => { raw.push(['（週末17:00）', 158.2, 351, 198.6, 358.2]); });
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'pattern-row-note 夜 (週末17:00) (週末6:00)']); // 行の語を全部並べる
+  // 今のデータの「（週末6:00）」を夜の行の始まりのすぐ下へ動かしたもの
+  row = moroyama((raw) => {
+    const token = raw.find((t) => t[0] === '（週末6:00）');
+    token[2] = 351;
+    token[4] = 358.2;
+  });
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'pattern-row-note 夜 (週末6:00)']);
+  // 終わりの時刻の横でも、翌日の正午より後（「（週末17:00）」に 1440 分を足した翌 17 時）は閉店の時刻ではない
+  row = moroyama((raw) => { raw.find((t) => t[0] === '（週末6:00）')[0] = '（週末17:00）'; });
+  assert.deepEqual(reasonOf(row), ['unknown', 'notice_unclear', 'pattern-row-note 夜 (週末17:00)']);
+  // 今のデータのまま（夜の行の終わり 0:00 の横）は読む
+  assert.equal(convert2('mn-moroyama-store').status, 'priced');
+});
+
+test('MK-03: laterCloseOnly は開店が早まる文（「※土日は10時から営業」）を通さない。閉店が遅い日の文だけ', () => {
+  const bands = { firstStart: 11 * 60, latestEnd: 26 * 60 };
+  for (const text of ['※土日は10時から営業', '※土日は10:00より営業', '※週末は9時~営業', '※土日祝は10時からの営業となります']) {
+    assert.equal(laterCloseOnly(text, bands), false, text);
+  }
+  // 閉店が遅い日の文は今までどおり（日付の「26日から」・「以降」は時刻ではない）
+  for (const text of ['※週末、26日以降は翌5時まで営業中です。(夜フリータイムは翌4時まで)', '※26日から翌5時まで営業', '※Bは翌3時まで']) {
+    assert.equal(laterCloseOnly(text, bands), true, text);
+  }
 });
 
 test('パターンの表の注記の言い方違い: 「1名様あたりの室料価格」「非会員の方、1名様でのご利用の場合は…」「一人カラオケ料金は別途」は 1 名様を "?" にして読む', () => {

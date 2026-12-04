@@ -114,8 +114,11 @@ function hoursOfEvent(event, week) {
 export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   const bad = (reason, detail, extra) => unknownRow(id, reason, { detail, ...extra });
   if (!shop || typeof shop !== 'object') return bad('not_collected', 'record');
+  // 告知の欄は取得が必ず書く（update_utahiro_prices.py。表の無いページでも []）。欄が無い・null・型が違う店は、
+  // 告知が無いと決められないので読まない（C7-07。空の配列だけが「告知なし」）
+  if (!Array.isArray(shop.notices) || shop.notices.some((text) => typeof text !== 'string')) return bad('not_collected', 'fields-missing notices');
   const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
-  const analysis = analyzeNotices(shop.notices ?? [], { today, captured, strict: true });
+  const analysis = analyzeNotices(shop.notices, { today, captured, strict: true });
   let v2 = convertUtahiro(shop);
   // 帯が時刻で書いてあり（「8:00~18:00」「18:00~翌8:00」）、どの曜日も開店から閉店までを覆う店は、書いてある時刻のまま帯にする
   // （2026-11-30 の uh-131）。営業時間の変更の告知がある店は、変わった時間を帯が覆うか分からないので今までどおり読まない

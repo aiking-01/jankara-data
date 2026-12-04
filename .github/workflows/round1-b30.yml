@@ -33,8 +33,9 @@ jobs:
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_TOKEN: ${{ secrets.PROXY_TOKEN }}
           PROXY_ENDPOINT: ${{ secrets.PROXY_ENDPOINT }}
+        # 版を固定した部品（requirements.txt。requests・PySocks も入る。SEC-02）
         run: |
-          python -m pip install -q "requests>=2.32,<3" "PySocks>=1.7,<2"
+          python -m pip install -q -r requirements.txt
           python scripts/proxy_env.py
 
       - name: Extract and publish reviewed B-30 prices
@@ -56,7 +57,7 @@ jobs:
           fi
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends tesseract-ocr
-          python -m pip install "requests>=2.32,<3" "pillow>=10,<12" "numpy>=1.26,<3" "pytesseract>=0.3.13,<1"
+          python -m pip install -r requirements-tesseract.txt
           # 公式サイトの画像を読むときだけプロキシを通す。push_data.sh の git push は通さない
           HTTP_PROXY="${CRAWL_PROXY:-}" HTTPS_PROXY="${CRAWL_PROXY:-}" python ocr/run_round1_b30.py --config ocr/round1_b30_targets.json --output source/round1_b30.json --work work/round1_b30
           publish="$(python - <<'PY'

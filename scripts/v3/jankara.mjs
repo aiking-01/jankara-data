@@ -615,6 +615,9 @@ export function splitTabs(tabs, tables, runs) {
   return mergePeriods(pieces);
 }
 
+// 2 つ目以降の期間タブを "?" にした期間のラベルに足す理由（画面に出る。CJ-01）
+export const LAZY_TAB_NOTE = '（公式のページを開くまで読めない）';
+
 // 期間タブの無い店: 注記の日だけを "?" の期間にする（表は 1 つ。注記の無い期間の表と同じ）
 export function seasonPieces(runs) {
   return runs.map((run) => ({ from: run.from, to: run.to, table: '?', label: `${run.name}（公式に表なし）`, reason: 'period_unknown' }));
@@ -653,6 +656,7 @@ function pricedRow(shop, readDate) {
   const take = (v2tables) => built.push(buildTable(v2tables)) - 1;
   const tabs = Array.isArray(shop.period_tables) && shop.period_tables.length ? shop.period_tables : null;
   let parts; // {regular, solo?}: tabs が無ければ表の番号、あれば期間タブごとの表の番号か "?"
+  let lazy = null; // {regular, solo}: 期間タブごとに、後から読み込まれるタブなので "?" にしたか（CJ-01）
 
   if (!tabs) {
     // 期間タブの無い店（今の元データの 3 重の表は、同じ表を 1 つにして同じ扱い）
@@ -665,21 +669,37 @@ function pricedRow(shop, readDate) {
     const un = shop.unperiod_tables ?? { regular: [], solo: [] };
     const regs = tabs.map((tab) => (tab.regular?.length ? uniqueTables([...tab.regular, ...(un.regular ?? [])], 'unreadable') : null));
     if (!regs.some(Boolean)) throw new Problem('unreadable', '期間タブのどれにも通常料金の表が無い');
+    // 2 つ目以降の期間タブの中身は、公式のページを開いた後にスクリプトが読み込む（店のページの loadTab。
+    // tests/fixtures/jankara_shop253_super_20261202.html）。取得が読む静的な HTML では、2 つ目以降のタブは 1 つ目の表の写しで、
+    // 2026-12-02 の 69 店すべてで 3 つの表が同じだった（CJ-01）。そこで 1 つ目のタブと同じ表のタブは、写しかもしれないので
+    // 期間ごと "?" にする（本当に同じ料金の期間も "?" になるが、安全側）。1 つ目と違う表は写しではないので、その期間の表として使う
+    const regTables = regs.map((v2tables) => (v2tables ? buildTable(v2tables) : null));
+    const copied = regTables.map((table, i) => i > 0 && table !== null && regTables[0] !== null && sameJson(table, regTables[0]));
     const unSolo = uniqueTables(un.solo, 'unreadable');
     // 1 名様の欄が、どれかの期間タブにあれば、欄の無い期間は "?"（06 §3。未掲載か通常と同じか公式から決まらない）。
-    // どの期間タブにも無く、タブの外に 1 名様の表があれば、それを全期間に使う
-    const hasSoloTab = tabs.some((tab) => tab.solo?.length);
+    // どの期間タブにも無く、タブの外に 1 名様の表があれば、それを全期間に使う。
+    // 1 名様のタブに表らしいものがあるのに読めなかった期間（取得の solo_unread。CJ-04）は、欄がある扱いにして、その期間を "?" にする
+    const hasSoloTab = tabs.some((tab) => tab.solo?.length || tab.solo_unread === true);
+    const tabSolo = tabs.map((tab) => (tab.solo?.length && tab.solo_unread !== true ? uniqueTables([...tab.solo, ...unSolo], 'unreadable') : null));
+    // 1 名様のタブも、2 つ目以降が 1 つ目と同じ表なら写しかもしれないので "?"（今の静的なページでは 2 つ目以降は空）
+    const soloCopied = tabSolo.map((v2tables, i) => i > 0 && v2tables !== null && tabSolo[0] !== null && sameJson(v2tables, tabSolo[0]));
     const sols = tabs.map((tab, i) => {
-      if (!regs[i]) return null;
-      if (hasSoloTab) return tab.solo?.length ? uniqueTables([...tab.solo, ...unSolo], 'unreadable') : null;
+      if (!regs[i] || copied[i]) return null; // 通常の表が分からない期間は、それに重ねる 1 名様の表も分からない
+      if (hasSoloTab) return soloCopied[i] ? null : tabSolo[i];
       return unSolo.length ? unSolo : null;
     });
-    parts = { regular: regs.map((v2tables) => (v2tables ? take(v2tables) : '?')) };
+    parts = { regular: regTables.map((table, i) => (table && !copied[i] ? built.push(table) - 1 : '?')) };
     if (hasSoloTab || unSolo.length) parts.solo = sols.map((v2tables, i) => (v2tables ? take(overlay(regs[i], v2tables)) : '?'));
     // 1 名様の表がどこにも無い店（2026-12-02 の 262・277）: 店のページには 1 名様のタブ（「12/4〜12/17 の1名様料金」など）と
     // 「1名様は追加料金が発生する時間帯がございます。」の文があるが、ページに入っている 1 名様の表は 1 つ目のタブの分だけ（どの店も）。
     // 1 つ目のタブの期間は欄が空なので通常の表と同じ。2 つ目以降のタブの期間は、欄が空なのか読めていないのか決まらないので "?"（AUD-01）
     else parts.solo = regs.map((v2tables, i) => (i === 0 && v2tables ? take(v2tables) : '?'));
+    // 期間のラベル: 2 つ目以降のタブで、写し（通常）・静的なページでは空（1 名様）のために "?" にした期間は、理由を書き足す。
+    // 空のタブ（表の無い期間）と、1 名様を読めていない期間（solo_unread）には付けない
+    lazy = {
+      regular: copied,
+      solo: tabs.map((tab, i) => i > 0 && regs[i] !== null && tab.solo_unread !== true && parts.solo?.[i] === '?'),
+    };
   }
 
   const { tables, index } = dedupeTables(built);
@@ -688,7 +708,10 @@ function pricedRow(shop, readDate) {
   for (const part of ['regular', 'solo']) {
     if (parts[part] === undefined) continue;
     if (tabs) {
-      const spans = tabs.map((tab) => ({ from: tab.from ?? null, to: tab.to ?? null, label: String(tab.label ?? '').slice(0, 200) || '期間の料金' }));
+      const spans = tabs.map((tab, i) => {
+        const label = String(tab.label ?? '').slice(0, 200) || '期間の料金';
+        return { from: tab.from ?? null, to: tab.to ?? null, label: lazy[part][i] ? `${label}${LAZY_TAB_NOTE}` : label };
+      });
       schedule[part] = { base: '?', periods: splitTabs(spans, parts[part].map(remap), runs) };
     } else {
       schedule[part] = { base: remap(parts[part]), periods: seasonPieces(runs) };

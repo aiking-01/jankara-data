@@ -749,6 +749,65 @@ class ValidateV3Tests(unittest.TestCase):
             state["before"] = SimpleNamespace(rows=read_rows(self.build / "bigecho.jsonl")[1])
         return reports
 
+    def bigecho_steps(self, steps) -> list:
+        """ビッグエコー（金額あり 40・period_no_table 20）を、健全な日 → steps の各日の「金額の無い店と理由」に変えて流す。
+        前回の本体は前の日の本体。各日の report を返す（最初は健全な日）。"""
+        priced = [f"be-{i:03d}" for i in range(40)]
+        no_table = {f"be-{i:03d}": "period_no_table" for i in range(100, 120)}
+        self.write_body("bigecho", "be-example", priced, no_table)
+        (self.root / "dist").mkdir(exist_ok=True)
+        (self.root / "dist" / "manifest.json").write_text(json.dumps(
+            {"schema_version": 2, "files": {"bigecho": {"count": 40}}}), encoding="utf-8")
+        state = {"before": None}
+        previous = {"manifest": {"files": {"bigecho": {"count": 60}}},
+                    "body": lambda name: state["before"] if name == "bigecho" else None}
+        reports = [self.watch(previous)]
+        for number, lost in enumerate(steps, start=1):
+            state["before"] = SimpleNamespace(rows=read_rows(self.build / "bigecho.jsonl")[1])
+            self.write_body("bigecho", "be-example", [i for i in priced if i not in lost], {**lost, **no_table})
+            reports.append(self.watch(previous, date(2026, 12, number)))
+        return reports
+
+    def test_broken_rows_during_a_period_collapse_are_an_error_again(self):
+        # OPS-01: 期間・告知の崩れが続いている間（2 回目以降は ::warning::）に、残りの金額のある店が全部壊れたら、
+        # 新しく金額を失った店だけで主な理由を決め直して ::error:: に戻す（累積の内訳では期間・告知が多数のまま）
+        period = {f"be-{i:03d}": "period_undatable" for i in range(24)}
+        broken = {**period, **{f"be-{i:03d}": "unreadable" for i in range(24, 40)}}
+        reports = self.bigecho_steps([period, period, broken])
+        mine = lambda report, kind: [m for m in getattr(report, kind) if m.startswith("v3/bigecho:")]
+        self.assertTrue(any("期間・告知" in m for m in mine(reports[1], "alerts")), reports[1].alerts)  # 1 回目は ::error::
+        self.assertEqual(mine(reports[2], "alerts"), [])                                                   # 2 回目は ::warning::
+        self.assertTrue(mine(reports[2], "warnings"))
+        alerts = mine(reports[3], "alerts")
+        self.assertTrue(any("主な理由は壊れによる不明" in m for m in alerts), reports[3].alerts + reports[3].warnings)
+        self.assertEqual(self.watch_state()["names"]["bigecho"]["collapse"]["cause"], "broken")
+
+    def test_priced_shops_lost_in_several_steps_are_noticed(self):
+        # OPS-02: 金額のある店が、毎回「前回の半分以上は残る」速さで減る（40 → 26 → 17 → 11。店ごとに 3 日に 1 回取るチェーンでは、
+        # 形の変化はこう入る）。前回との比べにも、毎回書き直される good との比べにも当たらないので、直近の高水位と比べて知らせる
+        ids = [f"be-{i:03d}" for i in range(40)]
+        steps = [{i: "unreadable" for i in ids[:n]} for n in (14, 23, 29)]
+        reports = self.bigecho_steps(steps)
+        mine = lambda report: [m for m in report.alerts if m.startswith("v3/bigecho:")]
+        self.assertEqual(mine(reports[1]), [], reports[1].alerts)  # 40 → 26: まだ半分以上
+        alerts = mine(reports[2])                                  # 40 → 17: 高水位の半分を下回った
+        self.assertTrue(any("何回かに分けて大きく減りました（40 → 17）" in m and "壊れによる不明" in m for m in alerts),
+                        reports[2].alerts + reports[2].warnings)
+        self.assertTrue(mine(reports[3]), "壊れが主な理由なら、直るまで毎回知らせる")
+        state = self.watch_state()["names"]["bigecho"]
+        self.assertEqual(state["peak"]["priced"], 40)
+
+    def test_peak_expires_so_a_real_long_term_drop_stops_alerting(self):
+        # OPS-02 の歯止め: 高水位は V3_WATCH_PEAK_DAYS 日で今の数に置き直す（本当に店が減ったとき、知らせを続けない）
+        old = {"good": {"day": "2026-11-01", "priced": 26, "unknown": {}}, "peak": {"day": "2026-11-01", "priced": 40}}
+        rows = [{"id": f"be-{i:03d}", "status": "priced"} for i in range(17)]
+        report = v.V3Report()
+        state = v._v3_watch_name(report, "bigecho", rows, None, [], None, old, date(2026, 12, 1))
+        self.assertEqual(report.alerts, [])
+        self.assertEqual(state["peak"], {"day": "2026-12-01", "priced": 17})
+        within = v._v3_watch_name(v.V3Report(), "bigecho", rows, None, [], None, old, date(2026, 11, 10))
+        self.assertIn("collapse", within)
+
     def test_priced_shops_all_unreadable_alert_every_day(self):
         # data-3（IREPLAY-02 の残り）: 金額のある店が全部 unreadable になったビッグエコー。決まった理由（period_no_table）の店は、
         # 金額のある店が 0 なら使える店に数えない。前回の公開がすでに崩れた 2 日目以降も、毎回 ::error::（壊れ）で知らせる
@@ -1089,8 +1148,14 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertIn("steps.publish.outputs.v3_reasons", notify)
         self.assertIn("v3_reasons: ${{ steps.push.outputs.v3_reasons }}",
                       (ROOT / ".github" / "workflows" / "ocr.yml").read_text(encoding="utf-8"))
+        # AUTO-03: v3 の知らせ（partial・failed・skipped）は別の issue に書き（Report v3 notices）、実行は失敗にしない。
+        # 振る舞いは tests/test_workflow_ci.py が偽の gh で確かめる
+        v3notice = text.split("name: Report v3 notices", 1)[1].split("- name:", 1)[0]
+        self.assertIn("V3_RESULT: ${{ steps.publish.outputs.v3 }}", v3notice)
+        self.assertIn("V3_REASONS: ${{ steps.publish.outputs.v3_reasons }}", v3notice)
         fail = text.split("name: Fail run when a step failed", 1)[1]
-        self.assertIn("steps.publish.outputs.v3 != 'ok'", fail)
+        self.assertNotIn("steps.publish.outputs.v3 != 'ok'", fail)
+        self.assertIn("steps.v3notice.outcome == 'failure'", fail)
         # PIPE2-02: 正しい減少の受け入れは、手で動かすときの入力からその回だけ渡す
         self.assertIn("v3_accept_drop:", text.split("schedule:", 1)[0])
         publish = text.split("name: Publish data", 1)[1].split("- name:", 1)[0]
@@ -1098,11 +1163,10 @@ class WorkflowTextTests(unittest.TestCase):
 
     @unittest.skipUnless(BASH, "bash が要ります")
     def test_refresh_notice_tells_the_v3_reasons(self):
-        script = self.step_script("refresh.yml", "Notify maintainers about refresh failure or recovery")
-        script = (script.replace("${{ steps.publish.outcome }}", "success")
-                  .replace("${{ steps.freshness.outcome }}", "success")
-                  .replace("${{ steps.publish.outputs.v3 }}", "partial")
-                  .replace("${{ steps.publish.outputs.v3_reasons }}", "実データの試験"))
+        # AUTO-03: partial は v2 の issue ではなく、v3 の知らせの issue に理由つきで書く。値は env で渡す（SEC-04）
+        v2_script = self.step_script("refresh.yml", "Notify maintainers about refresh failure or recovery")
+        script = self.step_script("refresh.yml", "Report v3 notices")
+        self.assertNotIn("${{", v2_script)
         self.assertNotIn("${{", script)
         with tempfile.TemporaryDirectory() as temp:
             fake = Path(temp) / "bin"
@@ -1112,12 +1176,17 @@ class WorkflowTextTests(unittest.TestCase):
                                      encoding="utf-8", newline="\n")
             (fake / "gh").chmod(0o755)
             env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "GITHUB_RUN_ID": "1",
-                   "GITHUB_REPOSITORY": "o/r", "V3_REASONS": "実データの試験"}
+                   "GITHUB_REPOSITORY": "o/r", "PUBLISH_OUTCOME": "success", "FRESHNESS_OUTCOME": "success",
+                   "V3_RESULT": "partial", "V3_REASONS": "実データの試験"}
+            proc = subprocess.run([BASH, "-c", v2_script], env=env, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("issue create", log.read_text(encoding="utf-8") if log.exists() else "")
             proc = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, encoding="utf-8",
                                   errors="replace", timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             sent = log.read_text(encoding="utf-8")
-        self.assertIn("issue create", sent)
+        self.assertIn("issue create --title [Data CI] v3 notice", sent)
         self.assertIn("v3 の理由: 実データの試験", sent)
         self.assertIn("v3 は公開しましたが", sent)
 
@@ -1191,10 +1260,14 @@ class WorkflowTextTests(unittest.TestCase):
             empty = notify(PUBLISH_RESULT="failure", V3_RESULT="")
             self.assertIn("issue create", empty)
             self.assertIn("v3 の結果がありません", empty)
-            failed = notify(V3_RESULT="failed")
+            # v2 の失敗に添える v3 の結果の読み方
+            failed = notify(FRESHNESS_RESULT="failure", V3_RESULT="failed")
             self.assertIn("v2 は公開できましたが、v3 の公開に失敗", failed)
             self.assertNotIn("v3 の結果がありません", failed)
             self.assertNotIn("issue create", notify())
+            # AUTO-03: v2 が健全なら、v3 の失敗・知らせは v2 の issue に書かない（v3 の知らせの issue に書く）
+            self.assertNotIn("issue create", notify(V3_RESULT="failed"))
+            self.assertNotIn("issue create", notify(V3_RESULT="partial"))
 
     def test_ocr_passes_the_v3_result_to_the_monitor(self):
         text = (ROOT / ".github" / "workflows" / "ocr.yml").read_text(encoding="utf-8")
@@ -1203,7 +1276,11 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertIn("id: push", publish)
         monitor_job = text.split("\n  monitor:", 1)[1]
         self.assertIn("V3_RESULT: ${{ needs.publish.outputs.v3 }}", monitor_job)
-        self.assertIn("needs.publish.outputs.v3 != 'ok'", monitor_job)
+        # AUTO-03: v3 の知らせでは実行を失敗にしない（別の issue に書く）
+        v3notice = monitor_job.split("name: Report v3 notices", 1)[1].split("- name:", 1)[0]
+        self.assertIn("V3_RESULT: ${{ needs.publish.outputs.v3 }}", v3notice)
+        self.assertIn("V3_REASONS: ${{ needs.publish.outputs.v3_reasons }}", v3notice)
+        self.assertNotIn("needs.publish.outputs.v3 != 'ok'", monitor_job)
 
 
 # push_data.sh を、検査・変換・公開を偽物にした一時 git リポジトリで動かす。

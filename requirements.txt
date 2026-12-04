@@ -1,5 +1,15 @@
-requests>=2.32,<3
-beautifulsoup4>=4.12,<5
-pypdfium2
+# 版は == で固定する（範囲の指定だと、新しい版が出た日に自動で入る。SEC-02）。
+# 値は GitHub Actions の実行の記録（2026-12-02 の refresh・data-safety の pip の出力「Successfully installed」）で
+# 実際に入っていた版。上げるときは data-safety.yml の試験を通してから変える
+requests==2.34.2
+beautifulsoup4==4.15.0
+pypdfium2==5.15.2
 # プロキシの SOCKS5 方式（scripts/proxy_env.py）
-PySocks>=1.7,<2
+PySocks==1.7.1
+# 上の部品が引き込む部品（同じ記録の版）
+certifi==2026.11.20
+charset_normalizer==3.5.3
+idna==3.20
+urllib3==2.8.0
+soupsieve==4.1.4
+typing-extensions==4.16.0

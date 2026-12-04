@@ -236,15 +236,29 @@ class DeepNestingTest(unittest.TestCase):
     def deep(self, n: int) -> str:
         return "[" * n + "]" * n
 
-    @unittest.expectedFailure  # C7-01: json.loads・_floats の再帰が RecursionError を投げ、FormatError にならない
     def test_rebuild_deeply_nested_line_is_format_error(self):
         header = json.dumps(v3.header_for("bigecho"), sort_keys=True, separators=(",", ":"))
         for n in (1500, 100000):
             data = f'{header}\n{{"id":"a","notes":{self.deep(n)},"reason":"closed","status":"unknown"}}\n'.encode()
             with self.assertRaises(v3.FormatError):
                 v3.rebuild(data, "bigecho")
+        # 上限の少し手前は json.loads が読め、呼ぶ側の深さしだいで _floats・決まった書き方の再帰で深さが尽きる（C7-01）。
+        # 組み直せるか FormatError のどちらかで、ほかの例外を出さない（形の検査は lib の validateRow）
+        def call_at_depth(depth, fn):
+            return fn() if depth == 0 else call_at_depth(depth - 1, fn)
 
-    @unittest.expectedFailure  # C7-01: apply_delta も同じ（端末の参照実装。端末なら丸ごと取る経路に落ちるべき）
+        outcomes = set()
+        for extra in (0, 50, 150, 300):
+            for n in (700, 900, 990):
+                data = f'{header}\n{{"id":"a","notes":{self.deep(n)},"reason":"closed","status":"unknown"}}\n'.encode()
+                try:
+                    body = call_at_depth(extra, lambda: v3.rebuild(data, "bigecho"))
+                    self.assertEqual(body.payload, data)
+                    outcomes.add("ok")
+                except v3.FormatError:
+                    outcomes.add("error")
+        self.assertEqual(outcomes, {"ok", "error"})
+
     def test_apply_delta_with_deeply_nested_line_is_format_error(self):
         old = body_bytes("bigecho", [{"id": "a"}])
         new = body_bytes("bigecho", [{"id": "b"}])
@@ -252,6 +266,40 @@ class DeepNestingTest(unittest.TestCase):
         bad = delta + f'{{"id":"c","x":{self.deep(100000)}}}\n'.encode()
         with self.assertRaises(v3.FormatError):
             v3.apply_delta(old, bad, name="bigecho", from_seq=1, to_seq=2, sha256=sha(new), size=len(new))
+        # 差分の 1 行目（見出し）が深い入れ子のときも同じ
+        meta, rest = delta.split(b"\n", 1)
+        for n in (100000, 990, 900):
+            deep_meta = meta.replace(b'"id_type":"str"', b'"id_type":"str","x":' + self.deep(n).encode(), 1)
+            self.assertNotEqual(deep_meta, meta)
+            with self.assertRaises(v3.FormatError):
+                v3.apply_delta(old, deep_meta + b"\n" + rest, name="bigecho", from_seq=1, to_seq=2,
+                               sha256=sha(new), size=len(new))
+
+    @unittest.skipUnless(NODE, "node がありません")
+    def test_publish_keeps_previous_entry_for_deeply_nested_body(self):
+        # publish_v3 は組み直しの FormatError を名前ごとの失敗として扱い、その名前だけ前回の項目を残してほかを公開する（SPEC 2.4）。
+        # RecursionError で公開全体を止めない（C7-01）
+        with tempfile.TemporaryDirectory() as temp:
+            sc = Scenario(Path(temp), random.Random(SEED + 6))
+            result, _ = sc.publish()
+            self.assertEqual(result.code, 0, result.errors)
+            before = json.loads((sc.out / "manifest.json").read_text(encoding="utf-8"))
+            for n in (1500, 990):
+                sc.true_time += 60
+                sc.change_body("maneki")
+                path = sc.build / "bigecho.jsonl"
+                lines = path.read_bytes().split(b"\n")
+                lines.insert(1, b'{"id":"","notes":' + self.deep(n).encode() + b',"reason":"closed","status":"unknown"}')
+                path.write_bytes(b"\n".join(lines))
+                result, stopped = sc.publish()
+                self.assertIsNone(stopped)
+                self.assertIn("bigecho", result.kept, result.errors)
+                manifest = json.loads((sc.out / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["files"]["bigecho"]["sha256"], before["files"]["bigecho"]["sha256"])
+                self.assertNotEqual(manifest["files"]["maneki"]["sha256"], before["files"]["maneki"]["sha256"])
+                before = manifest
+                lines.pop(1)
+                path.write_bytes(b"\n".join(lines))
 
 
 @unittest.skipUnless(NODE, "node がありません")
@@ -591,10 +639,9 @@ class PublishScenarioTest(unittest.TestCase):
 
 
 class PublishClockBackTest(unittest.TestCase):
-    """時計が前回の rev より遅れている間に公開が中断し、本体が変わると、同じ rev の同じパスに違う中身を書こうとして止まり続ける。"""
+    """時計が前回の rev より遅れている間に公開が中断し、本体が変わっても、同じパスの違う中身で止まり続けない（C7-10。rev を進めてやり直す）。"""
 
     @unittest.skipUnless(NODE, "node がありません")
-    @unittest.expectedFailure  # C7-10: rev = max(前の rev + 1, now) が毎回同じになり、中断の残りのパスにぶつかる。時計が追いつくまで公開できない
     def test_publish_recovers_after_interrupt_while_clock_is_behind(self):
         r = random.Random(SEED + 4)
         with tempfile.TemporaryDirectory() as temp:

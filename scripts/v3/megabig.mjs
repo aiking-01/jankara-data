@@ -560,6 +560,11 @@ export function megabigRow(id, shop, { today, others = [], lastSeen = 0 }) {
   const bad = (reason, detail, extra) => unknownRow(id, reason, { detail, ...extra });
   if (!shop || typeof shop !== 'object') return bad('not_collected', 'record');
   if (shop.missing) return bad('unreadable', `missing: ${shop.missing}`);
+  // 表の外の文（notices）とページのリンク（links。料金の PDF・画像への誘導を見る）は、表を読めた記録に取得が必ず書く
+  // （update_megabig.py。notices の無い古い記録は取り直す）。欄が無い・null・型が違う店は、告知が無いと決められないので読まない
+  // （C7-07。空の配列だけが「無い」）
+  const unread = ['notices', 'links'].filter((key) => !Array.isArray(shop[key]) || shop[key].some((text) => typeof text !== 'string'));
+  if (unread.length) return bad('not_collected', `fields-missing ${unread.join(',')}`);
   if (shop.unread_tables) return bad('unreadable', 'unread-table');
   const skipped = shop.skipped ?? [];
   if (skipped.some((item) => item.reason === 'price-cell' || item.reason === 'shape')) return bad('unreadable', 'unread-table');

@@ -71,7 +71,11 @@ def _unique_object(pairs: list) -> dict:
 
 
 def _parse_line(line: str):
-    return json.loads(line, parse_constant=_no_constant, object_pairs_hook=_unique_object)
+    """1 行を読む。深すぎる入れ子（json の再帰の上限）も、読めない JSON として ValueError にする（C7-01。呼ぶ側が FormatError にする）。"""
+    try:
+        return json.loads(line, parse_constant=_no_constant, object_pairs_hook=_unique_object)
+    except RecursionError:
+        raise ValueError("入れ子が深すぎます") from None
 
 
 def _floats(value, path: str, allowed: set[str], found: list[str]) -> None:
@@ -170,7 +174,11 @@ def rebuild(data: bytes, name: str) -> Body:
             errors.append(f"{i} 行目: object ではありません")
             continue
         found: list[str] = []
-        _floats(row, "", allowed, found)
+        try:
+            _floats(row, "", allowed, found)
+        except RecursionError:
+            errors.append(f"{i} 行目: 入れ子が深すぎます")
+            continue
         if found:
             errors.append(f"{i} 行目: 整数でない数があります（{', '.join(found[:5])}）")
         ident = row.get("id")
@@ -193,7 +201,7 @@ def rebuild(data: bytes, name: str) -> Body:
     try:
         lines_out = [canonical_line(value) for value in [header, *rows]]
         payload = "".join(lines_out).encode("utf-8")
-    except (ValueError, UnicodeEncodeError) as error:
+    except (ValueError, UnicodeEncodeError, RecursionError) as error:
         raise FormatError([f"決まった書き方にできません（{error}）"]) from None
     long_lines = [i for i, line in enumerate(lines_out, 1) if len(line.encode("utf-8")) - 1 > LINE_BYTES]
     if long_lines:
@@ -357,7 +365,11 @@ def apply_delta(old: bytes, delta: bytes, *, name: str, from_seq: int, to_seq: i
     if not all(_id_ok(ident, id_type) for ident in rows):
         raise FormatError(["当てた後の行に、見出しの id_type と違う型の id があります"])
     ordered = sorted(rows, key=lambda ident: _sort_key(ident, id_type))
-    payload = canonical_line(header).encode("utf-8") + b"".join(rows[ident] for ident in ordered)
+    try:
+        header_line = canonical_line(header).encode("utf-8")
+    except (ValueError, UnicodeEncodeError, RecursionError) as error:
+        raise FormatError([f"差分の header を決まった書き方にできません（{error}）"]) from None
+    payload = header_line + b"".join(rows[ident] for ident in ordered)
     if len(payload) != size or hashlib.sha256(payload).hexdigest() != sha256:
         raise FormatError(["差分を当てた結果が manifest の size・sha256 と合いません"])
     return payload

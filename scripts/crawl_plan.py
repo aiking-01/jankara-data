@@ -47,8 +47,10 @@ def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: i
     waiting = set() if everything else {key for key in ids if backing_off(state, source, str(key), now)}
     # 新しい店と、取り直しが必要な店（表の範囲や URL が変わった店）は毎回取る（失敗が続く店は間をあける）
     first = [key for key in ids if (last[key] == 0 or force(key)) and key not in waiting]
+    # 古い順。ただし 7〜14 日の店（割り当てを超えて取る late の枠の店）を先にする。14 日以上の店は publish.py がどうせ
+    # 配らないので、late の枠を先に使わせない（まだ配っている店が 14 日を超えて配られなくなるのを防ぐ。AUTO-05）
     rest = sorted((key for key in ids if key not in first and key not in waiting and now - last[key] >= MIN_AGE),
-                  key=lambda key: last[key])
+                  key=lambda key: (not OVERDUE <= now - last[key] < STALE, last[key]))
     if everything:
         chosen = first + rest
     else:

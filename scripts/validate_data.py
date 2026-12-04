@@ -58,7 +58,8 @@ PREFIX = {
     "メガビッグ": ("mb-", "megakara.jp"),
 }
 # verified_at はカラオケ館の画像を確かめた日時（料金の中身ではない）
-CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at"}
+# content_at: ビッグエコーの「料金の内容が最後に変わった日」。内容が変われば、ほかの欄も変わるので、これだけの違いは変更に数えない
+CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at"}
 JAPANESE_REGION = re.compile(r"^(?:北海道|東京都|大阪府|京都府|.{2,3}県)")
 NO_HTML = re.compile(r"<(?:html|body|title|script|div|h[1-6]|!doctype)\b|(?:502 Bad Gateway|Access Denied|404 Not Found)", re.I)
 PRICE_TEXT = re.compile(r"^(?:[¥￥]?\s*)?(\d{1,3}(?:,\d{3})*|\d+)(?:\s*円)?$")
@@ -411,8 +412,12 @@ def _bigecho_raw(item, old, key, issues):
     if notes is not None and (not isinstance(notes, list) or any(not isinstance(note, str) for note in notes)):
         issues.append(f"{key}: 料金欄の見出しの形が不正")
         notes = None
-    if not isinstance(item.get("notice", ""), str):
+    # 店舗からのお知らせ（notice）と料金欄の見出し（price_notes）は取得が必ず書く（update_chain_prices.py。無ければ ""・[]）。
+    # 変換は欄の無い店を「告知なし」とせず読まないので、欠けた記録は取得の異常として止める（C7-07）
+    if not isinstance(item.get("notice"), str):
         issues.append(f"{key}: 店舗からのお知らせの形が不正")
+    if item.get("price_notes") is None:
+        issues.append(f"{key}: 料金欄の見出しがありません")
     short = item.get("short")
     if short is not None and (not isinstance(short, str) or not re.fullmatch(r"https://big-echo\.jp/\?p=\d+", short)):
         issues.append(f"{key}: 店舗の短縮 URL が異常")
@@ -457,6 +462,13 @@ def _maneki_extra(item, key, issues):
         issues.append(f"{key}: PDF の数が不正")
     if "extract" in item and type(item["extract"]) is not int:
         issues.append(f"{key}: 取り出しの版が不正")
+    # 取得は、PDF を読んだ店（状態の無い extract 2 の記録）に、店のページのお知らせ（news）・PDF の告知（notices）・
+    # ページの統計（pages）を必ず書く（update_maneki_prices.py。閉店などの状態のある記録は書かないことがある）。変換は欄の無い店を
+    # 「告知なし」「絵のページなし」とせず読まないので、欠けた記録は取得の異常として止める（C7-07）
+    required = ("news", "notices", "pages") if item.get("extract") == 2 and status is None else ()
+    for name in required:
+        if name not in item:
+            issues.append(f"{key}: まねきねこの記録に {name} がありません")
     for name in ("notices", "news"):
         rows = item.get(name, [])
         if not isinstance(rows, list) or len(rows) > 60:
@@ -766,8 +778,9 @@ def _megabig_raw(item, old, key, issues):
                                             for entry in skipped):
         issues.append(f"{key}: 読めなかった表の記録が不正")
         skipped = []
+    # 表の外の文（notices）とリンク（links）は取得が必ず書く（update_megabig.py）。変換は欄の無い店を読まない（C7-07）
     for field in ("notices", "links"):
-        texts = item.get(field, [])
+        texts = item.get(field)
         if not isinstance(texts, list) or any(not isinstance(text, str) or len(text) > 2000 for text in texts):
             issues.append(f"{key}: {field} の形式が不正")
     # 読めずに捨てた表も数える（捨てた理由は skipped に残り、変換が警告に出す）
@@ -1259,25 +1272,56 @@ def _write_doc(path: Path, doc: dict, original: bytes) -> None:
     path.write_text(payload, encoding="utf-8", newline="")
 
 
+# 修復で元データを丸ごと前回に戻した元データと、その知らせの文（この実行の中）。店に結び付かない異常で丸ごと戻すと、
+# その元データ（chains なら全チェーンの店の一覧）が今回まったく進まないので、::warning:: ではなく ::error:: で知らせる
+REVERTED: dict[str, str] = {}
+# 隔離した店ごとの、隔離を始めた日時（quarantine.json の since。元データの名前 → ID → epoch 秒）
+QUARANTINE_SINCE: dict[str, dict[str, int]] = {}
+# 隔離が長い店を最後に知らせた日時と、そのときの店（quarantine.json の notice。{"at": epoch 秒, "keys": ["名前/ID", ...]}）
+QUARANTINE_NOTICE: dict = {}
+# 隔離してこの日数を超えた店があれば ::error:: で知らせる。同じ店の組では、この間隔で 1 回だけ
+QUARANTINE_ALERT_DAYS = 7
+SEEN_PATH = "source/seen.json"
+
+
+def _now() -> int:
+    import time  # この部分（修復・隔離の知らせ）だけで使う
+
+    return int(time.time())
+
+
 def repair(reference: str, issues: list[str]) -> list[str]:
     """異常のあった店を元データから外し、店に結び付かない異常はその元データを比較元に戻す。
 
-    店を外すと次の回はその店に比べる相手がないので、本当に変わった表なら翌日に受け入れられる（止まり続けない）。
-    元データを戻したチェーンは確認日時が進まないので、publish.py が 14 日後に金額を配るのをやめる。
+    外した店に、最後に検査を通った記録があれば隔離する（QUARANTINE。quarantine.json）。隔離した店は、取り直すたびに
+    その記録と比べるので、公式の表が本当に変わった店（表を減らした店など）でも同じ異常でまた外され、自動では戻らない
+    （壊れた取得を正しい変化として受け入れない）。隔離が QUARANTINE_ALERT_DAYS 日を超えたら ::error:: で知らせるので、
+    人が公式の表を確かめて受け入れる（README の「隔離した店」）。隔離した店も取得の日時（seen.json）は残し、
+    3 日に 1 回の周期で取り直す（毎回「新しい店」として取らない）。最後に検査を通った記録の無い店（新しい店）は、
+    日時を消して次の回に取り直す。
+    元データを戻したチェーンは確認日時が進まないので、publish.py が 14 日後に金額を配るのをやめる。店の一覧（chains）を
+    戻したときは、取り直しの時刻（seen の lists.chains）は進めたままにし（戻すと翌日また一覧を取り直し、公式サイトへの
+    取得が増える）、一覧を受け入れた日時（lists.chains_accepted）を比較元の値に戻す。monitor_freshness.py がその古さで知らせる。
     """
     import seen as seen_state  # scripts/ にある。修復のときだけ使う
 
-    state = seen_state.load()
-    baseline_seen = {}
-    shown = subprocess.run(["git", "show", f"{reference}:source/seen.json"], cwd=ROOT, capture_output=True)
+    seen_path = ROOT / SEEN_PATH
+    state = seen_state.load(seen_path)
+    original_state = json.dumps(state, sort_keys=True)
+    baseline_seen, baseline_lists = {}, {}
+    shown = subprocess.run(["git", "show", f"{reference}:{SEEN_PATH}"], cwd=ROOT, capture_output=True)
     if not shown.returncode:
         try:
-            baseline_seen = json.loads(shown.stdout).get("files", {})
-        except ValueError:
-            baseline_seen = {}
+            baseline = json.loads(shown.stdout)
+            baseline_seen, baseline_lists = baseline.get("files", {}), baseline.get("lists", {})
+        except (ValueError, AttributeError):
+            baseline_seen, baseline_lists = {}, {}
+    if not isinstance(baseline_lists, dict):
+        baseline_lists = {}
     drops: dict[str, set] = {}
     reverts: set[str] = set()
     actions = []
+    now = _now()
     for issue, source in zip(issues, ISSUE_SOURCES):
         if source is None or source not in RAW:
             continue
@@ -1290,14 +1334,30 @@ def repair(reference: str, issues: list[str]) -> list[str]:
             reverts.add(source)
         else:
             drops.setdefault(source, set()).add(key)
-    for source in reverts:
+    for source in sorted(reverts):
         file = RAW[source]
         if _missing_at_reference(reference, file):
             continue
         (ROOT / file).write_bytes(_old_bytes(reference, file))
         if file in state["files"]:
             state["files"][file] = baseline_seen.get(file, {})
-        actions.append(f"{source}: 異常があるので前回の元データに戻しました")
+        if source == "chains":
+            accepted = baseline_lists.get(seen_state.LIST_ACCEPTED)
+            if type(accepted) is int:
+                state["lists"][seen_state.LIST_ACCEPTED] = accepted
+            else:
+                state["lists"].pop(seen_state.LIST_ACCEPTED, None)
+            # 戻した取り直しを、後の段（full は別のプロセス）や翌日の検査が受け入れたことにしないよう残す
+            if type(state["lists"].get("chains")) is int:
+                state["lists"][seen_state.LIST_REJECTED] = state["lists"]["chains"]
+            text = ("chains: 店に結び付かない異常があるので、店の一覧（chains.json）全体を前回に戻しました。全チェーンの"
+                    "店の増減が今回は反映されません。次の取り直しは 6 日後です（公式サイトへの取得を増やさないため早めません）。"
+                    "上の異常を確かめてください")
+        else:
+            text = (f"{source}: 店に結び付かない異常があるので、元データ全体を前回に戻しました（今回はこの元データが"
+                    "更新されません。上の異常を確かめてください）")
+        REVERTED[source] = text
+        actions.append(text)
     for source, keys in drops.items():
         if source in reverts:
             continue
@@ -1316,29 +1376,93 @@ def repair(reference: str, issues: list[str]) -> list[str]:
             for key in keys:
                 if key in good and key not in QUARANTINE.get(source, {}):
                     QUARANTINE.setdefault(source, {})[key] = good[key]
+                    QUARANTINE_SINCE.setdefault(source, {})[key] = now
         block = state["files"].get(RAW[source])
         if block is not None:
             for key in keys:
-                block.pop(key, None)
+                if key not in QUARANTINE.get(source, {}):
+                    block.pop(key, None)  # 比べる記録の無い店は、次の回に新しい店として取り直す
         actions.append(f"{source}: {len(keys)} 店を今回は配りません ({', '.join(sorted(keys)[:10])})")
-    if state["files"]:
-        seen_state.save(state)
+    if json.dumps(state, sort_keys=True) != original_state:
+        seen_state.save(state, seen_path)
     return actions
 
 
 def load_quarantine() -> None:
     QUARANTINE.clear()
+    QUARANTINE_SINCE.clear()
+    QUARANTINE_NOTICE.clear()
     path = ROOT / QUARANTINE_FILE
     if path.exists():
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
             QUARANTINE.update({k: v for k, v in doc.get("sources", {}).items() if isinstance(v, dict)})
-        except ValueError:
+            for source, block in (doc.get("since") or {}).items():
+                if isinstance(block, dict):
+                    QUARANTINE_SINCE[source] = {k: t for k, t in block.items() if type(t) is int and t > 0}
+            notice = doc.get("notice")
+            if isinstance(notice, dict) and type(notice.get("at")) is int and isinstance(notice.get("keys"), list):
+                QUARANTINE_NOTICE.update({"at": notice["at"], "keys": [k for k in notice["keys"] if isinstance(k, str)]})
+                if isinstance(notice.get("run"), str):
+                    QUARANTINE_NOTICE["run"] = notice["run"]
+        except (ValueError, AttributeError):
             pass
 
 
-def save_quarantine() -> None:
+def _quarantined_since(source: str, key: str, now: int) -> int:
+    """隔離の起点。隔離した日時（since）。記録の無い古い隔離（since を足す前のもの）は、最後に検査を通った記録の確認日時
+    （実際に隔離した日より前になる。知らせを遅らせない側）"""
+    since = QUARANTINE_SINCE.get(source, {}).get(key)
+    if type(since) is int and since > 0:
+        return since
+    checked = (QUARANTINE.get(source, {}).get(key) or {}).get("checked_at")
+    return checked if type(checked) is int and 0 < checked <= now else now
+
+
+def quarantine_status(now: int, *, remember: bool) -> tuple[str, str | None]:
+    """隔離の数といちばん古い隔離の 1 行と、隔離が長い店の知らせ（無ければ None）。
+
+    知らせは、QUARANTINE_ALERT_DAYS 日を超えた店の組が前回の知らせから増えたときか、前回の知らせから同じ日数たったときだけ
+    出す（毎日は鳴らさない）。remember のときは知らせたことを QUARANTINE_NOTICE に残す（save_quarantine が書く）。"""
+    from datetime import datetime, timedelta, timezone
+
+    held = [(source, key, _quarantined_since(source, key, now))
+            for source, block in sorted(QUARANTINE.items()) for key in sorted(block)]
+    if not held:
+        if remember:
+            QUARANTINE_NOTICE.clear()
+        return "隔離（検査で外して配っていない店）: 0 店", None
+
+    def day(epoch: int) -> str:
+        return datetime.fromtimestamp(epoch, timezone(timedelta(hours=9))).date().isoformat()
+
+    counts = "・".join(f"{source} {len(block)} 店" for source, block in sorted(QUARANTINE.items()) if block)
+    oldest = min(held, key=lambda item: item[2])
+    summary = f"隔離（検査で外して配っていない店）: {counts}。いちばん古い隔離の起点は {day(oldest[2])}（{oldest[0]}/{oldest[1]}）"
+    limit = QUARANTINE_ALERT_DAYS * 86400
+    overdue = sorted(f"{source}/{key}" for source, key, since in held if now - since >= limit)
+    if not overdue:
+        if remember:
+            QUARANTINE_NOTICE.clear()
+        return summary, None
+    told = set(QUARANTINE_NOTICE.get("keys", []))
+    if not set(overdue) - told and now - QUARANTINE_NOTICE.get("at", 0) < limit:
+        return summary, None
+    if remember:
+        QUARANTINE_NOTICE.clear()
+        QUARANTINE_NOTICE.update({"at": now, "keys": overdue})
+        if os.environ.get("GITHUB_RUN_ID"):
+            QUARANTINE_NOTICE["run"] = os.environ["GITHUB_RUN_ID"]  # monitor_freshness.py が同じ実行のときだけ知らせる
+    shown = ", ".join(overdue[:10]) + (f" ほか {len(overdue) - 10} 店" if len(overdue) > 10 else "")
+    alert = (f"隔離して {QUARANTINE_ALERT_DAYS} 日を超えた店が {len(overdue)} 店あります（{shown}）。取り直すたびに"
+             "同じ異常で外され、配られないままです。公式の表を確かめ、正しい変更なら README の「隔離した店」の手順で"
+             f"受け入れてください（この知らせは、店が増えたときか {QUARANTINE_ALERT_DAYS} 日ごとに出します）")
+    return summary, alert
+
+
+def save_quarantine(now: int | None = None) -> None:
     """検査を通って配られた店は隔離から外す。外したまま戻ってこない店の記録は残す"""
+    now = _now() if now is None else now
     for source in list(QUARANTINE):
         if source not in RAW:
             QUARANTINE.pop(source)
@@ -1348,11 +1472,45 @@ def save_quarantine() -> None:
             QUARANTINE[source].pop(key)
         if not QUARANTINE[source]:
             QUARANTINE.pop(source)
+    since = {source: {key: _quarantined_since(source, key, now) for key in sorted(block)}
+             for source, block in sorted(QUARANTINE.items())}
+    QUARANTINE_SINCE.clear()
+    QUARANTINE_SINCE.update(since)
     path = ROOT / QUARANTINE_FILE
     if QUARANTINE or path.exists():
-        payload = json.dumps({"schema_version": 1, "sources": QUARANTINE}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        doc = {"schema_version": 1, "sources": QUARANTINE}
+        if since:
+            doc["since"] = since
+        if QUARANTINE_NOTICE:
+            doc["notice"] = QUARANTINE_NOTICE
+        payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         if not path.exists() or path.read_text(encoding="utf-8") != payload:
             path.write_text(payload, encoding="utf-8", newline="")
+
+
+def record_list_acceptance(reference: str) -> None:
+    """この実行で店の一覧を取り直し（lists.chains が比較元より新しい）、chains.json を前回に戻さずに検査を通ったら、
+    受け入れた日時（lists.chains_accepted）を残す。monitor_freshness.py が、これが古すぎると知らせる（ICRITIC-01）。
+    取り直しを戻した回（この実行か、同じ実行の前の段。lists.chains_rejected）と、取り直していない回（翌日・OCR の実行）は
+    受け入れたことにしない。"""
+    import seen as seen_state
+
+    path = ROOT / SEEN_PATH
+    if "chains" in REVERTED or not path.exists():
+        return
+    state = seen_state.load(path)
+    done = state["lists"].get("chains", 0)
+    shown = subprocess.run(["git", "show", f"{reference}:{SEEN_PATH}"], cwd=ROOT, capture_output=True)
+    try:
+        before = json.loads(shown.stdout).get("lists", {}).get("chains", 0) if not shown.returncode else 0
+    except (ValueError, AttributeError):
+        before = 0
+    if type(before) is not int:
+        before = 0
+    if (done > before and done != state["lists"].get(seen_state.LIST_REJECTED)
+            and done > state["lists"].get(seen_state.LIST_ACCEPTED, 0)):
+        state["lists"][seen_state.LIST_ACCEPTED] = done
+        seen_state.save(state, path)
 
 
 # ---- v3（build/v3/*.jsonl。publish_v3 の前に確かめる。v2 の検査は上のまま変えない） ----
@@ -1408,6 +1566,9 @@ V3_COUNT_DROP = (0.85, 5)
 # 金額のある店の数の変化で知らせる（前回が V3_WATCH_LEAST 店以上のとき）。最後に正常だった公開との比べも同じ割合（減りだけ）
 V3_PRICED_SWING = (0.5, 1.5)
 V3_WATCH_LEAST = 10
+# 金額のある店が何回かに分けて減るのを見逃さないための高水位（状態の peak）を持つ日数（OPS-02）。この日数の間は、
+# いちばん多かった正常な回の数とも比べる。過ぎたら今の数に置き直す（本当に店が減ったときに、知らせが続かないように）
+V3_WATCH_PEAK_DAYS = 14
 # 崩れの知らせの状態（SPEC 2.4。dist/v3 に置き、v3 の公開と同じコミットに入る。失敗した回は push_data.sh の restore_v3 が
 # 前回のまま戻す）。名前ごとに、最後に正常だった公開（good: 日・金額のある店の数・金額の無い店の理由ごとの数）と、
 # 続いている金額なしへの崩れ（collapse: 主な原因 period・broken、始まった日、検査の回数）。端末は読まない
@@ -1696,6 +1857,17 @@ def _v3_watch_good(entry) -> dict | None:
     return good
 
 
+def _v3_watch_peak(entry, today: date) -> dict | None:
+    """直近 V3_WATCH_PEAK_DAYS 日の、正常な回でいちばん多かった金額のある店の数（day・priced）。形が違う・古ければ None。"""
+    peak = entry.get("peak") if isinstance(entry, dict) else None
+    if not isinstance(peak, dict) or not _v3_int(peak.get("priced")):
+        return None
+    day = _v3_watch_day(peak.get("day"))
+    if day is None or not 0 <= (today - day).days <= V3_WATCH_PEAK_DAYS:
+        return None
+    return {"day": peak["day"], "priced": peak["priced"]}
+
+
 def _v3_watch_collapse(entry) -> dict | None:
     """続いている金額なしへの崩れ（cause・since・runs）。形が違えば None（1 回目として扱う）。"""
     collapse = entry.get("collapse") if isinstance(entry, dict) else None
@@ -1717,6 +1889,7 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     priced = sum(1 for row in rows if row.get("status") == "priced")
     good = _v3_watch_good(old)
     active = _v3_watch_collapse(old)
+    peak = _v3_watch_peak(old, today)
     collapse = list(messages)
     rise = None
     if swing is not None:
@@ -1727,6 +1900,11 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     if not collapse and good and good["priced"] >= V3_WATCH_LEAST and priced < good["priced"] * V3_PRICED_SWING[0]:
         collapse.append(f"v3/{name}: 金額のある店が、最後に正常だった公開（{good['day']}）から大きく減ったままです"
                         f"（{good['priced']} → {priced}）")
+    # 何回かに分けて減った場合（毎回、前回の半分は残る）: 直近の高水位の半分を下回ったら崩れとして知らせる（OPS-02）
+    if (not collapse and peak and peak["priced"] >= V3_WATCH_LEAST and (not good or peak["priced"] > good["priced"])
+            and priced < peak["priced"] * V3_PRICED_SWING[0]):
+        collapse.append(f"v3/{name}: 金額のある店が、直近 {V3_WATCH_PEAK_DAYS} 日でいちばん多かった公開（{peak['day']}）から"
+                        f"何回かに分けて大きく減りました（{peak['priced']} → {priced}）")
     if not collapse:
         if rise and active:
             report.warnings.append(f"{rise}。{active['since']} から続いた金額の無い状態から戻りました")
@@ -1738,13 +1916,24 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
         counts = {"priced": priced, "unknown": dict(sorted(unknown.items()))}
         # 数が前の正常な回と同じなら、日付を進めない（状態のファイルが毎日変わって、中身の変わらない日にもコミットができるのを避ける）。
         # day は「この数になった最初の正常な回の日」
+        # 高水位: 今回が同じか多ければ今回に置き直す。少なければ、期限（V3_WATCH_PEAK_DAYS）までは前の高水位を持ち続ける
+        high = peak if peak and peak["priced"] > priced else {"day": today.isoformat(), "priced": priced}
+        if peak and peak["priced"] == priced:
+            high = peak  # 同じ数なら日付を進めない（下の good と同じ理由）
+        state = {"good": {"day": today.isoformat(), **counts}}
         if good and not active and {"priced": good.get("priced"), "unknown": good.get("unknown")} == counts:
-            return {"good": {"day": good["day"], **counts}}
-        return {"good": {"day": today.isoformat(), **counts}}
-    # 崩れが続いている回は、前回の公開（すでに崩れた本体）と比べず、最後に正常だった公開と比べて主な理由を決める
-    before = None if active else before_rows
-    by_period = _v3_collapse_by_period(rows, before, good)[0]
-    cause = _v3_collapse_cause(rows, before, good)
+            state = {"good": {"day": good["day"], **counts}}
+        if high["priced"] >= V3_WATCH_LEAST:  # 少ない名前は比べない（V3_WATCH_LEAST）ので、持たない
+            state["peak"] = high
+        return state
+    # 崩れが続いている回は、前回の公開（すでに崩れた本体）と比べず、最後に正常だった公開と比べて主な理由を決める。
+    # ただし、崩れが続いている間に、前回の公開から金額のある店がさらに大きく減った回（swing）は、新しく金額を失った店だけで
+    # 主な理由を決め直す（OPS-01: 期間・告知の崩れの間に残りの店が壊れても、::warning:: に埋もれさせない）
+    fresh_drop = active is not None and swing is not None and swing[1] and before_rows is not None
+    before = before_rows if (not active or fresh_drop) else None
+    baseline = None if fresh_drop else good
+    by_period = _v3_collapse_by_period(rows, before, baseline)[0]
+    cause = _v3_collapse_cause(rows, before, baseline)
     kind = "period" if by_period else "broken"
     since = active["since"] if active else today.isoformat()
     runs = active["runs"] + 1 if active else 1
@@ -1760,6 +1949,8 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     state = {"collapse": {"cause": kind, "since": since, "runs": runs, "last": today.isoformat()}}
     if good:
         state["good"] = good
+    if peak:
+        state["peak"] = peak
     return state
 
 
@@ -2154,6 +2345,7 @@ def main() -> int:
     global REPAIR
     REPAIR = args.repair
     load_quarantine()
+    REVERTED.clear()
     try:
         issues, summary = run_validation(args.baseline, args.stage)
         # 修復は 4 回まで。外した店が配信側に残らないよう、full では修復のたびに変換し直してから検査する。
@@ -2164,12 +2356,19 @@ def main() -> int:
             for issue in issues[:MAX_ISSUES]:
                 print(f"::warning::{issue}", flush=True)
             for action in repair(args.baseline, issues):
-                print(f"::warning::{action}", flush=True)
+                # 元データを丸ごと前回に戻したとき（店に結び付かない異常）は、その元データが今回進まないので ::error::
+                print(f"::{'error' if action in REVERTED.values() else 'warning'}::{action}", flush=True)
             if args.stage == "full":
                 subprocess.run(["node", "scripts/convert.mjs"], cwd=ROOT, check=True)
             issues, summary = run_validation(args.baseline, args.stage)
-        if args.repair and not issues:
+        saving = args.repair and not issues
+        held, alert = quarantine_status(_now(), remember=saving)
+        print(f"[data-check] {held}", flush=True)
+        if saving:
+            if alert:
+                print(f"::error::{alert}", flush=True)
             save_quarantine()
+            record_list_acceptance(args.baseline)
     except (DataRejected, OSError) as error:
         print(f"::error::データ検査を実行できません: {error}", file=sys.stderr)
         return 1

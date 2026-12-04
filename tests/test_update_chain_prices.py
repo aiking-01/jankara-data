@@ -92,8 +92,10 @@ class ParsePage(unittest.TestCase):
         self.assertEqual(u.post_id("https://big-echo.jp/shop_info/a"), "")
 
 
-def response(text="", payload=None, status=200, url="https://big-echo.jp/?p=1"):
-    result = mock.Mock(status_code=status, text=text, url=url, content=text.encode("utf-8"), headers={})
+def response(text="", payload=None, status=200, url="https://big-echo.jp/?p=1", history=()):
+    # history は requests の Response.history と同じ（転送の途中の応答。最初の要求の URL から順に）
+    result = mock.Mock(status_code=status, text=text, url=url, content=text.encode("utf-8"), headers={},
+                       history=list(history))
     result.json.return_value = payload
     result.raise_for_status.side_effect = None if status < 400 else u.requests.HTTPError(str(status))
     return result
@@ -157,13 +159,54 @@ class Update(unittest.TestCase):
         _, session = self.run_update(["be-0001"], lambda url: response(PAGE, url=url))
         self.assertEqual(self.urls(session), ["https://big-echo.jp/shop_info/a"])
 
-    def test_remembers_redirect_target_on_https(self):
+    def test_remembers_redirect_target_within_https(self):
         def get(url):
             if "api/point" in url:
                 return response(payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"})
-            return response(PAGE, url="http://big-echo.jp/shop_info/a")
-        self.run_update(["be-0001"], get)
+            return response(PAGE, url="https://big-echo.jp/shop_info/a", history=[response(url=url, status=301)])
+        ok, _ = self.run_update(["be-0001"], get)
+        self.assertTrue(ok)
         self.assertEqual(self.read()["shops"]["be-0001"]["page"], "https://big-echo.jp/shop_info/a")
+
+    def test_page_reached_over_http_is_not_used(self):
+        # SEC-08: 転送が http:// に落ちたページは、平文の区間（プロキシの出口など）で書き換えられうるので中身を使わない。
+        # 通信の失敗と同じく前回の値を残し、確認日時を進めない。店舗 API での調べ直しもしない
+        known = "https://big-echo.jp/shop_info/a"
+        old = {"hours": "h", "sections": [{"time": "old"}], "page": known, "checked_at": 0}
+        self.stored({"be-0001": old}, updated_at=5)
+        ok, session = self.run_update(["be-0001"], lambda url: response(
+            PAGE, url="http://big-echo.jp/shop_info/a", history=[response(url=url, status=301)]))
+        self.assertFalse(ok)
+        self.assertEqual(self.read()["shops"]["be-0001"], old)
+        self.assertEqual(self.read()["updated_at"], 5)
+        self.assertEqual(self.urls(session), [known])
+
+    def test_redirect_through_http_is_not_used_even_if_it_ends_on_https(self):
+        known = "https://big-echo.jp/shop_info/a"
+        old = {"hours": "h", "sections": [{"time": "old"}], "page": known, "checked_at": 0}
+        self.stored({"be-0001": old}, updated_at=5)
+        # 保存した URL → http:// → 同じ URL（https）と転送された。最後が https でも、途中の平文の区間で転送先を変えられうる
+        ok, session = self.run_update(["be-0001"], lambda url: response(
+            PAGE, url=url,
+            history=[response(url=url, status=301), response(url="http://big-echo.jp/shop_info/a", status=301)]))
+        self.assertFalse(ok)
+        self.assertEqual(self.read()["shops"]["be-0001"], old)
+        self.assertEqual(self.urls(session), [known])
+
+    def test_shop_api_answer_over_http_is_not_used(self):
+        # 店舗 API の応答（店舗ページの URL）も、http:// に落ちた転送の先なら使わない
+        old = {"hours": "h", "sections": [{"time": "old"}], "checked_at": 0}
+        self.stored({"be-0001": old}, updated_at=5)
+
+        def get(url):
+            if "api/point" in url:
+                return response(payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"},
+                                url="http://shop.big-echo.jp/api/point/0001", history=[response(url=url, status=301)])
+            raise AssertionError(url)
+        ok, session = self.run_update(["be-0001"], get)
+        self.assertFalse(ok)
+        self.assertEqual(self.read()["shops"]["be-0001"], old)
+        self.assertEqual(self.urls(session), ["https://shop.big-echo.jp/api/point/0001"])
 
     def test_redirect_outside_official_site_is_not_remembered(self):
         known = "https://big-echo.jp/shop_info/a"
@@ -220,6 +263,41 @@ class Update(unittest.TestCase):
         self.assertEqual(self.read()["shops"]["be-0001"]["sections"], [{"time": "old"}])
         self.assertEqual(self.read()["shops"]["be-0001"]["checked_at"], 0)
         self.assertEqual(self.read()["updated_at"], 5)
+
+    def test_content_at_records_when_the_prices_last_changed(self):
+        # v3 は日付つきの表の年を content_at で決める（ページが変わらないまま checked_at だけ進んでも、去年の表を今年と読まない）
+        same = {**u.parse_page(PAGE), "page": "https://big-echo.jp/?p=1", "short": "https://big-echo.jp/?p=1", "scope": "all"}
+        changed = {**same, "sections": [{"time": "old"}]}
+        self.stored({
+            "be-0001": {**same, "checked_at": 2000, "content_at": 1000},  # 内容が同じ → 前回の content_at
+            "be-0002": {**same, "checked_at": 3000},                      # 前回に content_at が無い → 前回の checked_at
+            "be-0003": {**changed, "checked_at": 3000, "content_at": 1000},  # 内容が変わった → 今回の時刻
+            "be-0004": {**same, "notice": "12/1~1/5は特別料金", "checked_at": 3000, "content_at": 1000},  # お知らせだけ変わった
+            "be-0005": {**same, "hours": "", "checked_at": 3000, "content_at": 1000},  # 営業時間だけ変わった
+            "be-0006": {**same, "checked_at": 3000, "content_at": "1000"},  # 型の違う content_at は使わない → 前回の checked_at
+        })
+        with mock.patch.dict(os.environ, {"CRAWL_ALL": "1"}):  # 3 分の 1 ずつではなく全店を取る
+            ok, _ = self.run_update(["be-0001", "be-0002", "be-0003", "be-0004", "be-0005", "be-0006", "be-0007"],
+                                    lambda url: response(PAGE, url=url) if "api/point" not in url
+                                    else response(payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"}))
+        self.assertTrue(ok)
+        shops = self.read()["shops"]
+        self.assertEqual(shops["be-0001"]["content_at"], 1000)
+        self.assertEqual(shops["be-0002"]["content_at"], 3000)
+        for shop_id in ("be-0003", "be-0004", "be-0005"):
+            self.assertEqual(shops[shop_id]["content_at"], shops[shop_id]["checked_at"], shop_id)
+            self.assertGreater(shops[shop_id]["content_at"], 3000, shop_id)
+        self.assertEqual(shops["be-0006"]["content_at"], 3000)
+        # 前回の記録が無い店は今回の時刻
+        self.assertEqual(shops["be-0007"]["content_at"], shops["be-0007"]["checked_at"])
+
+    def test_failure_does_not_touch_content_at(self):
+        old = {"hours": "h", "sections": [{"time": "old"}], "page": "https://big-echo.jp/?p=1", "checked_at": 0}
+        self.stored({"be-0001": old, "be-0002": {**old, "content_at": 7}}, updated_at=5)
+        ok, _ = self.run_update(["be-0001", "be-0002"], lambda url: response(status=500))
+        self.assertFalse(ok)
+        self.assertNotIn("content_at", self.read()["shops"]["be-0001"])
+        self.assertEqual(self.read()["shops"]["be-0002"]["content_at"], 7)
 
     def test_truncated_page_is_a_network_failure_and_keeps_previous(self):
         old = {"hours": "h", "sections": [{"time": "old"}], "page": "https://big-echo.jp/?p=1", "checked_at": 0}
@@ -433,7 +511,12 @@ class Validate(unittest.TestCase):
         self.assertTrue(self.check({"sections": [], "price_notes": "※特別料金"}))
         self.assertTrue(self.check({"sections": [], "price_notes": [], "notice": 1}))
         self.assertTrue(self.check({"sections": [], "price_notes": [], "short": "https://example.test/?p=1"}))
-        self.assertEqual(self.check({"sections": [], "price_notes": [], "short": "https://big-echo.jp/?p=22446"}, None), [])
+        self.assertEqual(self.check({"sections": [], "price_notes": [], "notice": "", "short": "https://big-echo.jp/?p=22446"}, None), [])
+        # 取得が必ず書く欄の欠け・null（変換は告知なしとせず読まない。C7-07）
+        self.assertTrue(self.check({"sections": [], "price_notes": []}, None))
+        self.assertTrue(self.check({"sections": [], "price_notes": [], "notice": None}, None))
+        self.assertTrue(self.check({"sections": [], "notice": ""}, None))
+        self.assertTrue(self.check({"sections": [], "price_notes": None, "notice": ""}, None))
 
 
 if __name__ == "__main__":

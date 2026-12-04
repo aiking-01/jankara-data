@@ -55,6 +55,26 @@ GitHub Actions が毎日 04:10（日本時間）に各チェーンの公式サ�
 
 手動検査：`python scripts/validate_data.py --stage sources --baseline HEAD`（ソース更新後）／`python scripts/validate_data.py --stage full --baseline origin/main`（変換後）。実際の移転・料金改定で検出された場合は公式サイトを確認し、必要なら検証ロジックを調整してください。自動的な閾値緩和はしません。
 
+### 知らせ（issue）
+
+- v2 の公開・OCR・配信の鮮度の失敗は、issue「[Data CI] Refresh requires attention」（`refresh.yml`）・「[Data CI] OCR or delivery freshness requires attention」（`ocr.yml`）に書き、実行も失敗（赤）にします。直った回に閉じます。
+- v3（`dist/v3`）の知らせ（`partial`＝公開はしたが知らせることがある、`failed`＝公開できず前回の v3 が配られ続ける、`skipped`＝v2 を公開できず v3 に進まなかった）は、別の issue「[Data CI] v3 notice」・「[Data CI] v3 notice (OCR)」に書き、実行は失敗にしません（v3 を読むアプリはまだ配っていないため）。結果と理由が前回と同じ間は書き足さず、`ok` の回に閉じます。
+
+### 外部の部品
+
+- pip の部品は `requirements.txt`・`requirements-ocr.txt`・`requirements-tesseract.txt` から入れ、版を `==` で固定しています（`requirements-banban.txt` はまだ範囲の指定）。上げるときは試験（`data-safety.yml`）を通してから変えます。
+- `ocr.yml` の llama.cpp は、展開の前に `ocr/llama.sha256` で照合します。`LLAMA_TAG` を変えるときは、GitHub のリリースの API（`gh api repos/ggml-org/llama.cpp/releases/tags/<版>` の assets の digest）にある `llama-<版>-bin-ubuntu-x64.tar.gz` の sha256 と、ファイル名の版を `ocr/llama.sha256` に書きます。片方だけ変えると照合で止まります。
+
+### 隔離した店（source/quarantine.json）
+
+店ごとの異常（ビッグエコーの表の大量欠落、ジャンカラの通常料金の欠損など）で外した店は、最後に検査を通った記録を `source/quarantine.json` の `sources.<元データの名前>.<店の ID>` に残し（隔離）、3 日に 1 回取り直すたびにその記録と比べます。壊れた取得を正しい変化として受け入れないため、公式の表が本当に変わった店も自動では戻りません。検査は毎回「隔離（検査で外して配っていない店）」の数といちばん古い隔離の起点（隔離した日。2026-12 より前からの隔離は、最後に検査を通った記録の日）を 1 行で出し、隔離が 7 日を超えた店があると `::error::` で知らせ、`monitor_freshness.py` もその回を失敗にします（同じ店の組では週に 1 回まで）。
+
+公式の表を確かめて正しい変更なら、`source/quarantine.json` から `sources.<名前>.<ID>` と `since.<名前>.<ID>` を消してコミットします。次の取り直し（ふだんは 1〜2 日以内。ジャンカラは日曜の全番号の読み直し）で、その店は比べる記録の無い店として受け入れられ、`::error::` も止まります。閉店して一覧から消えた店も、同じように消してください。
+
+### 店の一覧の受け入れ
+
+店の一覧（`chains.json`）は 6 日に 1 回取り直します。取り直した一覧が検査で前回に戻されても、取り直しの時刻（`source/seen.json` の `lists.chains`）は進めたままにし（公式サイトへの取得を増やさない）、検査を通った日時を `lists.chains_accepted` に残します。前回に戻したときは `::error::` を出し、`chains_accepted` が 10 日より古くなると `monitor_freshness.py` が失敗にして知らせます。
+
 ## BanBanの画像料金をGitHub Actionsで更新
 
 通常料金（平日・土日祝）とヒトカラ料金（平日・土日祝）の4枚をOCRします。画像なしで料金を推定したり、自動更新することはありません。

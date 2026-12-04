@@ -72,6 +72,18 @@ RESERVE = {
 ROUND1_RESERVE = "https://www.round1.co.jp/yoyaku/"
 
 
+class InsecureRedirect(requests.RequestException):
+    """転送の途中か最後が https でない（http:// に落ちた）。平文の区間で書き換えられうるので、中身を使わない。
+    その店は前回の値を残す（確認日時は進まない）。scripts/update_chain_prices.py の同名のものと同じ考え"""
+
+
+def require_https(response):
+    """要求から最後の応答まで、どの段も https だったか。requests は https から http への転送もたどるので確かめる"""
+    for hop in (*response.history, response):
+        if urlparse(hop.url).scheme != "https":
+            raise InsecureRedirect(f"https でない転送 ({hop.url})")
+
+
 class FetchStopped(RuntimeError):
     """Remote service rate-limited the crawler."""
 
@@ -904,6 +916,12 @@ def update_chains(delay=DELAY):
             print(f"{chain}: failed ({exc}); old data retained", flush=True)
         print(f"{chain}: {len(current)} shops", flush=True)
         results.extend(current)
+    # ここで取り直さないチェーン（メガビッグは update_megabig.py が毎回一覧を読む）の行は前回の一覧から引き継ぐ。
+    # 落とすと update_megabig.py の前回の行が空になり、検査が店の数の減少で chains.json 全体を前回に戻す（ICRITIC-01）
+    others = [shop for shop in old if shop.get("chain") not in chains]
+    if others:
+        print(f"other chains: {len(others)} shops kept from the previous list", flush=True)
+        results.extend(others)
     if not results:
         raise ValueError("No chain shops available")
     publish("chains.json", results, old_doc["updated_at"] if failures else int(time.time()))
@@ -919,6 +937,7 @@ def be_page_url(session, ident, old, delay, limiter=None):
         else:
             time.sleep(delay)
         response = request(session, BIGECHO_API + "/" + ident.removeprefix("be-"))
+        require_https(response)
         response.raise_for_status()
         candidate = response.json()["短縮ＵＲＬ"]
     parsed = urlparse(candidate)
@@ -982,17 +1001,21 @@ def update_be_prices(delay=DELAY):
                 if throttle.is_set():
                     return key, None, "stopped"
                 response = request(session, target)
+                require_https(response)
                 response.raise_for_status()
                 parsed = parse_be_price(response.text)
                 if parsed is None:
                     return key, None, "no price section"
-                landing = response.url.replace("http://", "https://", 1)
+                landing = response.url
                 host = urlparse(landing).hostname
                 if host not in B_ECHO_HOSTS:
                     landing = target
                 return key, {**parsed, "page": landing, "checked_at": int(time.time())}, ""
             except FetchStopped as exc:
                 throttle.set()
+                return key, None, str(exc)
+            except InsecureRedirect as exc:
+                # 毎回同じ転送になるので、やり直さない（公式サイトへの要求を増やさない）
                 return key, None, str(exc)
             except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
                 error = str(exc)

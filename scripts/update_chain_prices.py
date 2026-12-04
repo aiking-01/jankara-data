@@ -71,6 +71,18 @@ class Gone(Exception):
     """店舗 API にない店。閉店した店として料金なしにする"""
 
 
+class InsecureRedirect(requests.RequestException):
+    """転送の途中か最後が https でない（http:// に落ちた）。平文の区間で書き換えられうるので、中身を使わない。
+    通信の失敗と同じく、その店は前回の値を残す（確認日時は進まない。SEC-08）"""
+
+
+def require_https(response) -> None:
+    """要求から最後の応答まで、どの段も https だったか。requests は https から http への転送もたどるので確かめる"""
+    for hop in (*response.history, response):
+        if urlsplit(hop.url).scheme != "https":
+            raise InsecureRedirect(f"https でない転送 ({hop.url})")
+
+
 def clean(text: str | None) -> str:
     return " ".join((text or "").split())
 
@@ -240,6 +252,7 @@ def check(response: requests.Response) -> None:
 def resolve(fetcher: net.Fetcher, shop_id: str) -> str:
     """店舗 API から店舗ページの短縮 URL を調べる"""
     response = fetcher.get(POINT_API + shop_id.removeprefix("be-"))
+    require_https(response)
     if response.status_code in GONE_CODES:
         raise Gone(f"店舗 API にない店 (HTTP {response.status_code})")
     check(response)
@@ -263,11 +276,12 @@ def same_shop(found: str, expected: str, final: str, requested: str, via_api: bo
 def read_page(fetcher: net.Fetcher, url: str, expected: str, *, via_api: bool = False) -> dict:
     """店舗ページを読む。その店の店舗ページだと確かめられなければ NotShopPage。"""
     response = fetcher.get(url, html=True)
+    require_https(response)
     if response.status_code in GONE_CODES:
         raise NotShopPage(f"HTTP {response.status_code}")
     check(response)
     response.encoding = "utf-8"
-    final = response.url.replace("http://", "https://", 1)
+    final = response.url
     if not final.startswith(ALLOWED_PAGE_HOSTS):
         raise NotShopPage(f"公式サイトの外へ転送 ({final})")
     parsed = parse_soup(BeautifulSoup(response.text, "html.parser"))
@@ -308,6 +322,28 @@ def fetch_shop(fetcher: net.Fetcher, shop_id: str, record: dict, budget: Budget,
         return read_page(fetcher, url, url, via_api=True)
     except NotShopPage as reason:
         raise SiteChanged(str(reason)) from reason
+
+
+# 料金の内容。これが前回の記録と同じなら、内容が最後に変わった日時（content_at）を引き継ぐ
+CONTENT_KEYS = ("sections", "notice", "price_notes", "hours")
+
+
+def _clock(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def with_content_at(record: dict, previous: dict | None) -> dict:
+    """新しく取った記録に content_at（料金の内容が最後に変わった日時。UNIX 秒）を付ける。
+
+    v3 の変換は、日付つきの表の年をこの日時で決める（checked_at は内容が同じでも毎回進むので、ページが 1 年
+    そのままだと、去年の「11/27~12/3」の表を今年の日付と読んでしまう）。内容が前回と同じなら前回の content_at、
+    前回に無ければ前回の checked_at（少なくともその時からこの内容だった）。内容が変わった・前回の記録が無いなら今回の時刻。
+    """
+    now = _clock(record.get("checked_at")) or int(time.time())
+    since = None
+    if previous and all(record.get(key) == previous.get(key) for key in CONTENT_KEYS):
+        since = _clock(previous.get("content_at")) or _clock(previous.get("checked_at"))
+    return {**record, "content_at": since if since is not None and since <= now else now}
 
 
 def has_tables(shops: dict[str, dict]) -> int:
@@ -368,7 +404,7 @@ def update(log=print) -> bool:
                 else:
                     skipped += 1
                 continue
-            shops[shop_id] = shop
+            shops[shop_id] = with_content_at(shop, shops.get(shop_id))
             done += 1
             if done % SAVE_EVERY == 0:
                 save(shops, last_updated())

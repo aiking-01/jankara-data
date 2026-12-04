@@ -98,7 +98,7 @@ export function joysoundRow(id, shop, { today }) {
   if (!shop || typeof shop !== 'object') return unknownRow(id, 'not_collected', { detail: 'record' });
   if (shop.scope !== SCOPE) return unknownRow(id, 'not_collected', { detail: `旧形式の記録（scope: ${shop.scope}）` });
   const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
-  const notices = readNotices(shop.notices ?? [], { today, captured });
+  const notices = readNotices(Array.isArray(shop.notices) ? shop.notices : [], { today, captured });
   const info = { notices: notices.notices, notes: notices.notes };
   if (STATUS_ROW[shop.status]) {
     const [reason, detail] = STATUS_ROW[shop.status];
@@ -109,6 +109,11 @@ export function joysoundRow(id, shop, { today }) {
   if (!Array.isArray(shop.sections) || !shop.sections.length) {
     if (shop.status === 'season') return unknownRow(id, 'period_no_table', { detail: '告知の期間中で、表を残していません（season）', ...info });
     return unknownRow(id, 'unreadable', { detail: 'sections がありません', ...info });
+  }
+  // 金額を出す記録（priced）の期間告知は、取得が必ず書く（update_joysound_prices.py。無ければ []）。欄が無い・null・型が違う店は、
+  // 告知が無いと決められないので読まない（C7-07。空の配列だけが「告知なし」。問い合わせなどの金額を出さない記録は欄が無くてよい）
+  if (!Array.isArray(shop.notices) || shop.notices.some((notice) => !notice || typeof notice !== 'object')) {
+    return unknownRow(id, 'not_collected', { detail: 'fields-missing notices', ...info });
   }
   if (notices.reason) return unknownRow(id, notices.reason, { detail: notices.detail, ...info });
   if (!shop.notes || typeof shop.notes !== 'object' || Array.isArray(shop.notes)

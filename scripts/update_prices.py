@@ -217,6 +217,23 @@ def parse_period_label(label: str, today: date) -> dict:
             "to": end.isoformat() if end else None}
 
 
+# 表らしいものの印: <table>・スーパージャンカラの表の部品（class が sjkprice で始まる）・金額の文字（「330円」「¥330」）
+PRICE_TEXT = re.compile(r"\d[\d,]*\s*円|[¥￥]\s*\d")
+
+
+def _tab_tables(content) -> list[dict]:
+    """期間タブ（通常・1 名様）の中の料金表。<table class="price_table"> の後に div.sjkprice を並べる"""
+    return ([parse_table(t) for t in content.select("table.price_table")]
+            + [parse_sjk_table(s) for s in content.select("div.sjkprice")])
+
+
+def _looks_like_price_table(content) -> bool:
+    """タブの中に、読めなかった表らしいものがあるか（静的なページで空の後のタブは False）"""
+    if content.find("table") or content.find(class_=re.compile(r"^sjkprice")):
+        return True
+    return bool(PRICE_TEXT.search(content.get_text(" ", strip=True)))
+
+
 def parse_period_tabs(soup, today: date) -> list[dict] | None:
     """期間ごとの料金タブを読む。通常料金のタブ（.PriceTab）と 1 名様のタブ（.HitokaraPriceTab）を
     見出しの期間で合わせる。タブがなければ None。中身が空のタブは「その期間の表なし」（空のリスト）。"""
@@ -231,9 +248,13 @@ def parse_period_tabs(soup, today: date) -> list[dict] | None:
         if content is None or "PriceTab-content" not in (content.get("class") or []):
             raise PageError(f"料金の期間タブの中身がありません: {button.get_text(' ', strip=True)!r}")
         period = parse_period_label(button.get_text(" ", strip=True), today)
-        # スーパージャンカラの表（div.sjkprice）もタブの中にある。タブの外と同じく <table> の後に並べる
-        period["regular"] = ([parse_table(t) for t in content.select("table.price_table")]
-                             + [parse_sjk_table(s) for s in content.select("div.sjkprice")])
+        # スーパージャンカラの表（div.sjkprice）もタブの中にある。タブの外と同じく <table> の後に並べる。
+        # 期間タブを読むようになった取得から、スーパージャンカラのタブがある店の v2 の regular は、3 つのタブの表を並べた 12 表から
+        # 今日の期間の 4 表に変わる（--repair で外されていた店も戻る）。v2 の出力を変えないのは「同じ元データなら」の約束で、
+        # この変化は取得の直しによる意図したもの（CJ-05。tests/test_jankara_periods.py の test_super_jankara_tables_are_read_per_tab）。
+        # なお 2 つ目以降のタブの中身は、ページを開いた後にスクリプトが読み込む。静的な HTML では 1 つ目の表の写しなので、
+        # v3 の変換は 1 つ目と同じ表のタブを "?" にする（CJ-01）。v2 は今までどおり、その日の期間のタブの表を使う
+        period["regular"] = _tab_tables(content)
         period["solo"] = []
         periods.append(period)
     solo_buttons = soup.select(".HitokaraPriceTabs .HitokaraPriceTab")
@@ -246,7 +267,11 @@ def parse_period_tabs(soup, today: date) -> list[dict] | None:
         period = by_range.get((span["from"], span["to"]))
         if period is None:
             raise PageError(f"1 名様料金の期間が通常料金の期間と合いません: {span['label']!r}")
-        period["solo"] = [parse_table(t) for t in content.select("table.price_table")]
+        # 1 名様のタブにもスーパージャンカラの表（div.sjkprice）を読む（CJ-04）。表らしいものがあるのに 1 つも読めないタブは、
+        # 「1 名様の表なし」と区別できるよう solo_unread を付ける（v3 の変換はその期間の 1 名様を "?" にする。v2 は period_tables ごと外す）
+        period["solo"] = _tab_tables(content)
+        if not period["solo"] and _looks_like_price_table(content):
+            period["solo_unread"] = True
     spans = sorted(periods, key=lambda p: (p["from"] or "", p["to"] or "9999"))
     for a, b in zip(spans, spans[1:]):
         if a["to"] is None or b["from"] is None or a["to"] >= b["from"]:

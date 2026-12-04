@@ -21,7 +21,7 @@
 // - day_of_week_select（曜日で分けるか）:
 //   true  … 昼・夜それぞれ、平日側・週末側の金額を公式の曜日の区分どおりに使う。
 //   それ以外（'' か false。日付つきの項目はすべてこちら）… 平日側（noon_weekday・night_weekday）の金額をその項目の全日に使い、
-//          週末側は使わない。公式の料金表の作り方（pricelist.js。tests/fixtures/v3/cotedazur/pricelist_20261202.js）が
+//          週末側は使わない。公式の料金表の作り方（pricelist.js。根拠の 2 行の抜き出しが tests/fixtures/v3/cotedazur/pricelist_excerpt_20261202.txt）が
 //          「daySelectable: plan.day_of_week_select === true」「hasDayTabs() ? selectedWeekPart() : 'weekday'」で、
 //          曜日タブの無い項目は平日側だけを表示するため（2026-12-02 に確かめた。SPEC.md 12 章の 4 の答え）。
 //          週末側に金額が残っている項目（cd-10231 の 1 名様の昼。中身は 1 名様の夜の金額の写し）も、公式の画面に出ないので使わない。
