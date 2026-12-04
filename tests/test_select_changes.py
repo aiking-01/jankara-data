@@ -1,7 +1,8 @@
 """select_changes.py: 確認日時だけの変化は元データを前回に戻す。ただしジャンカラは、進めた確認日時で期間タブに表が置ける店が
 あれば戻さない（r7 の G1-conv-01。戻すと、期間の初日・前の期間に取った記録が、中身の変わる日まで「今日の料金は不明」のまま残る）。
-進めるのは、その期間の初日より後に表の変わった店（公式の静的な表が切り替わった証拠）が元データにあるときだけ（r8 の G1-01。
-境の後も中身が前回と同じなのは、公式の表がまだ前の期間のままの印でもある）"""
+進めるのは、その期間の初日以降に表の変わった店（公式の静的な表が切り替わった証拠）が元データにあるときだけ（r8 の G1-01。
+境の後も中身が前回と同じなのは、公式の表がまだ前の期間のままの印でもある）。初日の変化も証拠に数える（r9 の G1-02。数えないと、
+表の変わる店を全部初日に取った境で、期間いっぱい全店が不明のままになる）"""
 from __future__ import annotations
 
 import json
@@ -67,21 +68,37 @@ class TabsMoved(unittest.TestCase):
         self.assertEqual(self.moved(jst("2026-12-02"), jst("2026-12-06", 5, 10), switched=jst("2026-12-05", 5, 10)), [8])
         self.assertEqual(self.moved(jst("2026-12-16"), jst("2026-12-20", 5, 10), switched=jst("2026-12-19", 5, 10)), [8])
 
-    def test_without_a_changed_table_after_the_first_day_the_clock_waits(self):
+    def test_without_a_changed_table_since_the_first_day_the_clock_waits(self):
         # r8 G1-01: 境の後に確かめ直しても中身が前回と同じ。公式の静的な表がまだ前の期間のままかもしれないので、切り替わった
-        # 証拠（その期間の初日より後に表の変わった店）が無いうちは、確認日時を進めない（前の期間の表を新しい期間に確定で置かない）
+        # 証拠（その期間の初日以降に表の変わった店）が無いうちは、確認日時を進めない（前の期間の表を新しい期間に確定で置かない）
         first_day, before = jst("2026-12-04", 10, 50), jst("2026-12-02")
         self.assertEqual(self.judged(first_day, jst("2026-12-05", 5, 10)), ([], [8], []))
         self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10)), ([], [8], []))
-        # 初日の変化（12/4 10:50）は証拠にしない（初日の朝に取った表は、まだ前の期間のことがある）
-        self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10), switched=jst("2026-12-04", 10, 50)), ([], [8], []))
-        # 境の前の変化も証拠にしない
+        # 境の前の変化は証拠にしない（日本時間の日で比べる）
         self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10), switched=jst("2026-12-03", 5, 10)), ([], [8], []))
+        self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10), switched=jst("2026-12-03", 23, 59)), ([], [8], []))
         # 前の境の証拠（12/5 の変化）は、次の境（12/18）の証拠にしない
         self.assertEqual(self.judged(jst("2026-12-16"), jst("2026-12-19", 5, 10), switched=jst("2026-12-05", 5, 10)), ([], [8], []))
-        # 初日の翌日の変化からは証拠（日本時間の日で比べる）
-        self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10), switched=jst("2026-12-05", 0, 0)), ([8], [], []))
-        self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10), switched=jst("2026-12-04", 23, 59)), ([], [8], []))
+        # 初日の変化（12/4 10:50）と、それより後の変化は証拠
+        self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10), switched=jst("2026-12-04", 10, 50)), ([8], [], []))
+        self.assertEqual(self.judged(before, jst("2026-12-05", 5, 10), switched=jst("2026-12-04", 0, 0)), ([8], [], []))
+        self.assertEqual(self.judged(before, jst("2026-12-06", 5, 10), switched=jst("2026-12-05", 5, 10)), ([8], [], []))
+
+    def test_all_changing_shops_fetched_on_the_first_day_still_move(self):
+        # r9 G1-02: 公式が切り替わった後の初日に全店を取った（月曜の全店の回・手で全店を取った回）。表の変わる店の changed_at は
+        # すべて初日になり、その後に変わる店は無い。初日の変化を証拠に数えないと、期間いっぱい全店が不明のままになる
+        first_day = jst("2026-12-04", 10, 50)
+        old = document([record(number, first_day, changed=first_day) for number in (1, 2, 3)], first_day)
+        new = document([record(1, jst("2026-12-05", 5, 10), changed=first_day), record(2, first_day, changed=first_day),
+                        record(3, first_day, changed=first_day)], jst("2026-12-05", 5, 10))
+        self.assertEqual(select_changes.tabs_moved(new, old), ([1], [], []))
+
+    def test_changed_at_later_than_the_check_is_not_evidence(self):
+        # r9 G1-04: 確かめた時刻より後の changed_at（時計の狂った取得）は証拠にしない（1 店あるだけで、以後のどの境でも
+        # 「証拠あり」になってしまう）
+        old = document([record(8, jst("2026-12-16")), record(99, jst("2026-12-05"), changed=jst("2027-06-01"))], 1)
+        new = document([record(8, jst("2026-12-19", 5, 10)), record(99, jst("2026-12-05"), changed=jst("2027-06-01"))], 2)
+        self.assertEqual(select_changes.tabs_moved(new, old), ([], [8], []))
 
     def test_tab_without_a_start_needs_no_evidence(self):
         # 始まりの無いタブ（「12/3まで」）には境が無いので、切り替わりを待たない（前回の記録が無い店）
@@ -205,11 +222,11 @@ class MainKeepsOrReverts(unittest.TestCase):
         self.assertEqual([u.live_tab(shop) for shop in new["shops"][:2]], [(1, None), (1, None)])
 
     def test_clock_only_change_without_a_switched_table_is_reverted_with_a_warning(self):
-        # r8 G1-01: 境の翌日に確かめ直したが、どの店の表も初日より後に変わっていない（公式の表がまだ前の期間のままかもしれない）。
+        # r8 G1-01: 境の翌日に確かめ直したが、どの店の表も初日以降に変わっていない（公式の表がまだ前の期間のままかもしれない）。
         # 確認日時を進めると、変換が前の期間の表を 12/4〜12/17 に確定で置く。戻して知らせる
-        old = document([record(1, jst("2026-12-04", 10, 50), changed=jst("2026-12-04", 10, 50)), record(2, jst("2026-12-02"))], jst("2026-12-04"))
+        old = document([record(1, jst("2026-12-04", 5, 10), changed=jst("2026-12-03", 5, 10)), record(2, jst("2026-12-02"))], jst("2026-12-04"))
         self.commit(**{"source/prices.json": old})
-        self.write("source/prices.json", document([record(1, jst("2026-12-05", 5), changed=jst("2026-12-04", 10, 50)), record(2, jst("2026-12-05", 5))],
+        self.write("source/prices.json", document([record(1, jst("2026-12-05", 5), changed=jst("2026-12-03", 5, 10)), record(2, jst("2026-12-05", 5))],
                                                   jst("2026-12-05", 5)))
         out = self.run_main()
         self.assertIn("::warning::", out)
