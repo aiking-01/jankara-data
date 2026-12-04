@@ -422,7 +422,8 @@ def _jankara_same_period(item, old) -> bool:
     return ours is not JANKARA_PERIOD_UNDECIDED and theirs is not JANKARA_PERIOD_UNDECIDED and ours == theirs
 
 
-def _jankara(item, old, key, issues):
+def _jankara(item, old, key, issues, *, quarantined=False):
+    """quarantined: old が、隔離した店の「最後に検査を通った記録」（quarantine.json）のとき True（_validate_doc が決める）"""
     _location(item, key, issues)
     if not str(key).isdigit() or item.get("id") != int(key):
         issues.append(f"{key}: ジャンカラ店舗番号が不一致")
@@ -447,7 +448,10 @@ def _jankara(item, old, key, issues):
         # 外されて v2 から消えた）。同じ期間どうし・期間タブの無い記録どうしは、今までどおり比べる。金額の上限などの検査は常に行う。
         # 期間の初日に取った記録は、前の期間の表か新しい期間の表か決められないので、どの記録とも比べない（_jankara_period_of。
         # 初日の朝の記録と翌日の正しい表を同じ期間として比べると、店を外して隔離し、その記録と比べ続けて期間のあいだ配られない）
-        if _jankara_same_period(item, old):
+        # 隔離した店は別（r9 の G2-02。利用者の決め 2026-12-04）: 異常で外した店なので、隔離した記録と期間が違っても・期間を
+        # 決められなくても、必ず比べる。比べを省くと、壊れた取得が金額の上限の検査だけで隔離から戻る。比べを通らない取得
+        # （年末年始の表のように、正しくても通常の 3 倍を超える表を含む）は外したままにし、人が公式の表を確かめて受け入れる
+        if quarantined or _jankara_same_period(item, old):
             if sum(v is not None for v in old_values.values()) >= 5 and count < sum(v is not None for v in old_values.values()) * 0.65:
                 issues.append(f"{key}: 料金セルが大量に欠落")
             _price_delta(old_values, values, key, issues)
@@ -1154,7 +1158,7 @@ def _validate_doc(name, current, previous, issues, *, allow_empty_old=False, bui
                 issues.append(f"{key}: 店舗辞書キーと内部 ID が不一致")
             _identity(was, item, key, issues)
         elif name == "prices":
-            _jankara(item, was, key, issues)
+            _jankara(item, was, key, issues, quarantined=key not in old and key in held)
             _identity(was, item, key, issues)
         elif name == "chain_prices":
             if not key.startswith("be-"):
@@ -1350,8 +1354,8 @@ def repair(reference: str, issues: list[str]) -> list[str]:
 
     外した店に、最後に検査を通った記録があれば隔離する（QUARANTINE。quarantine.json）。隔離した店は、取り直すたびに
     その記録と比べるので、公式の表が本当に変わった店（表を減らした店など）でも同じ異常でまた外され、自動では戻らない
-    （壊れた取得を正しい変化として受け入れない。ただしジャンカラは、隔離した記録と同じ期間タブで比べられない取得は、
-    金額の上限の検査だけで戻る。_jankara_same_period。分かっている限界。r9 の G2-02）。隔離が 7 日を超えた店は monitor_freshness.py が出力（quarantine_*）に
+    （壊れた取得を正しい変化として受け入れない。ジャンカラも、隔離した店は、隔離した記録と期間タブが違う取得・期間を
+    決められない取得でも必ず比べる。_jankara の quarantined。r9 の G2-02 の直し）。隔離が 7 日を超えた店は monitor_freshness.py が出力（quarantine_*）に
     出し、ワークフローが別の issue で知らせるので、人が公式の表を確かめて受け入れる（README の「隔離した店」）。
     隔離した店も取得の日時（seen.json）は残し、3 日に 1 回の周期で取り直す（毎回「新しい店」として取らない。各取得
     スクリプトの force は記録のある店だけに効く。ジャンカラは元データにある店だけを選ぶので、隔離した店は週 1 回の全店の回で取る）。最後に検査を通った記録の無い店（新しい店）は、日時を消して次の回に取り直す。

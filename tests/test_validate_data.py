@@ -197,6 +197,69 @@ class PricesTests(unittest.TestCase):
             day += timedelta(days=1)
         self.assertEqual(seen, {None, "first-day", "out-of-range"})
 
+    def test_quarantined_shop_is_compared_with_its_held_record_in_any_period(self):
+        # r9 の G2-02（利用者の決め 2026-12-04）: 隔離した店は、隔離した記録と期間が違う取得・期間を決められない取得でも必ず比べる。
+        # 比べを省くと、壊れた取得が金額の上限の検査だけで隔離から戻る（期間タブの無い記録で隔離した 226・251・253 が実例）
+        tabs = [{"label": "12/4〜12/17 の料金", "from": "2026-12-04", "to": "2026-12-17", "regular": tariff(), "solo": []},
+                {"label": "12/18〜1/3 の料金", "from": "2026-12-18", "to": "2027-01-03", "regular": tariff(), "solo": []}]
+        at = lambda day, hour=5: int(datetime.fromisoformat(f"{day}T{hour:02d}:10:00+09:00").timestamp())  # noqa: E731
+        wide = lambda price: tariff(rows={name: price for name in "abcdef"}, customers=list("abcdef"))  # noqa: E731
+        cases = [
+            # (隔離した記録, 取り直した記録, 外したままにする異常)
+            ({"checked_at": at("2026-11-29")}, {"period_tables": tabs, "checked_at": at("2026-12-07")}, "急騰"),   # 期間タブの無い記録
+            ({"period_tables": tabs, "checked_at": at("2026-12-07")}, {"period_tables": tabs, "checked_at": at("2026-12-21")}, "急騰"),  # 境をまたいだ
+            ({"period_tables": tabs, "checked_at": at("2026-12-07")}, {"period_tables": tabs, "checked_at": at("2026-12-18")}, "急騰"),  # 初日に取った
+            ({"period_tables": tabs, "checked_at": at("2026-12-18")}, {"period_tables": tabs, "checked_at": at("2026-12-21")}, "急騰"),  # 隔離した記録が初日
+            # 特別な期間の記録で隔離し、期間が明けてから取った（どのタブにも入らない日・期間タブの無くなった記録）。この向きは、
+            # 表が正しくても「急落」で外したままになりうる（人が受け入れる。README の「隔離した店」）
+            ({"period_tables": tabs, "checked_at": at("2026-12-21")}, {"period_tables": tabs, "checked_at": at("2027-01-05")}, "急騰"),
+            ({"period_tables": tabs, "checked_at": at("2026-12-21")}, {"checked_at": at("2027-01-12")}, "急騰"),
+        ]
+        for held, fetched, word in cases:
+            with self.subTest(held=held["checked_at"], fetched=fetched["checked_at"]):
+                for quarantined, stopped in ((True, True), (False, False)):  # 隔離していない店は今までどおり（期間が違えば比べない）
+                    issues = []
+                    v._jankara({**jankara(1400), **fetched}, {**jankara(200), **held}, "1", issues, quarantined=quarantined)
+                    self.assertEqual(any(word in issue for issue in issues), stopped, issues)
+                    issues = []
+                    v._jankara({**jankara(200), **fetched}, {**jankara(1400), **held}, "1", issues, quarantined=quarantined)
+                    self.assertEqual(any("急落" in issue for issue in issues), stopped, issues)
+                    issues = []
+                    v._jankara({**jankara(), "regular": tariff(300), **fetched}, {**jankara(), "regular": wide(300), **held}, "1", issues,
+                               quarantined=quarantined)
+                    self.assertEqual(any("欠落" in issue for issue in issues), stopped, issues)
+                # 比べを通る取得（ふつうの幅の変化）は、期間が違っても隔離から戻る
+                issues = []
+                v._jankara({**jankara(260), **fetched}, {**jankara(200), **held}, "1", issues, quarantined=True)
+                self.assertEqual(issues, [])
+        # 実際の 251・253 の形: 隔離した記録は、同じ表を 3 回繰り返した古い形（期間タブ無し）。繰り返しを欠落に数えず、ふつうの幅なら戻る
+        repeated = {**jankara(), "regular": wide(300) * 3, "checked_at": at("2026-11-29")}
+        issues = []
+        v._jankara({**jankara(), "regular": wide(320), "period_tables": tabs, "checked_at": at("2026-12-07")}, repeated, "1", issues,
+                   quarantined=True)
+        self.assertEqual(issues, [])
+
+    def test_validation_marks_only_held_records_as_quarantined(self):
+        # 検査の入口（_validate_doc）: 比較元に無く、隔離にある店だけを「隔離した店」として比べる。比較元にある店は今までどおり
+        self.addCleanup(v.QUARANTINE.clear)
+        tabs = [{"label": "12/4〜12/17 の料金", "from": "2026-12-04", "to": "2026-12-17", "regular": tariff(), "solo": []}]
+        dec7 = int(datetime.fromisoformat("2026-12-07T05:10:00+09:00").timestamp())
+        nov29 = int(datetime.fromisoformat("2026-11-29T09:32:00+09:00").timestamp())
+        shop = lambda number, price: {**jankara(price), "id": number, "url": f"https://jankara.ne.jp/shop/{number}/"}  # noqa: E731
+        fetched = lambda number, price: {**shop(number, price), "period_tables": tabs, "checked_at": dec7}  # noqa: E731
+        before = lambda number: {**shop(number, 200), "checked_at": nov29}  # noqa: E731
+        v.QUARANTINE["prices"] = {"251": before(251), "7": before(7)}
+        issues = []
+        # 251: 隔離中（比較元に無い）→ 比べる。7: 比較元にも隔離にもある → 比較元と比べる（期間が違うので比べない）。8: 比較元だけ
+        v._validate_doc("prices", {"updated_at": 1, "shops": [fetched(251, 1400), fetched(7, 1400), fetched(8, 1400)]},
+                        {"updated_at": 1, "shops": [before(7), before(8)]}, issues)
+        self.assertEqual([issue.split(":")[0] for issue in issues if "急騰" in issue], ["251"], issues)
+        # 比べを通る取得は、隔離した店でも異常なし
+        issues = []
+        v._validate_doc("prices", {"updated_at": 1, "shops": [fetched(251, 260), fetched(8, 260)]},
+                        {"updated_at": 1, "shops": [before(8)]}, issues)
+        self.assertEqual(issues, [])
+
     def test_price_change_in_normal_range_is_accepted(self):
         issues = []
         v._jankara(jankara(350), jankara(300), "1", issues)
