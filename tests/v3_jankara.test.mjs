@@ -141,7 +141,7 @@ test('4 番: schema/v3/examples/jankara.jsonl の 4 番と同じ行になる（�
   // 例は manifest・差分の例（examples/delta）と組なので、作り直すまでは schedule だけを別に確かめる（作り直したら元の比較に戻す）。
   // schedule 以外（表・告知・営業時間など）は例と同じ
   assert.equal(L.canonicalJson({ ...rest, schedule: null }), L.canonicalJson({ ...example, schedule: null }));
-  const lazy = '（公式のページを開くまで読めない）';
+  const lazy = '（取得した日の期間の表しか読めない）';
   assert.deepEqual(rest.schedule.regular, { base: '?', periods: [
     { from: null, to: '2026-12-03', table: 0, label: '12/3まで の料金' },
     { from: '2026-12-04', to: '2026-12-17', table: '?', label: `12/4〜12/17 の料金${lazy}`, reason: 'period_unknown' },
@@ -252,18 +252,18 @@ test('期間タブの境と注記の日が重なる・始まりも終わりも�
   assert.deepEqual(J.splitTabs(tabs, [0, 1], []).map((p) => [p.from, p.to, p.table]), [[null, '2026-12-05', 0], ['2026-12-06', null, 1]]);
 });
 
-test('期間タブの表が内容違いなら別の表の番号になり、同じなら 1 つにまとまる', () => {
-  const shop = clone(tabbed['4']);
+// 期待を変えた（FIXCONV-02 の追加の直し）: 前は「内容違いのタブは別の表の番号で、その期間に確定で置く」だった。
+// 表を置くのは取得した日のタブだけ。ほかのタブは、表が違っても "?"
+test('期間タブの表が内容違いでも、表を置くのは取得した日のタブだけ（ほかのタブは "?"）。使わない表は残さない', () => {
+  const shop = clone(tabbed['4']); // 2026-11-29 に取った記録（1 つ目のタブ）
   const lowered = clone(shop.period_tables[1].regular);
   lowered[0].plans[0].days[0].prices['一般'] = 300;
   shop.period_tables[1].regular = lowered;
   const row = priced(shop);
-  assert.equal(row.tables.length, 3); // 0: 通常（12/3 まで・12/18〜）、1: 12/4〜12/17、2: 1 名様
-  // 12/4〜12/17 の表（1）は注記の無い期間（12/3 まで = 0）と違うので、注記の日にも使う。12/18〜1/3 は 0 と同じなので不明
-  assert.equal(tableFor(row.schedule.regular, '2026-12-04'), 1);
-  assert.equal(tableFor(row.schedule.regular, '2026-12-08'), 1);
-  assert.equal(tableFor(row.schedule.regular, '2026-12-18'), '?');
+  assert.equal(row.tables.length, 2); // 0: 通常（12/3 まで）、1: 1 名様
   assert.equal(tableFor(row.schedule.regular, '2026-12-03'), 0);
+  for (const date of ['2026-12-04', '2026-12-08', '2026-12-18']) assert.equal(tableFor(row.schedule.regular, date), '?', date);
+  assert.equal(row.schedule.regular.periods.find((p) => p.from === '2026-12-04').label, `12/4〜12/17 の料金${J.LAZY_TAB_NOTE}`);
 });
 
 test('告知が無い店の期間タブ: 注記の日を作らず、タブどおり。空のタブは不明', () => {
@@ -278,33 +278,33 @@ test('告知が無い店の期間タブ: 注記の日を作らず、タブどお
   ]);
   assert.equal(row.schedule.regular.periods[1].reason, 'period_unknown');
   assert.equal(row.schedule.regular.periods[1].label, '12/4〜12/17 の料金'); // 空のタブ。写しではないので印を付けない
-  assert.match(row.schedule.regular.periods[2].label, /^12\/18〜1\/3 の料金（公式のページを開くまで読めない）$/);
+  assert.match(row.schedule.regular.periods[2].label, /^12\/18〜1\/3 の料金（取得した日の期間の表しか読めない）$/);
   assert.equal(row.schedule.regular.base, '?');
   assert.equal(row.notices, undefined);
 });
 
-test('1 名様の欄がどのタブにも無く、タブの外に 1 名様の表があれば全期間で使う。どちらも無ければ 1 つ目のタブの期間だけ通常の表で、後のタブの期間は "?"', () => {
-  const shop = clone(tabbed['4']);
+// 期待を変えた（FIXCONV-02 の追加の直し）: 前は後のタブを 1 つ目と違う表にして「各タブの期間に 1 名様の表」を確かめていた。
+// 表を置くのは取得した日のタブだけなので、1 名様もその期間だけ
+test('1 名様の欄がどのタブにも無く、タブの外に 1 名様の表があれば取得した日のタブの期間で使う。どちらも無ければその期間だけ通常の表で、ほかの期間は "?"', () => {
+  const shop = clone(tabbed['4']); // 2026-11-29 に取った記録（1 つ目のタブ）
   const soloTable = clone(shop.period_tables[0].solo);
   shop.period_tables.forEach((p) => { p.solo = []; });
-  // CJ-01: 1 つ目のタブと同じ表のタブは "?" になるので、後のタブを 1 つ目と違う表（その期間の本物の表）にして、1 名様の扱いだけを確かめる
-  // （1 名様の表が差し替える「昼」ではなく「夜」の欄を変える。昼を変えると、重ねた 1 名様の表がタブ間で同じになる）
-  for (const i of [1, 2]) shop.period_tables[i].regular[1].plans[0].days[0].prices['一般'] += i;
-  // AUD-01: ページに入っている 1 名様の表は 1 つ目のタブの分だけ。後のタブ（12/4〜）の 1 名様料金は読めていないので、通常の表で確定にしない
+  // AUD-01: 1 名様の欄がどこにも無い店は、取得した日の期間の 1 名様料金は通常の表と同じ。ほかの期間は "?"
   const none = priced(shop);
   assert.equal(none.schedule.solo.base, '?');
   assert.equal(tableFor(none.schedule.solo, '2026-12-02'), tableFor(none.schedule.regular, '2026-12-02'));
-  assert.notEqual(tableFor(none.schedule.regular, '2026-12-08'), '?');
-  assert.equal(tableFor(none.schedule.solo, '2026-12-08'), '?');
-  assert.equal(tableFor(none.schedule.solo, '2026-12-22'), '?');
+  assert.notEqual(tableFor(none.schedule.solo, '2026-12-02'), '?');
+  for (const date of ['2026-12-08', '2026-12-22']) assert.equal(tableFor(none.schedule.solo, date), '?', date);
   shop.unperiod_tables = { regular: [], solo: soloTable };
   const row = priced(shop);
-  // タブの外の 1 名様の表を全部のタブ（どれも 1 つ目と違う表）に重ねるので、どの期間も 1 名様の表がある
-  // （以前は後のタブも表 0 だったので「どの期間も表 1」と確かめていた。今はタブごとに重ねた表が違う）
-  for (const date of ['2026-12-02', '2026-12-08', '2026-12-22']) assert.notEqual(tableFor(row.schedule.solo, date), '?', date);
-  assert.notEqual(tableFor(row.schedule.solo, '2026-12-08'), '?');
-  assert.notEqual(tableFor(row.schedule.solo, '2026-12-08'), tableFor(row.schedule.solo, '2026-12-02')); // 12/4〜12/17 の通常の表に重ねた 1 名様の表
-  assert.equal(tableFor(row.schedule.solo, '2026-12-05'), tableFor(row.schedule.solo, '2026-12-08')); // 注記の日。タブの表が注記の無い期間と違うのでその表（06 §2）
+  // タブの外の 1 名様の表は、取得した日のタブの通常の表に重ねる
+  assert.notEqual(tableFor(row.schedule.solo, '2026-12-02'), '?');
+  assert.notEqual(tableFor(row.schedule.solo, '2026-12-02'), tableFor(row.schedule.regular, '2026-12-02'));
+  for (const date of ['2026-12-08', '2026-12-22']) assert.equal(tableFor(row.schedule.solo, date), '?', date);
+  // 12/8 に取った記録（2 つ目のタブが取得した日の期間。初日ではない）では、その期間にだけ重ねる
+  const later = priced({ ...clone(shop), checked_at: Date.UTC(2026, 11, 8, 3) / 1000 }, '2026-12-08');
+  assert.notEqual(tableFor(later.schedule.solo, '2026-12-08'), '?');
+  for (const date of ['2026-12-02', '2026-12-22']) assert.equal(tableFor(later.schedule.solo, date), '?', date);
 });
 
 // ---- 期間タブの無い店（今の元データ）----
@@ -428,14 +428,14 @@ test('2026-12-02 の公式ページ 5 店（24 時間・1 名様なし・平日�
   assert.deepEqual(slot.rows.map((r) => r.prices[0]), [280, 340]);
 });
 
-// ---- CJ-01: 2 つ目以降の期間タブの表（静的な HTML では 1 つ目の表の写し）----
+// ---- CJ-01: 期間タブの表（静的な HTML では、どのタブにも取得した時点の期間の表の写し。FIXCONV-02）----
 
-const LAZY = '（公式のページを開くまで読めない）';
+const LAZY = '（取得した日の期間の表しか読めない）';
 const pages1202 = () => readJson(join(FIXTURES, 'period_tabs_shops_20261202.json'));
 
-test('CJ-01: 2 つ目以降のタブの表が 1 つ目と同じなら、写しかもしれないので期間ごと "?"。ラベルに理由を書く', () => {
-  // 公式の店のページは、2・3 つ目のタブの中身をページを開いた後に読み込む（tests/fixtures/jankara_shop253_super_20261202.html の
-  // loadTab）。取得が読む静的な HTML では、2・3 つ目のタブは 1 つ目の表の写しで、2026-12-02 の 69 店すべてで 3 つの表が同じだった
+test('CJ-01: タブの表がすべて同じ（写し）なら、取得した日（12/2）を含まないタブの期間は "?"。ラベルに理由を書く', () => {
+  // 公式の店のページは、タブの中身をページを開いた後に読み込む（tests/fixtures/jankara_shop253_super_20261202.html の
+  // loadTab）。取得が読む静的な HTML では、どのタブにも取得した時点の期間の表が入っていて、2026-12-02 の 69 店すべてで 3 つの表が同じだった
   const pages = pages1202();
   for (const id of ['262', '277', '115', '253', '68']) {
     const row = J.convertShop(clone(pages[id]), { today: '2026-12-02' });
@@ -458,26 +458,85 @@ test('CJ-01: 2 つ目以降のタブの表が 1 つ目と同じなら、写し�
   }
 });
 
-test('CJ-01: 2 つ目以降のタブの表が 1 つ目と違えば、その期間の表として使う。同じタブだけ "?"', () => {
+// 期待を変えた（FIXCONV-02 の追加の直し）: 前は「タブの表が互いに違う記録は、各タブの表をその期間の表として使う」だった。
+// 違う形は 12-02・12-04 の全店で 1 度も見ておらず、1 つの入れ物だけ読み取りが欠けた写しでも違って見える。
+// 表を置くのは取得した日のタブだけ。ほかのタブは表が違っても "?"
+test('CJ-01・FIXCONV-02: タブの表が互いに違う記録も、表を置くのは取得した日のタブだけ。ほかのタブは "?"', () => {
   const shop = clone(pages1202()['253']);
   const tab3 = shop.period_tables[2].regular;
-  tab3[0].plans[0].days[0].prices['一般'] += 100; // 12/18〜1/3 だけ違う表
+  tab3[0].plans[0].days[0].prices['一般'] = 7777; // 12/18〜1/3 だけ違う表
   const row = J.convertShop(shop, { today: '2026-12-02' });
   assert.equal(row.status, 'priced');
-  assert.equal(tableFor(row.schedule.regular, '2026-12-08'), '?'); // 12/4〜12/17 は 1 つ目と同じ表
-  const special = tableFor(row.schedule.regular, '2026-12-22');
-  assert.notEqual(special, '?');
-  assert.notEqual(special, tableFor(row.schedule.regular, '2026-12-02'));
-  assert.equal(tableFor(row.schedule.regular, '2026-12-25'), special); // 料金の告知の日も、違う表ならその表（06 §2）
-  const plan = row.tables[special].plans.find((p) => p.kind === 'unit' && p.name === '30分');
-  assert.ok(plan.rows.some((r) => r.prices.includes(tab3[0].plans[0].days[0].prices['一般'])));
-  assert.equal(row.schedule.regular.periods.find((p) => p.table === special).label, '12/18〜1/3 の料金');
-  // 1 名様: 12/18〜1/3 は欄が空（静的なページでは読めない）なので "?" のまま
+  assert.notEqual(tableFor(row.schedule.regular, '2026-12-02'), '?');
+  for (const date of ['2026-12-08', '2026-12-22', '2026-12-25', '2026-12-28']) assert.equal(tableFor(row.schedule.regular, date), '?', date);
+  assert.deepEqual(row.schedule.regular.periods.filter((p) => p.label.endsWith(J.LAZY_TAB_NOTE)).map((p) => [p.from, p.to]),
+    [['2026-12-04', '2026-12-17'], ['2026-12-18', '2027-01-03']]);
+  // 違う表の金額はどこにも出ない
+  const odd = tab3[0].plans[0].days[0].prices['一般'];
+  assert.ok(!row.tables.some((t) => t.plans.some((p) => p.rows?.some((r) => r.prices.includes(odd)))), String(odd));
   assert.equal(tableFor(row.schedule.solo, '2026-12-22'), '?');
 });
 
+// 12-04 の shop 8（2 つ目のタブ 12/4〜12/17 が取得した日の期間）の 3 つ目のタブだけを壊す（v3_fuzz の性質の試験で見つかった形）
+const brokenThirdTab = (how) => {
+  const shop = clone(shop8()['20261204']);
+  const tab3 = shop.period_tables[2].regular;
+  if (how === 'delete') tab3.splice(1, 1); // 表を 1 つ消す（入れ物の読み取りが欠けた写し）
+  else tab3[1].plans[0].days[0].prices['一般'] = 7777; // 金額を 1 つだけ変える
+  return shop;
+};
+
+test('FIXCONV-02: 3 つ目のタブの表を 1 つ消した・1 つの金額だけ変えた記録でも、1 つ目と 3 つ目の期間は "?"（取得した日のタブだけ表）', () => {
+  for (const how of ['delete', 'change']) {
+    const shop = brokenThirdTab(how);
+    shop.tables_at = shop.checked_at; // 12-04 に表が変わった
+    const row = J.convertShop(shop, { today: '2026-12-04' });
+    assert.equal(row.status, 'priced', `${how} ${row.detail}`);
+    assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), [], how);
+    const at = (date) => tableFor(row.schedule.regular, date);
+    for (const date of ['2026-12-02', '2026-12-03', '2026-12-18', '2026-12-22', '2026-12-28', '2027-01-03']) assert.equal(at(date), '?', `${how} ${date}`);
+    for (const date of ['2026-12-08', '2026-12-15']) assert.notEqual(at(date), '?', `${how} ${date}`);
+    assert.deepEqual(row.schedule.regular.periods.filter((p) => p.label.endsWith(J.LAZY_TAB_NOTE)).map((p) => [p.from, p.to]),
+      [[null, '2026-12-03'], ['2026-12-18', '2027-01-03']], how);
+    assert.ok(!row.tables.some((t) => t.plans.some((p) => p.rows?.some((r) => r.prices.includes(7777)))), how);
+    for (const date of ['2026-12-03', '2026-12-22']) assert.equal(tableFor(row.schedule.solo, date), '?', `${how} solo ${date}`);
+  }
+});
+
+test('FIXCONV-02: タブの表が違うとき、取得した日のタブには自分の入れ物の表を置く', () => {
+  const shop = clone(shop8()['20261204']);
+  shop.tables_at = shop.checked_at;
+  shop.period_tables[1].regular[1].plans[0].days[0].prices['一般'] = 7777; // 取得した日のタブ（12/4〜12/17）の入れ物
+  shop.period_tables[0].regular[1].plans[0].days[0].prices['一般'] = 8888; // 1 つ目のタブの入れ物
+  const row = J.convertShop(shop, { today: '2026-12-04' });
+  assert.equal(row.status, 'priced', row.detail);
+  const plan = thirtyMinutes(row.tables[tableFor(row.schedule.regular, '2026-12-08')]);
+  assert.ok(plan.rows.some((r) => r.prices.includes(7777)), JSON.stringify(plan.rows));
+  assert.ok(!row.tables.some((t) => t.plans.some((p) => p.rows?.some((r) => r.prices.includes(8888)))));
+  assert.equal(tableFor(row.schedule.regular, '2026-12-03'), '?');
+});
+
+test('FIXCONV-02: タブの表が違う記録も、初日に取って tables_at が無ければ period_no_table のまま', () => {
+  for (const how of ['delete', 'change']) {
+    const row = J.convertShop(brokenThirdTab(how), { today: '2026-12-04' }); // 12-04 10:56 に取った。tables_at が無い
+    assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'period_no_table', 'tab-first-day 2026-12-04'], how);
+  }
+});
+
+test('FIXCONV-02: 取得した日のタブの全日が告知の日（12/18〜1/3 を期間の中で取った）なら、変換の誤りでなく period_no_table', () => {
+  // 12/18〜1/3 は全日が「12月の金土日、12月21日〜1月3日」に入る。表を置ける日が無い行は作れないので、店を期間による不明にする。
+  // 直す前は「tables[0]: どの schedule からも指されていません」で conversion_error になり、全店が壊れと数えられた
+  const shop = { ...clone(shop8()['20261204']), checked_at: Date.UTC(2026, 11, 19, 20) / 1000, tables_at: Date.UTC(2026, 11, 18, 20) / 1000 };
+  const row = J.convertShop(shop, { today: '2026-12-20' }); // 12-20 05:00（日本時間）に取った。表は 12-19 に変わった
+  assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'period_no_table', 'tab-all-notice 2026-12-20']);
+  // 同じ記録でも、告知の日でない日のあるタブ（12/4〜12/17 を 12/8 に取った）は金額が出る
+  const mid = { ...clone(shop8()['20261204']), checked_at: Date.UTC(2026, 11, 7, 20) / 1000 };
+  assert.equal(J.convertShop(mid, { today: '2026-12-08' }).status, 'priced');
+});
+
+// 期待を変えた（FIXCONV-02）: 取得した日（12/4）がタブの初日なので、表がその日以降に変わった（tables_at）ときだけ置く
 test('CJ-01: 12/4 以降に取り直した記録（1 つ目のタブが 12/4〜12/17）では、その期間の平日にまた金額が出る', () => {
-  // 2026-12-02 の 253 番のページを、12/4 に取り直した形に日付だけ変えたもの（1 つ目のタブがその日の期間。後のタブは 1 つ目の写し）
+  // 2026-12-02 の 253 番のページを、12/4 に取り直した形に日付だけ変えたもの（1 つ目のタブがその日の期間。後のタブは写し）
   const shop = clone(pages1202()['253']);
   const [first] = shop.period_tables;
   shop.period_tables = [
@@ -486,16 +545,97 @@ test('CJ-01: 12/4 以降に取り直した記録（1 つ目のタブが 12/4〜1
     { from: '2027-01-04', to: null, label: '1/4から の料金', regular: clone(first.regular), solo: [] },
   ];
   shop.checked_at = Date.UTC(2026, 11, 4, 3) / 1000; // 2026-12-04 12:00（日本時間）
+  shop.tables_at = shop.checked_at; // この取得で表が変わった
   for (const today of ['2026-12-04', '2026-12-20', '2027-01-10']) {
     const row = J.convertShop(clone(shop), { today });
     assert.equal(row.status, 'priced', today);
     const at = (date) => tableFor(row.schedule.regular, date);
     for (const date of ['2026-12-07', '2026-12-08', '2026-12-10', '2026-12-14', '2026-12-17']) assert.equal(at(date), 0, `${today} ${date}`);
-    // 告知の日（12月の金土日）、写しのタブ（12/18〜1/3・1/4〜）は "?"
+    // 告知の日（12月の金土日）、取得した日を含まないタブ（12/18〜1/3・1/4〜）は "?"
     for (const date of ['2026-12-04', '2026-12-05', '2026-12-11', '2026-12-18', '2026-12-21', '2027-01-04', '2027-02-01']) assert.equal(at(date), '?', `${today} ${date}`);
     assert.equal(tableFor(row.schedule.solo, '2026-12-08'), 1, today);
     assert.equal(tableFor(row.schedule.solo, '2027-01-04'), '?', today);
   }
+});
+
+// ---- FIXCONV-02: 静的な表は取得した時点の期間の表（2026-12-04 の実際の取得で確かめた）----
+
+const shop8 = () => readJson(join(FIXTURES, 'period_tabs_shop8_20261202_20261204.json'));
+const DEC4_JST_0005 = Date.UTC(2026, 11, 3, 15, 5) / 1000; // 2026-12-04 00:05（日本時間）
+const thirtyMinutes = (table) => table.plans.find((p) => p.kind === 'unit' && p.name === '30分' && p.group === '昼');
+
+test('FIXCONV-02: 12-02 に取った記録は 12/3 までに表、12/4 以降は "?"（取得した日を含まないタブ）', () => {
+  const row = J.convertShop(clone(shop8()['20261202']), { today: '2026-12-04' });
+  assert.equal(row.status, 'priced', row.detail);
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+  const at = (date) => tableFor(row.schedule.regular, date);
+  for (const date of ['2026-12-02', '2026-12-03']) assert.notEqual(at(date), '?', date);
+  for (const date of ['2026-12-04', '2026-12-07', '2026-12-08', '2026-12-14', '2026-12-18', '2027-01-04']) assert.equal(at(date), '?', date);
+  assert.deepEqual(row.schedule.regular.periods.filter((p) => p.label.endsWith(J.LAZY_TAB_NOTE)).map((p) => [p.from, p.to]),
+    [['2026-12-04', '2026-12-17'], ['2026-12-18', '2027-01-03']]);
+  // 12/3 までの表は前の期間の金額（昼 30分 会員 土日祝 200 円）
+  const plan = thirtyMinutes(row.tables[at('2026-12-02')]);
+  assert.ok(plan.rows.some((r) => r.label === '土日祝' && r.prices.includes(200)), JSON.stringify(plan.rows));
+});
+
+test('FIXCONV-02: 12-04 に取った記録（表がこの日に変わった）は 12/7〜10・12/14〜17 に表、12/3 までと 12/18 以降・告知の日は "?"', () => {
+  const shop = clone(shop8()['20261204']);
+  shop.tables_at = shop.checked_at; // 12-04 10:56（日本時間）に表が変わった
+  for (const today of ['2026-12-04', '2026-12-20']) {
+    const row = J.convertShop(clone(shop), { today });
+    assert.equal(row.status, 'priced', row.detail);
+    assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+    const at = (date) => tableFor(row.schedule.regular, date);
+    for (const date of ['2026-12-07', '2026-12-08', '2026-12-10', '2026-12-14', '2026-12-17']) assert.notEqual(at(date), '?', `${today} ${date}`);
+    // 12/3 まで（取得した日を含まないタブ）、12/4〜6・12/11〜13（告知「12月の金土日」。比べる注記の無い期間の表が無いので "?"）、
+    // 12/18 以降・1/4 以降は "?"
+    for (const date of ['2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06', '2026-12-11', '2026-12-13', '2026-12-18', '2026-12-21', '2027-01-04']) {
+      assert.equal(at(date), '?', `${today} ${date}`);
+    }
+    // 表は 12/4〜12/17 の期間のもの（昼 30分 会員 金土日祝祝前 330 円）
+    const plan = thirtyMinutes(row.tables[at('2026-12-08')]);
+    assert.ok(plan.rows.some((r) => r.prices.includes(330)), JSON.stringify(plan.rows));
+    assert.ok(!plan.rows.some((r) => r.prices.includes(200)), JSON.stringify(plan.rows));
+    assert.equal(row.schedule.regular.periods.find((p) => p.to === '2026-12-03').label, `12/3まで の料金${J.LAZY_TAB_NOTE}`);
+    // 1 名様（静的な表は 1 つ目のタブの入れ物にあるが、取得した時点の期間のもの）も 12/4〜12/17 の期間に置く
+    assert.notEqual(tableFor(row.schedule.solo, '2026-12-08'), '?');
+    assert.equal(tableFor(row.schedule.solo, '2026-12-02'), '?');
+  }
+});
+
+test('FIXCONV-02: 期間の初日に取って表が前の期間のまま（tables_at が初日より前・無い）なら、どのタブにも置かない（period_no_table）', () => {
+  const recent = clone(shop8()['20261202']);
+  // 12-04 00:05 に取ったが、表は 12-02 から変わっていない（公式の切り替えは初日の朝のどこか）
+  for (const tablesAt of [recent.checked_at, undefined, 0]) {
+    const shop = { ...clone(recent), checked_at: DEC4_JST_0005, tables_at: tablesAt };
+    if (tablesAt === undefined) delete shop.tables_at;
+    const row = J.convertShop(shop, { today: '2026-12-04' });
+    assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'period_no_table', 'tab-first-day 2026-12-04'], String(tablesAt));
+  }
+  // 初日より後に取った記録は、tables_at に関係なくそのタブの表（前の期間の表のままなら公式がまだ切り替えていない）
+  const later = { ...clone(shop8()['20261204']), checked_at: Date.UTC(2026, 11, 5, 3) / 1000 };
+  delete later.tables_at;
+  const row = J.convertShop(later, { today: '2026-12-05' });
+  assert.equal(row.status, 'priced', row.detail);
+  assert.notEqual(tableFor(row.schedule.regular, '2026-12-08'), '?');
+  // 初日に取って、表がその日に変わった記録はそのタブの表
+  const changed = { ...clone(shop8()['20261204']), tables_at: DEC4_JST_0005, checked_at: DEC4_JST_0005 };
+  assert.equal(J.convertShop(changed, { today: '2026-12-04' }).status, 'priced');
+  // 取得した日がどのタブにも入らない記録（最後のタブの後）は period_no_table
+  const after = { ...clone(shop8()['20261204']), checked_at: Date.UTC(2027, 0, 5, 3) / 1000 };
+  assert.deepEqual([J.convertShop(after, { today: '2027-01-05' }).reason, J.convertShop(after, { today: '2027-01-05' }).detail],
+    ['period_no_table', 'tab-out-of-range 2027-01-05']);
+});
+
+test('FIXCONV-02: liveTabIndex（取得した日を含むタブ。初日は tables_at の日が初日以上のときだけ）', () => {
+  const tabs = [{ from: null, to: '2026-12-03' }, { from: '2026-12-04', to: '2026-12-17' }, { from: '2026-12-18', to: '2027-01-03' }];
+  const jst = (date, hour = 12) => Date.parse(`${date}T${String(hour).padStart(2, '0')}:00:00+09:00`) / 1000;
+  assert.deepEqual(J.liveTabIndex(tabs, '2026-12-02', undefined), { index: 0, why: null });
+  assert.deepEqual(J.liveTabIndex(tabs, '2026-12-05', undefined), { index: 1, why: null });
+  assert.deepEqual(J.liveTabIndex(tabs, '2026-12-04', undefined), { index: -1, why: 'first-day' });
+  assert.deepEqual(J.liveTabIndex(tabs, '2026-12-04', jst('2026-12-03', 23)), { index: -1, why: 'first-day' });
+  assert.deepEqual(J.liveTabIndex(tabs, '2026-12-04', jst('2026-12-04', 0)), { index: 1, why: null });
+  assert.deepEqual(J.liveTabIndex(tabs, '2027-01-04', jst('2027-01-04')), { index: -1, why: 'out-of-range' });
 });
 
 // ---- CJ-04: 1 名様のタブの表を読めていない記録 ----
@@ -919,25 +1059,18 @@ test('STABLE-01: タブの表が通常と違っても、料金以外の日付つ
   assert.deepEqual(J.splitTabs(tabs, [0, 1, 0], runs(['2026-12-21', '2027-01-03'])).map((p) => [p.from, p.to, p.table]), [
     [null, '2026-12-20', 0], ['2026-12-21', '2027-01-03', 1], ['2027-01-04', null, 0],
   ]);
-  // 元データから: 料金の告知の日（12/18〜1/3 のうち）は 12/18〜1/3 の表、告知のある日（12/24・25・31）は "?"
+  // 期待を変えた（FIXCONV-02 の追加の直し）: 前は元データから「12/18〜1/3 のタブの違う表を料金の告知の日に使う」を確かめていた。
+  // 表を置くのは取得した日（11/29）のタブだけなので、12/18〜1/3 の期間は、表が違っても告知のある日も含めて全部 "?"
   const row = priced(tab4WithSpecialTable([NOTICE, RESUME, DATED_REST, DATED_CLOSE]));
-  const special = tableFor(row.schedule.regular, '2026-12-22');
-  assert.notEqual(special, '?');
-  assert.notEqual(special, tableFor(row.schedule.regular, '2026-12-03'));
-  for (const date of ['2026-12-24', '2026-12-25', '2026-12-31']) {
+  for (const date of ['2026-12-18', '2026-12-22', '2026-12-24', '2026-12-25', '2026-12-26', '2026-12-31', '2027-01-03']) {
     assert.equal(tableFor(row.schedule.regular, date), '?', date);
     const period = row.schedule.regular.periods.find((p) => p.from <= date && date <= p.to);
     assert.equal(period.reason, 'period_unknown', date);
-    // 料金の告知の日と重なっても、印は告知のある日（料金の名前で消さない）
-    assert.match(period.label, /告知のある日/, date);
   }
-  for (const date of ['2026-12-18', '2026-12-23', '2026-12-26', '2026-12-30', '2027-01-01', '2027-01-03']) {
-    assert.equal(tableFor(row.schedule.regular, date), special, date);
-  }
-  // 料金の告知の日（12/11 金。12/4〜12/17 の表は通常と同じ）は今までどおり "?"
+  assert.ok(!row.tables.some((t) => t.plans.some((p) => p.rows?.some((r) => r.prices.includes(9990)))));
+  assert.equal(tableFor(row.schedule.regular, '2026-12-03'), 0);
   assert.equal(tableFor(row.schedule.regular, '2026-12-11'), '?');
   assert.equal(row.notices.length, 3);
-  // 1 名様の表（12/18〜1/3 は欄が無い）は "?" のまま
   assert.equal(tableFor(row.schedule.solo, '2026-12-24'), '?');
 });
 
@@ -971,10 +1104,11 @@ test('STABLE-04: 日付つきの告知のよくある書き方（「<日付>の�
   assert.deepEqual(datesOf('12/30～1/2は深夜フリータイムを休止いたします。'), span('2026-12-30', '2027-01-02'));
   // 年は読んだ日を基準に決める（読んだ日 2027-01-02 なら、まだ終わっていない 2027-01-05 までの季節）
   assert.equal(J.resolveNotice(J.parseDatedSentence('12月20日～1月5日の期間は営業時間を短縮いたします。'), '2027-01-02').to, '2027-01-05');
-  // 店の行: 読めた日は "?"（STABLE-01 の規則。タブの表が通常と違っても）
-  const row = priced(tab4WithSpecialTable([NOTICE, RESUME, '12/24・25はフリータイムのご利用を休止いたします。', '12月31日の営業時間は22:00までとなります。']));
+  // 店の行: 読めた日は "?"（STABLE-01 の規則）。ほかの日は表のまま
+  // （期待を変えた。FIXCONV-02 の追加の直し: 前は 12/18〜1/3 のタブの違う表で確かめていた。今はそのタブの期間は全部 "?" なので、期間タブの無い店で確かめる）
+  const row = priced(baseShop({ alerts: [], alert_texts: ['12/24・25はフリータイムのご利用を休止いたします。', '12月31日の営業時間は22:00までとなります。'] }));
   for (const date of ['2026-12-24', '2026-12-25', '2026-12-31']) assert.equal(tableFor(row.schedule.regular, date), '?', date);
-  assert.notEqual(tableFor(row.schedule.regular, '2026-12-26'), '?');
+  for (const date of ['2026-12-23', '2026-12-26', '2026-12-30']) assert.notEqual(tableFor(row.schedule.regular, date), '?', date);
 });
 
 test('STABLE-04: 日付らしい語があるのに読めない文は period_undatable のまま。通常に戻る日だけを言う文で店を不明にしない', () => {

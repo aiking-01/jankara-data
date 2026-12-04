@@ -14,6 +14,7 @@ lists の chains_accepted は、取り直した一覧が検査を通った（前
 検査が一覧を前回に戻しても lists.chains は進めたままにする（戻すと翌日また一覧を取り直し、公式サイトへの取得が増える）。
 戻されたことは、chains_accepted が古くなることで monitor_freshness.py が知らせる。
 検査で外して隔離した店（source/quarantine.json）は、元データに無くても日時を残す（毎回「新しい店」として取り直さない）。
+隔離の状態（数・いちばん古い隔離・7 日を超えた店）も、ここで数える（validate_data.py の 1 行と monitor_freshness.py の出力）。
 
 使い方:
   python scripts/seen.py mark                 確かめた日時を移し、失敗の記録を更新する
@@ -22,10 +23,12 @@ lists の chains_accepted は、取り直した一覧が検査を通った（前
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +109,78 @@ def quarantined(root: Path = ROOT) -> dict[str, set]:
     if not isinstance(sources, dict):
         return {}
     return {f"source/{name}.json": set(block) for name, block in sources.items() if isinstance(block, dict)}
+
+
+# 隔離してこの日数を超えた店を「7 日を超えた店」として知らせる（monitor_freshness.py の出力 quarantine_overdue）
+QUARANTINE_ALERT_DAYS = 7
+_DAY = 86400
+_JST = timezone(timedelta(hours=9))
+
+
+def week_start(now: int) -> int:
+    """now を含む週の初め（月曜 0 時、日本時間）の epoch 秒"""
+    days = (now + 9 * 3600) // _DAY  # 日本時間の日の番号。1970-01-01 は木曜
+    return (days - (days + 3) % 7) * _DAY - 9 * 3600
+
+
+def quarantine_start(record, since, now: int) -> int:
+    """隔離の起点。隔離した日時（quarantine.json の since）。since の無い古い隔離（since を足す前のもの）は、最後に検査を
+    通った記録の確認日時（実際に隔離した日より前になる）"""
+    if type(since) is int and since > 0:
+        return since
+    checked = record.get("checked_at") if isinstance(record, dict) else None
+    return checked if type(checked) is int and 0 < checked <= now else now
+
+
+def quarantine_overview(sources: dict, since: dict, now: int) -> dict:
+    """隔離の状態。sources・since は quarantine.json の同じ名前の欄（元データの名前 → ID → 記録・epoch 秒）。
+
+    7 日を超えた店（overdue）は、今ではなく週の初め（月曜 0 時、日本時間）の時点で数える。起点が店ごとにずれていると、
+    今で数えた組は毎日 1 店ずつ変わり、組が変わるたびの知らせが毎日になる（IREPLAY-01）。週の初めで数えると、組が増えるのは
+    週に 1 回まで（減るのは、受け入れた・配られた・閉店した店が外れたとき）。知らせが最大 7 日遅れるが、隔離した店は
+    前回の金額も配っていない（誤った金額は出ない）ので、知らせの数を抑える方を選んだ。
+    key は 7 日を超えた店の組を表す短い文字列（組が同じなら同じ。無ければ空）。"""
+    held = []
+    for source, block in sorted(sources.items()):
+        if not isinstance(block, dict):
+            continue
+        starts = since.get(source) if isinstance(since, dict) and isinstance(since.get(source), dict) else {}
+        for key in sorted(block):
+            held.append((source, key, quarantine_start(block[key], starts.get(key), now)))
+    limit = week_start(now) - QUARANTINE_ALERT_DAYS * _DAY
+    overdue = sorted(f"{source}/{key}" for source, key, start in held if start <= limit)
+    counts: dict[str, int] = {}
+    for source, _, _ in held:
+        counts[source] = counts.get(source, 0) + 1
+    return {"count": len(held), "counts": counts,
+            "oldest": min(held, key=lambda item: (item[2], item[0], item[1])) if held else None,
+            "overdue": overdue,
+            "key": hashlib.sha256("\n".join(overdue).encode("utf-8")).hexdigest()[:12] if overdue else ""}
+
+
+def jst_day(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, _JST).date().isoformat()
+
+
+def quarantine_summary(overview: dict) -> str:
+    """隔離の数・いちばん古い隔離の起点・7 日を超えた店の数の 1 行"""
+    if not overview["count"]:
+        return "隔離（検査で外して配っていない店）: 0 店"
+    counts = "・".join(f"{source} {count} 店" for source, count in sorted(overview["counts"].items()))
+    source, key, start = overview["oldest"]
+    return (f"隔離（検査で外して配っていない店）: {counts}。いちばん古い隔離の起点は {jst_day(start)}（{source}/{key}）。"
+            f"{QUARANTINE_ALERT_DAYS} 日を超えた店: {len(overview['overdue'])} 店（週の初め＝月曜 0 時（日本時間）の時点）")
+
+
+def quarantine_note(overview: dict) -> str:
+    """知らせの 1 行（改行を含まない）。7 日を超えた店が無ければ quarantine_summary と同じ"""
+    overdue = overview["overdue"]
+    if not overdue:
+        return quarantine_summary(overview)
+    shown = ", ".join(overdue[:10]) + (f" ほか {len(overdue) - 10} 店" if len(overdue) > 10 else "")
+    return (f"隔離して {QUARANTINE_ALERT_DAYS} 日を超えた店が {len(overdue)} 店あります（{shown}）。取り直すたびに同じ異常で"
+            "外され、配られないままです。公式の表を確かめ、正しい変更なら README の「隔離した店」の手順で受け入れてください。"
+            + quarantine_summary(overview))
 
 
 def mark(root: Path = ROOT, path: Path | None = None) -> dict:

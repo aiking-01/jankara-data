@@ -36,8 +36,12 @@ def backing_off(state: dict, source: str, key: str, now: int) -> bool:
 
 def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: int | None = None, *,
         force: Callable[[str], bool] = lambda key: False, every_days: int = EVERY_DAYS,
-        state: dict | None = None) -> list:
-    """今回取り直す店の ID を、取る順に返す。ids の要素の型（int / str）はそのまま返す。"""
+        state: dict | None = None, prefer_before: Callable[[str], int | None] = lambda key: None) -> list:
+    """今回取り直す店の ID を、取る順に返す。ids の要素の型（int / str）はそのまま返す。
+
+    prefer_before(key) が時刻（UNIX 秒）を返す店は、最後に確かめたのがその時刻より前なら、割り当ての中で古い順より先に取る
+    （割り当ての数は変えない。超えた分は次の回。ジャンカラの期間タブの境。FIXCONV-02）。その時刻の後に一度確かめれば先にしない
+    ので、同じ店が割り当てを使い続けて、ほかの店が後回しになり続けることは無い。"""
     ids = list(ids)
     now = int(time.time()) if now is None else now
     loaded = state is None
@@ -45,12 +49,14 @@ def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: i
     everything = os.environ.get("CRAWL_ALL") == "1"
     last = {key: seen.last_seen(state, source, str(key), record(key) or {}) for key in ids}
     waiting = set() if everything else {key for key in ids if backing_off(state, source, str(key), now)}
-    # 新しい店と、取り直しが必要な店（表の範囲や URL が変わった店）は毎回取る（失敗が続く店は間をあける）
+    # 新しい店と、取り直しが必要な店（表の範囲や URL が変わった店）は毎回取る（失敗が続く店は間をあける）。force は
+    # 記録のある店だけに効かせること（検査が隔離した店は記録が無く、seen の日時で 3 日に 1 回にする。FIXOPS-02）
     first = [key for key in ids if (last[key] == 0 or force(key)) and key not in waiting]
     # 古い順。ただし 7〜14 日の店（割り当てを超えて取る late の枠の店）を先にする。14 日以上の店は publish.py がどうせ
     # 配らないので、late の枠を先に使わせない（まだ配っている店が 14 日を超えて配られなくなるのを防ぐ。AUTO-05）
+    preferred = {key for key in ids if (before := prefer_before(key)) is not None and last[key] < before}
     rest = sorted((key for key in ids if key not in first and key not in waiting and now - last[key] >= MIN_AGE),
-                  key=lambda key: (not OVERDUE <= now - last[key] < STALE, last[key]))
+                  key=lambda key: (not OVERDUE <= now - last[key] < STALE, key not in preferred, last[key]))
     if everything:
         chosen = first + rest
     else:

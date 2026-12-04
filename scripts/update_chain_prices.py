@@ -17,11 +17,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -324,26 +327,78 @@ def fetch_shop(fetcher: net.Fetcher, shop_id: str, record: dict, budget: Budget,
         raise SiteChanged(str(reason)) from reason
 
 
-# 料金の内容。これが前回の記録と同じなら、内容が最後に変わった日時（content_at）を引き継ぐ
-CONTENT_KEYS = ("sections", "notice", "price_notes", "hours")
+# 料金の表。これが前回の記録と同じなら、表が最後に変わった日時（content_at）を引き継ぐ。
+# お知らせ（notice）・料金欄の見出し（price_notes）・営業時間（hours）だけの変化では進めない（IMUTATE2-03:
+# 進めると、1 年残った年の無い日付つきの表を、進んだ日に近い年＝翌年の日付と読んでしまう）
+CONTENT_KEYS = ("sections",)
+# 日付が書いてありそうな表の欄（時間帯・題・見出し・2 列目からの列見出し）。v3 の変換（bigecho.mjs の isDatedSlotSection）が
+# 日付つきの表と読むものより広く取る（「12/1」「12月1日」「24日」「2026.12.1」。tests/v3_bigecho.test.mjs が実データで確かめる）
+DATED_HINT = re.compile(r"\d\s*(?:[/月.]\s*\d|日)")
 
 
 def _clock(value) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-def with_content_at(record: dict, previous: dict | None) -> dict:
-    """新しく取った記録に content_at（料金の内容が最後に変わった日時。UNIX 秒）を付ける。
+def section_key(section: dict) -> str:
+    """表の見出しと日付の欄（heading・time・title・header）の sha256 の先頭 16 文字。dated_since の鍵。
 
-    v3 の変換は、日付つきの表の年をこの日時で決める（checked_at は内容が同じでも毎回進むので、ページが 1 年
-    そのままだと、去年の「11/27~12/3」の表を今年の日付と読んでしまう）。内容が前回と同じなら前回の content_at、
-    前回に無ければ前回の checked_at（少なくともその時からこの内容だった）。内容が変わった・前回の記録が無いなら今回の時刻。
+    bigecho.mjs の datedSectionKey と同じ値になる（JSON の並べ方をそろえる。文字列でない値は null）。
+    """
+    def text(value):
+        return value if isinstance(value, str) else None
+
+    header = section.get("header")
+    payload = [text(section.get("heading")), text(section.get("time")), text(section.get("title")),
+               [text(value) for value in header] if isinstance(header, list) else []]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _maybe_dated(section) -> bool:
+    if not isinstance(section, dict):
+        return False
+    header = section.get("header") if isinstance(section.get("header"), list) else []
+    texts = [section.get("time"), section.get("title"), section.get("heading"), *header[1:]]
+    return any(isinstance(value, str) and DATED_HINT.search(unicodedata.normalize("NFKC", value)) for value in texts)
+
+
+def with_content_at(record: dict, previous: dict | None) -> dict:
+    """新しく取った記録に content_at（料金の表が最後に変わった日時。UNIX 秒）と dated_since（日付の書いてありそうな表ごとの、
+    その見出しと日付を最初に見た日時）を付ける。
+
+    v3 の変換は、日付つきの表の年を、その表の dated_since（無ければ content_at）の日で決める（checked_at は内容が同じでも
+    毎回進むので、ページが 1 年そのままだと、去年の「11/27~12/3」の表を今年の日付と読んでしまう）。
+    content_at: 表（sections）が前回と同じなら前回の content_at、前回に無ければ前回の checked_at（少なくともその時からこの表だった）。
+    表が変わった・前回の記録が無いなら今回の時刻。
+    dated_since: 鍵は section_key。前回の dated_since に同じ鍵があればその値。前回の記録に同じ鍵の表があれば（dated_since が
+    入る前の記録）前回の content_at か checked_at。どちらも無い（新しく出た表）なら今回の時刻。ほかの表や金額が変わっても、
+    同じ見出しと日付の表の値は変わらない。前回の記録にあって今回無い表の鍵は残さない
     """
     now = _clock(record.get("checked_at")) or int(time.time())
+    previous = previous if isinstance(previous, dict) else None
+    prev_basis = (_clock(previous.get("content_at")) or _clock(previous.get("checked_at"))) if previous else None
     since = None
     if previous and all(record.get(key) == previous.get(key) for key in CONTENT_KEYS):
-        since = _clock(previous.get("content_at")) or _clock(previous.get("checked_at"))
-    return {**record, "content_at": since if since is not None and since <= now else now}
+        since = prev_basis
+    out = {**record, "content_at": since if since is not None and since <= now else now}
+    seen = previous.get("dated_since") if previous and isinstance(previous.get("dated_since"), dict) else {}
+    prev_sections = previous.get("sections") if previous and isinstance(previous.get("sections"), list) else []
+    prev_keys = {section_key(section) for section in prev_sections if isinstance(section, dict)}
+    dated = {}
+    sections = record.get("sections") if isinstance(record.get("sections"), list) else []
+    for section in sections:
+        if not _maybe_dated(section):
+            continue
+        key = section_key(section)
+        value = _clock(seen.get(key))
+        if value is None and key in prev_keys:
+            value = prev_basis
+        dated[key] = value if value is not None and value <= now else now
+    out.pop("dated_since", None)
+    if dated:
+        out["dated_since"] = dict(sorted(dated.items()))
+    return out
 
 
 def has_tables(shops: dict[str, dict]) -> int:
@@ -362,9 +417,11 @@ def update(log=print) -> bool:
     failed = 0
     done = 0
     ids = shop_ids()
-    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。表の範囲が古い店は毎回取る
+    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。表の範囲が古い店は毎回取る。記録の無い店は force にしない:
+    # 新しい店は seen にも無いので crawl_plan が先に取り、検査が隔離した店（記録を外し、seen の日時は残す）は 3 日に 1 回に
+    # なる（FIXOPS-02。記録の無い店を「範囲が違う」として毎回取っていた）
     due = crawl_plan.due(ids, shops.get, "source/chain_prices.json", int(time.time()),
-                         force=lambda shop_id: shops.get(shop_id, {}).get("scope") != SCOPE)
+                         force=lambda shop_id: shop_id in shops and shops[shop_id].get("scope") != SCOPE)
     stop = threading.Event()
     late = threading.Event()
 

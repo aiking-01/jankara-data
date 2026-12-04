@@ -554,25 +554,45 @@ const DAY = 86400000;
 const dayOf = (year, month, day) => Date.UTC(year, month - 1, day) / DAY;
 const lastDayOf = (year, month) => new Date(Date.UTC(year, month, 0)).getUTCDate();
 const noticeText = (raw) => (raw ?? '').normalize('NFKC').replace(/(\d)\s+(?=\d)/g, '$1_').replace(/\s+/g, '');
-// 月・日の数字の間に空白が入った日付（PDF の字間。河原町本店の「1 2月1 日」「1月1 0日」「1月1 1 日」。IMUTATE-02）。
+// 日付の数字の間に空白が入った日付（PDF の字間。河原町本店の「1 2月1 日」「1月1 0日」「1月1 1 日」。IMUTATE-02・IMUTATE2-01）。
 // noticeText は数字の間の空白を「_」にして別々の数として残すので、「1_2月1日」は 2 月 1 日と読まれ、「1月1_0日」は読まれない。
-// つなぐ（12 月・10 日）と、別々の数（1 と 2 月）を誤ってつなぐことがあり（「12月1 2日」は 12 日か 1 日と 2 日か決まらない）、
+// 「M/D」の形も同じで、「2/1_5~」は 2/1 の 1 日だけ、「1_2/15~」は 2/15 からと読まれ、本当の 2/15・12/15 からの期間を取りこぼす。
+// つなぐ（12 月・15 日）と、別々の数を誤ってつなぐことがあり（「12月1 2日」は 12 日か 1 日と 2 日か決まらない）、
 // どちらの読みか文字だけでは決まらないので、こういう告知は日付を読まず、店を不明（notice_unclear）にする。
-// 止めるのは、月・日の直前の 1 桁どうしをつなぐと月（1〜12）・日（1〜31）になるときだけ。つないでも月・日にならない並び
-// （料金表の「5 5月~金」= 55 と 月~金、「特別2 1月3日」= 21）は、前の数が別の欄の数なので今までどおり読む。
-// 「月/日」の形（カレンダーの枠の「通常1 1/17」）は、今のデータでは枠の語と日付なので止めない
-const SPLIT_DATE = /(?<![\d/.,:])(\d)_(\d)(?=([月日]))/g;
+// 止めるのは、1 桁どうしをつなぐと月（1〜12）・日（1〜31）になるときだけ。つないでも月・日にならない並び
+// （料金表の「5 5月~金」= 55 と 月~金、「特別2 1月3日」= 21、「2/4 5」= 45 日）は、前の数が別の欄の数なので今までどおり読む。
+// 空白で並べた日付の列（「1/3 1/4」= 「1/3_1/4」）は、後ろの数の後に「/」が続くので割れとみなさない。
+// 当てるのは、カレンダーでない告知と news だけ（splitDateNotice）。カレンダーの文（rowFromCalendar の skip）は readCalendarText が
+// 語に分けて日の並びを確かめるので見ない（今のデータでは、カレンダーの枠の語「通常1 1/17」が「1_1/17」として当たる。3 店）
+const SPLIT_DATES = [
+  // 「1 2月」「1 0日」（月・日の漢字の直前）
+  [/(?<![\d/.,:])(?<a>\d)_(?<b>\d)(?=(?<unit>[月日]))/g, (groups) => (groups.unit === '月' ? 12 : 31)],
+  // 「1 2/15」（M/D の月）・「2026/1 2/15」（年つき）
+  [/(?<![\d/.,:_])(?<a>\d)_(?<b>\d)(?=\/\d)/g, () => 12],
+  [/(?<=(?<![\d/.])20\d{2}[/.])(?<a>\d)_(?<b>\d)(?=[/.]\d)/g, () => 12],
+  // 「2/1 5」（M/D の日）・「2026/12/2 5」「2026.12.3 1」（年つき）。M は 1〜12 のときだけ
+  [/(?<![\d_/.])(?<month>\d{1,2})\/(?<a>\d)_(?<b>\d)(?![\d/.])/g, () => 31],
+  [/(?<![\d/.])20\d{2}[/.](?<month>\d{1,2})[/.](?<a>\d)_(?<b>\d)(?![\d/.])/g, () => 31],
+];
 function splitDateOf(clean) {
-  for (const match of clean.matchAll(SPLIT_DATE)) {
-    const joined = Number(match[1] + match[2]);
-    if (joined >= 1 && joined <= (match[3] === '月' ? 12 : 31)) return match[0];
+  for (const [pattern, max] of SPLIT_DATES) {
+    for (const match of clean.matchAll(pattern)) {
+      const { a, b, month } = match.groups;
+      const joined = Number(a + b);
+      if (month !== undefined && (Number(month) < 1 || Number(month) > 12)) continue;
+      if (joined >= 1 && joined <= max(match.groups)) return match[0];
+    }
   }
   return null;
 }
-// periodsFromNotices が日付を読む告知（skip を除く notices と、news のすべて）に、字間の割れた日付があればその文（IMUTATE-02）
+// 告知の文（noticeText の前の文）に字間の割れた日付があれば、当たった部分。無ければ null（試験用にも出す）
+export const splitDateIn = (raw) => splitDateOf(noticeText(raw));
+// periodsFromNotices が日付を読む告知（skip を除く notices と、news のすべて。特別営業時間の news も含む）に、
+// 字間の割れた日付があればその文（IMUTATE-02・IMUTATE2-01）。rowFromV2・rowFromCalendar が periodsFromNotices の前に呼び、
+// 当たれば店を notice_unclear（notice-date-gap）にする
 function splitDateNotice(shop, skip = () => false) {
   const notices = [...(shop.notices ?? []).filter((notice) => notice?.text && !skip(notice)), ...(shop.news ?? []).filter((notice) => notice?.text)];
-  return notices.find((notice) => splitDateOf(noticeText(notice.text)))?.text ?? null;
+  return notices.find((notice) => splitDateIn(notice.text))?.text ?? null;
 }
 const stripDays = (text) => text.replace(/\([^()]{0,6}\)/g, '');
 
@@ -659,14 +679,12 @@ function yearRules(readDay, reference) {
 export function noticeSpans(items, readDay) {
   const spans = [];
   let undated = null;
-  let splitDate = null; // 字間の割れた日付のある節（IMUTATE-02。呼び出し側が店を notice_unclear にする）
   for (const { text: raw, reference, tag } of items) {
     // 表示の文: 全体が短ければ全体、長ければその節（noticeText は空白を消すだけなので、節の数は同じ）
     const whole = String(raw ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim();
     const parts = whole.split(/[。※◆■●★☆]/);
     for (const [index, clause] of noticeText(raw).split(/[。※◆■●★☆]/).entries()) {
       const display = shown(whole.length <= TEXT_LIMIT ? whole : parts[index]);
-      if (splitDate === null && splitDateOf(clause)) splitDate = clause;
       const found = yearRules(readDay, reference).map((yearOf) => spansOf(clause, dateItems(clause), yearOf));
       const hedges = [...clause.matchAll(HEDGES)].map((match) => [match.index, match.index + match[0].length]);
       const picked = new Set();
@@ -686,7 +704,7 @@ export function noticeSpans(items, readDay) {
       for (const span of picked) if (span.end >= readDay) spans.push({ start: span.start, end: span.end, text: display, ...(tag ? { tag } : {}) });
     }
   }
-  return { undated, spans, splitDate };
+  return { undated, spans };
 }
 
 // ---- 店の記録の確かめ ----

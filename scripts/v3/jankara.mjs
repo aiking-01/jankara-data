@@ -615,8 +615,27 @@ export function splitTabs(tabs, tables, runs) {
   return mergePeriods(pieces);
 }
 
-// 2 つ目以降の期間タブを "?" にした期間のラベルに足す理由（画面に出る。CJ-01）
-export const LAZY_TAB_NOTE = '（公式のページを開くまで読めない）';
+// 期間タブの表を "?" にした期間のラベルに足す理由（画面に出る。CJ-01・FIXCONV-02）。取得した日を含まないタブの期間
+// （静的な HTML には、取得した時点の期間の表しか入っていない）
+export const LAZY_TAB_NOTE = '（取得した日の期間の表しか読めない）';
+
+// 期間タブの記録で、静的な表が本物として当たるタブの番号（無ければ -1）。CJ-01・FIXCONV-02。
+// 店のページの静的な HTML では、3 つのタブの入れ物すべてに「取得した時点の期間」の表が入っている（タブの中身は、ページを開いた後に
+// スクリプトが ?tab=N&date=… で差し替える。tests/fixtures/jankara_shop253_super_20261202.html の loadTab）。2026-12-04 の取得で、
+// 見出しは「12/3まで」「12/4〜12/17」「12/18〜1/3」のまま、3 つとも 12/4〜12/17 の表に変わった（05 時の取得ではまだ前の表）。
+// そこで、表を置くのは取得した日（readDate）を含むタブだけ。取得した日がタブの初日なら、表が前の期間のままのことがあるので、
+// 表がその日以降に変わった（tables_at の日 >= 初日）ときだけ置く。tables_at が無い・古いときはどのタブにも置かない。
+// 返す値: { index: タブの番号か -1, why: -1 の理由（'out-of-range'・'first-day'）}
+export function liveTabIndex(tabs, readDate, tablesAt) {
+  const index = tabs.findIndex((tab) => (tab.from == null || tab.from <= readDate) && (tab.to == null || readDate <= tab.to));
+  if (index < 0) return { index: -1, why: 'out-of-range' };
+  const from = tabs[index].from ?? null;
+  if (from !== null && from === readDate) {
+    const changed = Number.isInteger(tablesAt) && tablesAt > 0 ? jstDate(tablesAt) : null;
+    if (changed === null || changed < from) return { index: -1, why: 'first-day' };
+  }
+  return { index, why: null };
+}
 
 // 期間タブの無い店: 注記の日だけを "?" の期間にする（表は 1 つ。注記の無い期間の表と同じ）
 export function seasonPieces(runs) {
@@ -656,7 +675,7 @@ function pricedRow(shop, readDate) {
   const take = (v2tables) => built.push(buildTable(v2tables)) - 1;
   const tabs = Array.isArray(shop.period_tables) && shop.period_tables.length ? shop.period_tables : null;
   let parts; // {regular, solo?}: tabs が無ければ表の番号、あれば期間タブごとの表の番号か "?"
-  let lazy = null; // {regular, solo}: 期間タブごとに、後から読み込まれるタブなので "?" にしたか（CJ-01）
+  let lazy = null; // {regular, solo}: 期間タブごとに、取得した日を含まないタブなので "?" にしたか（CJ-01・FIXCONV-02）
 
   if (!tabs) {
     // 期間タブの無い店（今の元データの 3 重の表は、同じ表を 1 つにして同じ扱い）
@@ -669,36 +688,49 @@ function pricedRow(shop, readDate) {
     const un = shop.unperiod_tables ?? { regular: [], solo: [] };
     const regs = tabs.map((tab) => (tab.regular?.length ? uniqueTables([...tab.regular, ...(un.regular ?? [])], 'unreadable') : null));
     if (!regs.some(Boolean)) throw new Problem('unreadable', '期間タブのどれにも通常料金の表が無い');
-    // 2 つ目以降の期間タブの中身は、公式のページを開いた後にスクリプトが読み込む（店のページの loadTab。
-    // tests/fixtures/jankara_shop253_super_20261202.html）。取得が読む静的な HTML では、2 つ目以降のタブは 1 つ目の表の写しで、
-    // 2026-12-02 の 69 店すべてで 3 つの表が同じだった（CJ-01）。そこで 1 つ目のタブと同じ表のタブは、写しかもしれないので
-    // 期間ごと "?" にする（本当に同じ料金の期間も "?" になるが、安全側）。1 つ目と違う表は写しではないので、その期間の表として使う
+    // 期間タブの中身は、公式のページを開いた後にスクリプトが読み込む（店のページの loadTab）。取得が読む静的な HTML では、
+    // どのタブの入れ物にも「取得した時点の期間」の表が入っている（CJ-01・FIXCONV-02。liveTabIndex の説明）。
+    // 2026-12-02 と 12-04 の全店で、3 つの表が同じだった
     const regTables = regs.map((v2tables) => (v2tables ? buildTable(v2tables) : null));
-    const copied = regTables.map((table, i) => i > 0 && table !== null && regTables[0] !== null && sameJson(table, regTables[0]));
     const unSolo = uniqueTables(un.solo, 'unreadable');
     // 1 名様の欄が、どれかの期間タブにあれば、欄の無い期間は "?"（06 §3。未掲載か通常と同じか公式から決まらない）。
     // どの期間タブにも無く、タブの外に 1 名様の表があれば、それを全期間に使う。
     // 1 名様のタブに表らしいものがあるのに読めなかった期間（取得の solo_unread。CJ-04）は、欄がある扱いにして、その期間を "?" にする
     const hasSoloTab = tabs.some((tab) => tab.solo?.length || tab.solo_unread === true);
     const tabSolo = tabs.map((tab) => (tab.solo?.length && tab.solo_unread !== true ? uniqueTables([...tab.solo, ...unSolo], 'unreadable') : null));
-    // 1 名様のタブも、2 つ目以降が 1 つ目と同じ表なら写しかもしれないので "?"（今の静的なページでは 2 つ目以降は空）
-    const soloCopied = tabSolo.map((v2tables, i) => i > 0 && v2tables !== null && tabSolo[0] !== null && sameJson(v2tables, tabSolo[0]));
-    const sols = tabs.map((tab, i) => {
-      if (!regs[i] || copied[i]) return null; // 通常の表が分からない期間は、それに重ねる 1 名様の表も分からない
-      if (hasSoloTab) return soloCopied[i] ? null : tabSolo[i];
-      return unSolo.length ? unSolo : null;
+    // 表を置くのは、取得した日の期間のタブ（liveTabIndex。初日の決まりも同じ）だけ。ほかのタブは "?"（LAZY_TAB_NOTE）。
+    // タブの表が互いに違う記録も同じ扱い（FIXCONV-02 の追加の直し）: 違う形は 12-02・12-04 の全店で 1 度も見ておらず、
+    // 1 つの入れ物だけ読み取りが欠けた写しでも違って見える。各タブの表を本物として使うと、取得した日の期間の表を別の期間
+    // （年末年始などの特別期間）に確定で置いてしまう（「特別料金が取得できない場合は、通常料金を特別期間の料金として表示しない」に反する）。
+    // 将来、公式が静的な HTML に期間ごとの本物を入れるようになっても、取得した日の期間は正しく出て、ほかの期間は不明（安全側）。
+    // そのときに改めて読み方を決める（SPEC 5.8・POLICIES 7 章）
+    const live = liveTabIndex(tabs, readDate, shop.tables_at);
+    // どのタブにも置けない記録は、表が 1 つも無い（行は表を 1 つは持つ。SPEC 5.9）ので店を unknown（period_no_table）にする。
+    // 取り直すまで（update_prices.py の numbers_today が先に選ぶ）。取得した日の期間のタブが空のときも同じ
+    if (live.index < 0 || !regs[live.index]) {
+      throw new Problem('period_no_table', `tab-${live.why ?? 'empty'} ${readDate}`);
+    }
+    const at = live.index;
+    // 取得した日のタブには、そのタブの入れ物の表（regs[at]）を置く
+    parts = { regular: tabs.map((_, i) => (i === at ? built.push(regTables[i]) - 1 : '?')) };
+    // 1 名様の静的な表も、取得した時点の期間のもの（どのタブの入れ物にあっても）。入れ物ごとに違う・読めない入れ物がある
+    // （solo_unread）なら、その期間の 1 名様は "?"。1 名様の欄がどこにも無い店（262・277）は、取得した日の期間の 1 名様料金が
+    // 無い（欄が空）ので通常の表と同じ（AUD-01）。タブの外の 1 名様の表は全期間に使う
+    const soloFilled = tabSolo.filter(Boolean);
+    let soloLive = null;
+    if (hasSoloTab) {
+      const readable = !tabs.some((tab) => tab.solo_unread === true) && soloFilled.length
+        && soloFilled.every((v2tables) => sameJson(v2tables, soloFilled[0]));
+      soloLive = readable ? soloFilled[0] : null;
+    } else soloLive = unSolo.length ? unSolo : 'regular';
+    parts.solo = tabs.map((_, i) => {
+      if (i !== at || soloLive === null) return '?';
+      return soloLive === 'regular' ? take(regs[i]) : take(overlay(regs[i], soloLive));
     });
-    parts = { regular: regTables.map((table, i) => (table && !copied[i] ? built.push(table) - 1 : '?')) };
-    if (hasSoloTab || unSolo.length) parts.solo = sols.map((v2tables, i) => (v2tables ? take(overlay(regs[i], v2tables)) : '?'));
-    // 1 名様の表がどこにも無い店（2026-12-02 の 262・277）: 店のページには 1 名様のタブ（「12/4〜12/17 の1名様料金」など）と
-    // 「1名様は追加料金が発生する時間帯がございます。」の文があるが、ページに入っている 1 名様の表は 1 つ目のタブの分だけ（どの店も）。
-    // 1 つ目のタブの期間は欄が空なので通常の表と同じ。2 つ目以降のタブの期間は、欄が空なのか読めていないのか決まらないので "?"（AUD-01）
-    else parts.solo = regs.map((v2tables, i) => (i === 0 && v2tables ? take(v2tables) : '?'));
-    // 期間のラベル: 2 つ目以降のタブで、写し（通常）・静的なページでは空（1 名様）のために "?" にした期間は、理由を書き足す。
-    // 空のタブ（表の無い期間）と、1 名様を読めていない期間（solo_unread）には付けない
+    // 空のタブ（表の無い期間）と、1 名様を読めていないタブ（solo_unread）には理由を付けない（今までどおり）
     lazy = {
-      regular: copied,
-      solo: tabs.map((tab, i) => i > 0 && regs[i] !== null && tab.solo_unread !== true && parts.solo?.[i] === '?'),
+      regular: tabs.map((_, i) => i !== at && regs[i] !== null),
+      solo: tabs.map((tab, i) => i !== at && regs[i] !== null && tab.solo_unread !== true),
     };
   }
 
@@ -716,6 +748,13 @@ function pricedRow(shop, readDate) {
     } else {
       schedule[part] = { base: remap(parts[part]), periods: seasonPieces(runs) };
     }
+  }
+  // 期間タブの店で、通常料金の表をどの日にも置けなかった記録（取得した日のタブの全日が、料金の告知の日に入る。例: 12/18〜1/3 の
+  // タブをその期間の中で取った年末年始。告知の日は、通常の表と比べる相手が無いので "?"）: どの期間からも指されない表を持つ行は
+  // 作れない（SPEC 5.9）ので、店を period_no_table にする。変換の誤り（conversion_error）にはしない（壊れではなく、期間による不明。
+  // 公開の検査の崩れの見張りが、全店の「壊れ」と数えないため）
+  if (tabs && schedule.regular.periods.every((piece) => piece.table === '?')) {
+    throw new Problem('period_no_table', `tab-all-notice ${readDate}`);
   }
   const row = { ...shopInfo(shop), status: 'priced', tables, schedule, ...drinkOf(shop) };
   const hours = parseHours(shop.hours);

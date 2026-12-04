@@ -5,9 +5,14 @@
 - SEC-04: 通知の段は、手順の出力を run: の中に ${{ }} で展開せず、env で渡す
 - AUTO-03: v3 の知らせ（partial・failed・skipped）は v2 とは別の issue に書き、実行を失敗にしない
 - AUTO-04: 試験の出力の ::error:: を本物の注記にしない
+- FIXWF-01: v3 の知らせは、前回の印に無い知らせが出たとき（か 7 日ごと）だけ書き足す
+- FIXWF-03: 形の試験は PyYAML の無い CI でも流す（load_workflow。PyYAML がある所では結果を突き合わせる）
+- FIXWF-05: この試験は refresh.yml の関門（Test parsers）には入れない（data-safety.yml が流す）
+- FIXOPS-06: 隔離した店の知らせは、v2 の失敗とは別の issue に書き、実行を失敗にしない
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import os
@@ -17,11 +22,12 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
     import yaml
-except ImportError:  # refresh.yml の Test parsers には PyYAML が無い。形の試験はそこでは飛ばす
+except ImportError:  # CI（data-safety.yml）には PyYAML が無い。形の試験は下の load_workflow で読む（FIXWF-03）
     yaml = None
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +42,160 @@ KEEPS_READ_TOKEN = {("data-safety.yml", "validate")}
 
 def workflow_text(name: str) -> str:
     return (WORKFLOWS / name).read_text(encoding="utf-8")
+
+
+class _WorkflowYaml:
+    """ワークフローの書き方に使う YAML の一部（字下げのマップと列、| と |- の文字列、引用符、[a, b]、真偽・数・null、
+    注釈）だけを読む。PyYAML の無い CI でも形の試験を流すため（FIXWF-03）。PyYAML がある所では結果を突き合わせる
+    （WorkflowYamlTests）。読めない書き方は ValueError にする（黙って違う形にしない）。"""
+
+    KEY = re.compile(r"^([A-Za-z_][\w./-]*):(?:\s+(.*))?$")
+
+    def __init__(self, text: str):
+        self.lines = text.replace("\r\n", "\n").split("\n")
+        self.i = 0
+
+    @staticmethod
+    def indent(line: str) -> int:
+        if line.startswith("\t"):
+            raise ValueError("タブの字下げは読みません")
+        return len(line) - len(line.lstrip(" "))
+
+    def skip(self) -> None:
+        while self.i < len(self.lines):
+            stripped = self.lines[self.i].strip()
+            if stripped and not stripped.startswith("#"):
+                return
+            self.i += 1
+
+    def peek(self):
+        self.skip()
+        return self.lines[self.i] if self.i < len(self.lines) else None
+
+    @staticmethod
+    def is_item(stripped: str) -> bool:
+        return stripped == "-" or stripped.startswith("- ")
+
+    def node(self, indent: int):
+        line = self.peek()
+        if line is None or self.indent(line) < indent:
+            return None
+        if self.is_item(line.strip()):
+            return self.sequence(self.indent(line))
+        return self.mapping(self.indent(line))
+
+    def sequence(self, indent: int) -> list:
+        out = []
+        while (line := self.peek()) is not None and self.indent(line) == indent and self.is_item(line.strip()):
+            rest = line.strip()[2:].strip() if line.strip() != "-" else ""
+            if not rest:
+                self.i += 1
+                out.append(self.node(indent + 1))
+            elif self.KEY.match(rest):
+                # 「- name: x」は、字下げ indent + 2 のマップの最初の行として読む
+                self.lines[self.i] = " " * (indent + 2) + rest
+                out.append(self.mapping(indent + 2))
+            else:
+                self.i += 1
+                out.append(self.scalar(rest))
+        return out
+
+    def mapping(self, indent: int) -> dict:
+        out = {}
+        while (line := self.peek()) is not None:
+            here = self.indent(line)
+            if here < indent or (here == indent and self.is_item(line.strip())):
+                break
+            if here > indent:
+                raise ValueError(f"{self.i + 1} 行目の字下げが合いません")
+            match = self.KEY.match(line.strip())
+            if not match:
+                raise ValueError(f"{self.i + 1} 行目を読めません: {line.strip()}")
+            key, rest = match.group(1), self.strip_comment(match.group(2) or "")
+            if key in out:
+                raise ValueError(f"{self.i + 1} 行目の {key} が重なっています")
+            self.i += 1
+            if rest in ("|", "|-"):
+                out[key] = self.block(indent, keep_last=rest == "|")
+            elif rest.startswith(("|", ">", "&", "*", "!", "{")):
+                raise ValueError(f"{self.i} 行目の書き方（{rest[:1]}）は読みません")
+            elif rest:
+                out[key] = self.scalar(rest)
+                if (nxt := self.peek()) is not None and self.indent(nxt) > indent and not rest.startswith(("'", '"', "[")):
+                    # 次の行に続く文字列（空白 1 つでつなぐ）
+                    while (nxt := self.peek()) is not None and self.indent(nxt) > indent:
+                        if self.KEY.match(nxt.strip()) or self.is_item(nxt.strip()):
+                            raise ValueError(f"{self.i + 1} 行目の字下げが合いません")
+                        out[key] = f"{out[key]} {self.strip_comment(nxt.strip())}"
+                        self.i += 1
+            else:
+                nxt = self.peek()
+                if nxt is not None and (self.indent(nxt) > indent or
+                                        (self.indent(nxt) == indent and self.is_item(nxt.strip()))):
+                    out[key] = self.node(self.indent(nxt))
+                else:
+                    out[key] = None
+        return out
+
+    def block(self, indent: int, keep_last: bool) -> str:
+        lines = []
+        while self.i < len(self.lines):
+            line = self.lines[self.i]
+            if line.strip() and self.indent(line) <= indent:
+                break
+            lines.append(line)
+            self.i += 1
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            return ""
+        width = min(self.indent(line) for line in lines if line.strip())
+        text = "\n".join(line[width:] for line in lines)
+        return text + "\n" if keep_last else text
+
+    @staticmethod
+    def strip_comment(text: str) -> str:
+        if text.startswith(("'", '"')):
+            return text  # 引用符の後の注釈は scalar が外す
+        return re.split(r"\s+#", text, maxsplit=1)[0].strip()
+
+    def scalar(self, text: str):
+        text = text.strip()
+        if text.startswith("'"):
+            end = re.match(r"'((?:[^']|'')*)'\s*(?:#.*)?$", text)
+            if not end:
+                raise ValueError(f"引用符を読めません: {text}")
+            return end.group(1).replace("''", "'")
+        if text.startswith('"'):
+            end = re.match(r'"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', text)
+            if not end:
+                raise ValueError(f"引用符を読めません: {text}")
+            return re.sub(r'\\(["\\/])', r"\1", end.group(1))
+        text = self.strip_comment(text)
+        if text.startswith("["):
+            if not text.endswith("]"):
+                raise ValueError(f"列を読めません: {text}")
+            inner = text[1:-1].strip()
+            return [self.scalar(part) for part in inner.split(",")] if inner else []
+        if text in ("true", "True"):
+            return True
+        if text in ("false", "False"):
+            return False
+        if text in ("null", "~", ""):
+            return None
+        if re.fullmatch(r"-?[0-9]+", text):
+            return int(text)
+        return text
+
+    def load(self) -> dict:
+        document = self.node(0)
+        if self.peek() is not None:
+            raise ValueError(f"{self.i + 1} 行目から先を読めません")
+        return document
+
+
+def load_workflow(name: str) -> dict:
+    return _WorkflowYaml(workflow_text(name)).load()
 
 
 def step_script(workflow: str, step: str) -> str:
@@ -63,11 +223,40 @@ def effective_permissions(document: dict, job: dict) -> dict:
     return permissions
 
 
-@unittest.skipUnless(yaml, "PyYAML が要ります")
+class WorkflowYamlTests(unittest.TestCase):
+    @unittest.skipUnless(yaml, "突き合わせには PyYAML が要ります")
+    def test_reader_matches_pyyaml_for_every_workflow(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            with self.subTest(workflow=path.name):
+                expected = yaml.safe_load(path.read_text(encoding="utf-8"))
+                # YAML 1.1 では on: が真偽の True になる（GitHub は "on" として読む）
+                expected = {("on" if key is True else key): value for key, value in expected.items()}
+                self.assertEqual(load_workflow(path.name), expected)
+
+    def test_reader_reads_the_forms_used_in_workflows(self):
+        text = ("a: 1  # 注釈\n"
+                "b:\n  - x\n  - name: n\n    run: |\n      echo 1\n\n      # 中の注釈は文字\n    if: always()\n"
+                "c: [p, 'q r']\n"
+                "d: 'it''s'\n"
+                "e: \"x # y\"\n"
+                "f: |-\n  z\n"
+                "g:\n- s\n"
+                "h: false\n")
+        self.assertEqual(_WorkflowYaml(text).load(), {
+            "a": 1, "b": ["x", {"name": "n", "run": "echo 1\n\n# 中の注釈は文字\n", "if": "always()"}],
+            "c": ["p", "q r"], "d": "it's", "e": "x # y", "f": "z", "g": ["s"], "h": False})
+
+    def test_reader_refuses_forms_it_does_not_know(self):
+        for text in ("a: >\n  x\n", "a: &x 1\n", "a: {b: 1}\n", "a: 1\n   b: 2\n", "a: 1\na: 2\n", "- a\nb: 1\n"):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    _WorkflowYaml(text).load()
+
+
 class PermissionTests(unittest.TestCase):
     def documents(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
-            yield path.name, yaml.safe_load(path.read_text(encoding="utf-8"))
+            yield path.name, load_workflow(path.name)
 
     def test_only_push_jobs_can_write_contents(self):
         for name, document in self.documents():
@@ -87,7 +276,7 @@ class PermissionTests(unittest.TestCase):
                             self.assertIs((step.get("with") or {}).get("persist-credentials"), False)
 
     def test_ocr_jobs_get_only_what_they_need(self):
-        document = yaml.safe_load(workflow_text("ocr.yml"))
+        document = load_workflow("ocr.yml")
         self.assertEqual(document["permissions"], {"contents": "read"})
         jobs = document["jobs"]
         self.assertEqual(jobs["plan"]["permissions"], {"contents": "read"})
@@ -106,10 +295,9 @@ class PermissionTests(unittest.TestCase):
                     self.assertIn(f"{secret}: ${{{{ secrets.{secret} }}}}", text)
 
 
-@unittest.skipUnless(yaml, "PyYAML が要ります")
 class LlamaTests(unittest.TestCase):
     def setUp(self):
-        self.document = yaml.safe_load(workflow_text("ocr.yml"))
+        self.document = load_workflow("ocr.yml")
         self.steps = self.document["jobs"]["read"]["steps"]
         self.names = [step.get("name", step.get("uses")) for step in self.steps]
 
@@ -220,7 +408,7 @@ class NoExpressionInNotifyScriptsTests(unittest.TestCase):
     def test_notify_steps_pass_values_through_env(self):
         steps = {
             "refresh.yml": ("Notify maintainers about refresh failure or recovery", "Report v3 notices",
-                            "Fail run when a step failed"),
+                            "Report quarantined shops", "Fail run when a step failed"),
             "ocr.yml": ("Notify maintainers about OCR failure or recovery", "Report v3 notices",
                         "Fail when OCR or delivery is unhealthy"),
         }
@@ -254,6 +442,9 @@ class V3NoticeRunTests(unittest.TestCase):
     """v3 の知らせの段と v2 の通知の段を、偽の gh で動かす"""
 
     TITLES = {"refresh.yml": "[Data CI] v3 notice", "ocr.yml": "[Data CI] v3 notice (OCR)"}
+    DROP = "v3/jankara: 金額のある店が 12 店減りました（2026-12-04）"
+    KEPT = "v3 kan: 前回の項目を残します（3 店）"
+    STALE = "v3/rules: 規則の期限まで 5 日です"
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -264,15 +455,18 @@ class V3NoticeRunTests(unittest.TestCase):
         self.log = self.temp / "gh.log"
         self.list_file = self.temp / "list.txt"
         self.view_file = self.temp / "view.txt"
-        # issue list と issue view は、試験が置いたファイルの中身を返す（--jq を通した後の形）
+        # issue list と issue view は、試験が置いたファイルの中身を返す（--jq を通した後の形）。
+        # FAKE_GH_FAIL を付けると、記録だけして失敗する
         (fake / "gh").write_text(
             "#!/usr/bin/env bash\n"
             f'printf "%s\\n" "$*" >> "{self.log.as_posix()}"\n'
+            'if [[ -n "${FAKE_GH_FAIL:-}" ]]; then echo "gh: HTTP 502" >&2; exit 1; fi\n'
             f'if [[ "$1 $2" == "issue list" && -f "{self.list_file.as_posix()}" ]]; then cat "{self.list_file.as_posix()}"; fi\n'
             f'if [[ "$1 $2" == "issue view" && -f "{self.view_file.as_posix()}" ]]; then cat "{self.view_file.as_posix()}"; fi\n',
             encoding="utf-8", newline="\n")
         (fake / "gh").chmod(0o755)
         self.path = f"{fake}{os.pathsep}{os.environ['PATH']}"
+        self.today = datetime.now(timezone.utc).date()
 
     def run_script(self, script: str, **env) -> tuple[subprocess.CompletedProcess, str]:
         self.log.unlink(missing_ok=True)
@@ -282,13 +476,30 @@ class V3NoticeRunTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc, self.log.read_text(encoding="utf-8") if self.log.exists() else ""
 
-    def v3(self, workflow: str, result: str, reasons: str = "", *, open_issue: str = "", last: str | None = None):
+    def issue(self, open_issue: str, last: str | None):
         self.list_file.write_text(open_issue + ("\n" if open_issue else ""), encoding="utf-8", newline="\n")
         if last is None:
             self.view_file.unlink(missing_ok=True)
         else:
             self.view_file.write_text(last, encoding="utf-8", newline="\n")
-        return self.run_script(step_script(workflow, "Report v3 notices"), V3_RESULT=result, V3_REASONS=reasons)
+
+    @staticmethod
+    def key(text: str) -> str:
+        # 試験の中の鍵は何でもよい（push_data.sh の作り方は test_v3_integrate が確かめる）
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+    def marker(self, result: str, reasons: str = "", alerts: tuple[str, ...] = (), days_ago: int = 0) -> str:
+        at = (self.today - timedelta(days=days_ago)).isoformat()
+        keys = " ".join(self.key(text) for text in alerts)
+        return f"v3 の公開の知らせです\r\n\r\n<!-- v3-notice: result={result}; reasons={reasons}; alerts={keys}; at={at}; -->\r\n"
+
+    def v3(self, workflow: str, result: str, reasons: str = "", alerts: tuple[str, ...] = (), *, open_issue: str = "",
+           last: str | None = None, alerts_value: str | None = None):
+        self.issue(open_issue, last)
+        table = "\n".join(f"{self.key(text)}\t{text}" for text in alerts)
+        return self.run_script(step_script(workflow, "Report v3 notices"), V3_RESULT=result, V3_REASONS=reasons,
+                               V3_ALERTS=alerts_value if alerts_value is not None else " ".join(self.key(t) for t in alerts),
+                               V3_ALERT_LINES=base64.b64encode(table.encode("utf-8")).decode("ascii") if alerts else "")
 
     def test_partial_goes_to_the_v3_issue_not_the_v2_issue(self):
         _, sent = self.run_script(step_script("refresh.yml", "Notify maintainers about refresh failure or recovery"),
@@ -298,34 +509,101 @@ class V3NoticeRunTests(unittest.TestCase):
         self.assertNotIn("issue comment", sent)
         for workflow, title in self.TITLES.items():
             with self.subTest(workflow=workflow):
-                proc, sent = self.v3(workflow, "partial", "実データの試験")
+                proc, sent = self.v3(workflow, "partial", "検査の知らせ", (self.DROP,))
                 self.assertIn(f"issue create --title {title} --body", sent)
-                self.assertIn("v3 の理由: 実データの試験", sent)
+                self.assertIn("v3 の理由: 検査の知らせ", sent)
                 self.assertIn("v3 は公開しましたが", sent)
-                self.assertIn("<!-- v3-notice: partial / 実データの試験 -->", sent)
+                self.assertIn("新しく出た知らせ", sent)
+                self.assertIn(self.DROP, sent, "数字つきの元の文を載せる")
+                self.assertIn(f"<!-- v3-notice: result=partial; reasons=検査の知らせ; alerts={self.key(self.DROP)}; "
+                              f"at={self.today.isoformat()}; -->", sent)
                 self.assertIn("::warning::v3=partial", proc.stdout)
 
-    def test_same_result_and_reasons_are_not_written_again(self):
+    def test_same_notices_are_not_written_again(self):
         for workflow in self.TITLES:
             with self.subTest(workflow=workflow):
-                previous = "v3 の公開の知らせです\r\n\r\n<!-- v3-notice: partial / 実データの試験 -->\r\n"
-                proc, sent = self.v3(workflow, "partial", "実データの試験", open_issue="7", last=previous)
+                previous = self.marker("partial", "検査の知らせ", (self.DROP, self.KEPT))
+                proc, sent = self.v3(workflow, "partial", "検査の知らせ", (self.DROP, self.KEPT), open_issue="7",
+                                     last=previous)
                 self.assertIn("issue view 7", sent)
                 self.assertNotIn("issue comment", sent)
                 self.assertNotIn("issue create", sent)
                 self.assertIn("::warning::", proc.stdout, "注記は毎回出す")
-                # 理由が変わった・結果が変わったら書く
+
+    def test_a_notice_that_only_went_away_is_not_written(self):
+        for workflow in self.TITLES:
+            with self.subTest(workflow=workflow):
+                previous = self.marker("partial", "検査の知らせ、公開の知らせ", (self.DROP, self.KEPT), days_ago=3)
+                _, sent = self.v3(workflow, "partial", "検査の知らせ", (self.DROP,), open_issue="7", last=previous)
+                self.assertNotIn("issue comment", sent, "消えただけ（知らせ・理由の分類）なら書かない")
+
+    def test_a_new_notice_during_partial_is_written(self):
+        # FIXWF-01: 結果と理由の分類が同じままでも、前回の印に無い知らせが出たら書く。本文はその新しい文
+        for workflow in self.TITLES:
+            with self.subTest(workflow=workflow):
+                previous = self.marker("partial", "検査の知らせ", (self.DROP,), days_ago=1)
+                _, sent = self.v3(workflow, "partial", "検査の知らせ", (self.DROP, self.STALE), open_issue="7",
+                                  last=previous)
+                self.assertIn("issue comment 7", sent)
+                self.assertIn("前回に無い知らせが出ました", sent)
+                self.assertIn(self.STALE, sent)
+                self.assertNotIn(self.DROP, sent, "前からある知らせは載せない")
+                self.assertIn(f"alerts={self.key(self.DROP)} {self.key(self.STALE)};", sent)
+
+    def test_same_notices_are_written_again_after_seven_days(self):
+        for workflow in self.TITLES:
+            with self.subTest(workflow=workflow):
+                _, sent = self.v3(workflow, "partial", "検査の知らせ", (self.DROP,), open_issue="7",
+                                  last=self.marker("partial", "検査の知らせ", (self.DROP,), days_ago=6))
+                self.assertNotIn("issue comment", sent)
+                _, sent = self.v3(workflow, "partial", "検査の知らせ", (self.DROP,), open_issue="7",
+                                  last=self.marker("partial", "検査の知らせ", (self.DROP,), days_ago=7))
+                self.assertIn("issue comment 7", sent)
+                self.assertIn("7 日たちました", sent)
+                self.assertIn("今の知らせ", sent)
+                self.assertIn(self.DROP, sent)
+                self.assertIn(f"at={self.today.isoformat()};", sent, "書いた日を印に入れ直す（次はまた 7 日後）")
+
+    def test_result_or_new_reason_is_written(self):
+        for workflow in self.TITLES:
+            with self.subTest(workflow=workflow):
+                previous = self.marker("partial", "実データの試験")
                 _, sent = self.v3(workflow, "partial", "実データの試験、検査の知らせ", open_issue="7", last=previous)
                 self.assertIn("issue comment 7", sent)
+                self.assertIn("理由が増えました（検査の知らせ）", sent)
                 proc, sent = self.v3(workflow, "failed", "実データの試験", open_issue="7", last=previous)
                 self.assertIn("issue comment 7", sent)
+                self.assertIn("結果が変わりました（partial → failed）", sent)
                 self.assertIn("v3 の公開に失敗", sent)
                 self.assertIn("::error::v3=failed", proc.stdout)
+                # 前の版の印（結果も鍵も無い）なら 1 回書いて、新しい印にする
+                _, sent = self.v3(workflow, "partial", "実データの試験", open_issue="7",
+                                  last="<!-- v3-notice: partial / 実データの試験 -->")
+                self.assertIn("issue comment 7", sent)
+                self.assertIn("<!-- v3-notice: result=partial;", sent)
+
+    def test_body_shows_at_most_ten_new_notices_and_cannot_break_the_marker(self):
+        notices = tuple(f"v3/x: 知らせ {chr(0x3042 + i)}" for i in range(12))
+        hostile = "v3/y: 名前 --> <!-- v3-notice: result=ok; --> ```"
+        _, sent = self.v3("refresh.yml", "partial", "検査の知らせ", (hostile,) + notices)
+        shown = [text for text in notices if text in sent]
+        self.assertEqual(len(shown), 9, shown)
+        self.assertIn("v3/y: 名前 - -> <!- - v3-notice: result=ok; - -> '''", sent)
+        self.assertIn("知らせの種類: 13", sent)
+        self.assertEqual(sent.count("<!-- v3-notice:"), 1, "本文の文が印に見えない")
+        self.assertEqual(sent.count("```"), 2, "コードの囲みを閉じさせない")
+        # 鍵が全体の鍵（40 を超えた）のときは、今の知らせを載せる
+        _, sent = self.v3("refresh.yml", "partial", "検査の知らせ", (self.DROP,), open_issue="7",
+                          last=self.marker("partial", "検査の知らせ"), alerts_value="all:0123456789abcdef")
+        self.assertIn("issue comment 7", sent)
+        self.assertIn("alerts=all:0123456789abcdef;", sent)
+        self.assertIn(self.DROP, sent)
 
     def test_skipped_is_written_to_the_v3_issue(self):
         _, sent = self.v3("refresh.yml", "skipped")
         self.assertIn("issue create --title [Data CI] v3 notice", sent)
         self.assertIn("v3 の段に進んでいません", sent)
+        self.assertIn("（なし）", sent)
 
     def test_ok_closes_the_v3_issue_and_empty_result_leaves_it(self):
         _, sent = self.v3("ocr.yml", "ok", open_issue="9")
@@ -345,6 +623,74 @@ class V3NoticeRunTests(unittest.TestCase):
                                   PLAN_RESULT="success", READ_RESULT="failure", PUBLISH_RESULT="success", SHARDS="[0]",
                                   FRESHNESS_RESULT="success", V3_RESULT="partial")
         self.assertIn("issue create --title [Data CI] OCR or delivery freshness requires attention", sent)
+
+    # FIXOPS-06: 隔離した店の知らせ（refresh.yml の Report quarantined shops）
+
+    def quarantine(self, overdue: str, key: str = "k1", *, open_issue: str = "", last: str | None = None, **env):
+        self.issue(open_issue, last)
+        return self.run_script(step_script("refresh.yml", "Report quarantined shops"), Q_COUNT="3", Q_OVERDUE=overdue,
+                               Q_OLDEST="2026-11-20", Q_KEY=key, Q_NOTE="bigecho/b1 ほか 1 店が 7 日を超えて隔離中", **env)
+
+    def test_overdue_quarantine_is_written_to_its_own_issue(self):
+        proc, sent = self.quarantine("2")
+        self.assertIn("issue create --title [Data CI] 隔離した店 --body", sent)
+        for text in ("隔離中の店: 3", "隔離して 7 日を超えた店: 2", "いちばん古い隔離の日: 2026-11-20",
+                     "bigecho/b1 ほか 1 店が 7 日を超えて隔離中", "README の「隔離した店（source/quarantine.json）」",
+                     "<!-- quarantine-notice: key=k1; -->"):
+            self.assertIn(text, sent)
+        self.assertNotIn("Refresh requires attention", sent, "v2 の失敗の issue には書かない")
+        self.assertIn("::warning::", proc.stdout)
+
+    def test_same_quarantine_key_is_not_written_again(self):
+        previous = "隔離の知らせ\r\n<!-- quarantine-notice: key=k1; -->\r\n"
+        _, sent = self.quarantine("2", open_issue="5", last=previous)
+        self.assertIn("issue view 5", sent)
+        self.assertNotIn("issue comment", sent)
+        _, sent = self.quarantine("3", key="k2", open_issue="5", last=previous)
+        self.assertIn("issue comment 5", sent)
+        self.assertIn("<!-- quarantine-notice: key=k2; -->", sent)
+
+    def test_quarantine_issue_is_closed_when_nothing_is_overdue(self):
+        _, sent = self.quarantine("0", key="", open_issue="5")
+        self.assertIn("issue comment 5", sent)
+        self.assertIn("issue close 5 --reason completed", sent)
+        _, sent = self.quarantine("0", key="")
+        self.assertNotIn("issue c", sent)
+
+    def test_quarantine_step_leaves_the_issue_without_monitor_output(self):
+        _, sent = self.quarantine("", key="", open_issue="5")
+        self.assertEqual(sent, "", "monitor が動かなかった・古い版の回は触らない")
+        proc, sent = self.quarantine("abc", open_issue="5")
+        self.assertEqual(sent, "")
+        self.assertIn("::warning::", proc.stdout)
+
+    def test_quarantine_step_does_not_fail_the_run_when_gh_fails(self):
+        for overdue in ("2", "0"):
+            with self.subTest(overdue=overdue):
+                proc, sent = self.quarantine(overdue, open_issue="5", FAKE_GH_FAIL="1")
+                self.assertIn("issue list", sent)
+                self.assertIn("::warning::issue「[Data CI] 隔離した店」を更新できませんでした", proc.stdout)
+                self.assertNotIn("issue create", sent)
+
+    def test_quarantine_note_cannot_break_the_marker(self):
+        self.issue("", None)
+        _, sent = self.run_script(step_script("refresh.yml", "Report quarantined shops"), Q_COUNT="1", Q_OVERDUE="1",
+                                  Q_OLDEST="2026-11-20", Q_KEY="k1", Q_NOTE="a --> <!-- quarantine-notice: key=k1; -->")
+        self.assertEqual(sent.count("<!-- quarantine-notice:"), 1)
+
+    def test_quarantine_step_shape(self):
+        block = step_block("refresh.yml", "Report quarantined shops")
+        self.assertIn("if: always()", block)
+        self.assertNotIn("continue-on-error", block, "gh の失敗は ::warning:: にして、段は成功で終える")
+        for name in ("count", "overdue", "oldest", "key", "note"):
+            self.assertIn(f"steps.freshness.outputs.quarantine_{name} }}}}", block)
+        steps = load_workflow("refresh.yml")["jobs"]["update"]["steps"]
+        names = [step.get("name") for step in steps]
+        self.assertEqual(steps[names.index("Check published manifest freshness and file integrity")]["id"], "freshness")
+        self.assertLess(names.index("Check published manifest freshness and file integrity"),
+                        names.index("Report quarantined shops"))
+        fail = steps[names.index("Fail run when a step failed")]
+        self.assertNotIn("quarantine", fail["if"], "隔離の知らせでは実行を失敗にしない")
 
 
 if __name__ == "__main__":

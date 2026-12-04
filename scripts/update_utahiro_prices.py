@@ -273,9 +273,10 @@ def update(log=print, *, now: int | None = None, fetcher: net.Fetcher | None = N
     # 閉店して一覧から消えた店の記録は残さない
     shops = {key: record for key, record in old.get("shops", {}).items() if key in listed}
     previous_updated_at = old.get("updated_at", 0)
-    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。URL が変わった店は毎回取る
+    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。URL が変わった店は毎回取る。記録の無い店は force にしない
+    # （新しい店は seen にも無いので先に取る。検査が隔離した店は seen の日時が残り、3 日に 1 回になる。FIXOPS-02）
     due = crawl_plan.due(candidates(listed, shops), shops.get, SEEN_SOURCE, now,
-                         force=lambda key: shops.get(key, {}).get("page") != listed[key].get("url"))
+                         force=lambda key: key in shops and shops[key].get("page") != listed[key].get("url"))
     fetcher = fetcher or net.Fetcher(USER_AGENT, label=CHAIN)
     failed: list[str] = []
     fetched = 0

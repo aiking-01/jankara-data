@@ -272,8 +272,9 @@ class Update(unittest.TestCase):
             "be-0001": {**same, "checked_at": 2000, "content_at": 1000},  # 内容が同じ → 前回の content_at
             "be-0002": {**same, "checked_at": 3000},                      # 前回に content_at が無い → 前回の checked_at
             "be-0003": {**changed, "checked_at": 3000, "content_at": 1000},  # 内容が変わった → 今回の時刻
-            "be-0004": {**same, "notice": "12/1~1/5は特別料金", "checked_at": 3000, "content_at": 1000},  # お知らせだけ変わった
-            "be-0005": {**same, "hours": "", "checked_at": 3000, "content_at": 1000},  # 営業時間だけ変わった
+            # お知らせ・営業時間だけ変わった → 前回の content_at（表の年の基準を進めない。IMUTATE2-03）
+            "be-0004": {**same, "notice": "12/1~1/5は特別料金", "checked_at": 3000, "content_at": 1000},
+            "be-0005": {**same, "hours": "", "checked_at": 3000, "content_at": 1000},
             "be-0006": {**same, "checked_at": 3000, "content_at": "1000"},  # 型の違う content_at は使わない → 前回の checked_at
         })
         with mock.patch.dict(os.environ, {"CRAWL_ALL": "1"}):  # 3 分の 1 ずつではなく全店を取る
@@ -284,12 +285,50 @@ class Update(unittest.TestCase):
         shops = self.read()["shops"]
         self.assertEqual(shops["be-0001"]["content_at"], 1000)
         self.assertEqual(shops["be-0002"]["content_at"], 3000)
-        for shop_id in ("be-0003", "be-0004", "be-0005"):
-            self.assertEqual(shops[shop_id]["content_at"], shops[shop_id]["checked_at"], shop_id)
-            self.assertGreater(shops[shop_id]["content_at"], 3000, shop_id)
+        self.assertEqual(shops["be-0003"]["content_at"], shops["be-0003"]["checked_at"])
+        self.assertGreater(shops["be-0003"]["content_at"], 3000)
+        self.assertEqual(shops["be-0004"]["content_at"], 1000)
+        self.assertEqual(shops["be-0005"]["content_at"], 1000)
         self.assertEqual(shops["be-0006"]["content_at"], 3000)
         # 前回の記録が無い店は今回の時刻
         self.assertEqual(shops["be-0007"]["content_at"], shops["be-0007"]["checked_at"])
+
+    def test_dated_since_keeps_when_each_dated_table_was_first_seen(self):
+        # IMUTATE2-03: 日付の書いてありそうな表ごとに、その見出しと日付を最初に見た日時を残す。ほかの表・金額が変わっても進まない
+        dated = {"heading": "30分料金(税込)(11/27~12/3)", "time": "OPEN~18:00", "header": ["", "月～金", "土・日・祝"],
+                 "rows": [["会員", "100円", "200円"]]}
+        plain = {"heading": "30分料金(税込)", "time": "OPEN~18:00", "header": ["", "月～金", "土・日・祝"], "rows": [["会員", "90円", "190円"]]}
+        key = u.section_key(dated)
+        self.assertEqual(key, "d9143a647482759f")  # tests/v3_bigecho.test.mjs の datedSectionKey と同じ値
+        self.assertEqual(u.section_key({}), "f242219eee46f18e")
+        self.assertEqual(u.section_key({"heading": 3, "header": "x"}), u.section_key({}))
+        # 新しく出た表 → 今回の時刻。日付の無い表には付けない
+        first = u.with_content_at({"sections": [dated, plain], "checked_at": 5000}, None)
+        self.assertEqual(first["dated_since"], {key: 5000})
+        # dated_since の入る前の記録に同じ表がある → 前回の content_at（無ければ checked_at）
+        old = {"sections": [dated, plain], "checked_at": 3000, "content_at": 1000}
+        self.assertEqual(u.with_content_at({"sections": [dated, plain], "checked_at": 5000}, old)["dated_since"], {key: 1000})
+        # ほかの表の金額が変わった → content_at は進むが、同じ見出しと日付の表の dated_since は前回の値
+        other = {**plain, "rows": [["会員", "95円", "195円"]]}
+        again = u.with_content_at({"sections": [dated, other], "checked_at": 9000}, {**old, "dated_since": {key: 800}})
+        self.assertEqual(again["content_at"], 9000)
+        self.assertEqual(again["dated_since"], {key: 800})
+        # 日付つきの表の金額だけが変わっても、見出しと日付が同じなら同じ表
+        cheaper = {**dated, "rows": [["会員", "80円", "200円"]]}
+        self.assertEqual(u.with_content_at({"sections": [cheaper], "checked_at": 9000}, {**old, "dated_since": {key: 800}})["dated_since"], {key: 800})
+        # 日付が変わった表は新しい表（今回の時刻）。前回にあって今回無い表の鍵は残さない
+        moved = {**dated, "heading": "30分料金(税込)(11/26~12/2)"}
+        new = u.with_content_at({"sections": [moved], "checked_at": 9000}, {**old, "dated_since": {key: 800}})
+        self.assertEqual(new["dated_since"], {u.section_key(moved): 9000})
+        # おかしい値・今回より後の値は使わない。日付つきの表が無くなったら dated_since を消す
+        for bad in ("800", 0, -1, True, 99999):
+            self.assertEqual(u.with_content_at({"sections": [dated], "checked_at": 9000}, {"sections": [], "dated_since": {key: bad}})["dated_since"],
+                             {key: 9000}, bad)
+        self.assertNotIn("dated_since", u.with_content_at({"sections": [plain], "checked_at": 9000}, {**old, "dated_since": {key: 800}}))
+        self.assertNotIn("dated_since", u.with_content_at({"sections": None, "checked_at": 9000}, {"dated_since": "x", "sections": "y"}))
+        # 列見出しの日付（「12/24」の列）も、全角の数字も拾う
+        column = {"heading": "30分料金", "time": "OPEN~CLOSE", "header": ["", "12／24・25", "通常"]}
+        self.assertIn(u.section_key(column), u.with_content_at({"sections": [column], "checked_at": 9000}, None)["dated_since"])
 
     def test_failure_does_not_touch_content_at(self):
         old = {"hours": "h", "sections": [{"time": "old"}], "page": "https://big-echo.jp/?p=1", "checked_at": 0}

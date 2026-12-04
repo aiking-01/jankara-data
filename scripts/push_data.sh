@@ -4,8 +4,11 @@
 # 使い方: bash scripts/push_data.sh <コミットメッセージ> <元データのパス>...
 #
 # refresh.yml と ocr.yml は別々に動き、どちらも dist を書き換える。dist は圧縮ファイルなので、
-# 後からプッシュする側は rebase でぶつかる。元データはワークフローごとに別のファイルなのでぶつからない。
+# 後からプッシュする側は rebase でぶつかる。元データはおおむねワークフローごとに別のファイルなのでぶつからない。
 # そこで元データだけを先に積み、プッシュに失敗したら dist を捨てて、相手の結果を含む最新の上で作り直す。
+# ただし source/seen.json と source/quarantine.json は、どちらのワークフローも積む（下の git add。検査の修復と
+# 隔離の知らせが書き換える）。重なった 2 つの実行が両方とも書き換えると、後の側の rebase がぶつかって止まり、
+# その回は何も push しない（set -e。翌回に戻る。FIXOPS-05。まれ）
 # 検査は --repair で動かす。異常のあった店は今回は配らず、店に結び付かない異常はそのチェーンだけ前回の
 # 元データに戻して、残りのチェーンは公開する（1 件の異常で全部を止めると、人が直すまで何も更新されない）。
 # 修復した後も検査に通らなければ、何もプッシュせずに失敗する。publish.py が失敗した場合も一切プッシュしない。
@@ -15,7 +18,9 @@
 # 失敗しても、止まって上限で切られても、ジョブごと殺されても、v2 の公開とその回の巡回の結果は push 済みで残る。
 # 失敗した回は dist/v3 を前回のまま戻し（前回の v3 が配られ続ける）、::error:: で知らせる。v3 の段の失敗では終了コードは 0。
 # 結果は GitHub Actions の出力 v3（ok・partial・failed・skipped）と v3_reasons（理由を「、」でつないだもの）に書く
-# （refresh.yml と ocr.yml が通知に使う。SPEC 2.4）。
+# （refresh.yml と ocr.yml が通知に使う。SPEC 2.4）。あわせて、検査と publish_v3 が出した ::error:: の一覧を
+# v3_alerts（知らせごとの鍵を空白でつないだ 1 行）と v3_alert_lines（「鍵<TAB>元の文」の行を base64 にした 1 行）に
+# 書く。通知は、前回書いた鍵に無い知らせが出たときだけ issue に書き足す（FIXWF-01）。
 # - 試験は 2 つに分ける（SPEC 2.4 の P1）。固定データの試験は関門: 実データ（source/・build/・dist/・chains.json）を
 #   含まない写し（scripts・tests・schema・data）で、node の v3 の試験（tests/v3_*.test.mjs）と python の v3 の試験
 #   （tests/test_v3_*.py。validate・publish_v3・monitor の回帰。この関数自身を動かす遅い試験は V3_GATE で飛ばす。node にも V3_GATE を渡す）を流し、
@@ -46,24 +51,63 @@ V3_TIME_LIMIT=${V3_TIME_LIMIT:-900}
 v3_state=skipped
 V3_REASONS_FILE=$(mktemp)
 export V3_REASONS_FILE
-# 運用の環境変数（手で動かした refresh の入力 V3_ACCEPT_DROP、GitHub Actions の出力、この段の理由のファイル）。
+# 検査と publish_v3 が出した ::error:: の行（v3_step が足す。出力 v3_alerts・v3_alert_lines）
+V3_ALERTS_FILE=$(mktemp)
+export V3_ALERTS_FILE
+# 運用の環境変数（手で動かした refresh の入力 V3_ACCEPT_DROP、GitHub Actions の出力、この段の理由と知らせのファイル）。
 # 固定データの試験（関門）には渡さない（試験が読んで落ちたり、出力に書いたりしない。data-2）。検査には渡す
-V3_OPERATOR_ENV="V3_ACCEPT_DROP GITHUB_OUTPUT V3_REASONS_FILE"
+V3_OPERATOR_ENV="V3_ACCEPT_DROP GITHUB_OUTPUT V3_REASONS_FILE V3_ALERTS_FILE"
 export V3_OPERATOR_ENV
 
+# v3 の ::error:: の行を、1 行ずつ「鍵<TAB>元の文」にする（FIXWF-01）。鍵は、先頭の ::error:: と数字（数・日付・
+# 日数。2027-05-31・12/31・1,234 なども 1 つの数字として）を除き、空白を詰めた文の sha256 の先頭 8 文字。数だけが
+# 変わった知らせは同じ鍵になる。同じ鍵は 1 行にまとめて鍵で並べる。元の文は 500 文字まで、全部で 200 行まで
+v3_alert_table() {
+  local line norm key
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    line=${line#::error::}
+    norm=$(printf '%s' "$line" | sed -E 's|[0-9]+([.,:/-][0-9]+)*|#|g; s/[[:space:]]+/ /g; s/^ //; s/ $//')
+    key=$(printf '%s' "$norm" | sha256sum | cut -c1-8)
+    printf '%s\t%s\n' "$key" "${line:0:500}"
+  done < "$1" | sort -t "$(printf '\t')" -k1,1 -u | awk 'NR <= 200'
+}
+
 finish() {
-  # 出力は最後に 1 回だけ書く（再試行のたびに書くと、どれが使われるか分からない）
-  local reasons=""
+  # 出力は最後に 1 回だけ書く（再試行のたびに書くと、どれが使われるか分からない）。
+  # EXIT の trap の中なので、失敗しうる命令には || true を付ける（途中で止まると出力が書かれない）
+  local reasons="" table="" alerts="" count=0 lines=""
   if [ -f "$V3_REASONS_FILE" ]; then
     reasons=$(awk '!seen[$0]++ { out = out (n++ ? "、" : "") $0 } END { print out }' "$V3_REASONS_FILE")
     rm -f "$V3_REASONS_FILE"
   fi
+  if [ -f "$V3_ALERTS_FILE" ]; then
+    table=$(v3_alert_table "$V3_ALERTS_FILE" || true)
+    rm -f "$V3_ALERTS_FILE"
+  fi
+  if [ -n "$table" ]; then
+    count=$(printf '%s\n' "$table" | wc -l | tr -d ' ' || true)
+    alerts=$(printf '%s\n' "$table" | cut -f1 | tr '\n' ' ' | sed 's/ $//' || true)
+    # 40 を超えたら、全体の鍵 1 つにする（出力と印を短く保つ）
+    if [ "$count" -gt 40 ]; then
+      alerts="all:$(printf '%s\n' "$table" | cut -f1 | sha256sum | cut -c1-16 || true)"
+    fi
+  fi
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     echo "v3=$v3_state" >> "$GITHUB_OUTPUT"
     echo "v3_reasons=$reasons" >> "$GITHUB_OUTPUT"
+    echo "v3_alerts=$alerts" >> "$GITHUB_OUTPUT"
+    # 元の文には任意の文字が入りうるので、1 行の base64 にする（区切りの行や改行で出力を壊さない）。
+    # 通知の段は環境変数で受ける（1 つの環境変数は 128KB まで）ので、元の文は行の切れ目で 48KB までにする
+    lines=""
+    if [ -n "$table" ]; then
+      lines=$(printf '%s\n' "$table" | LC_ALL=C awk '{ n += length($0) + 1; if (n > 49152) exit; print }' | base64 | tr -d '\n' || true)
+    fi
+    echo "v3_alert_lines=$lines" >> "$GITHUB_OUTPUT"
   fi
   echo "v3: $v3_state"
   if [ -n "$reasons" ]; then echo "v3 の理由: $reasons"; fi
+  if [ "$count" -gt 0 ]; then echo "v3 の知らせ: $count 種類（鍵: $alerts）"; fi
 }
 trap finish EXIT
 
@@ -73,11 +117,14 @@ v3_reason() {
 }
 
 # 段を動かす。出力は書きながら表示し（時間の上限で切られても途中までがログに残る。PIPE2-06）、$1 のファイルにも残す
+# ::error:: の行は V3_ALERTS_FILE にも足す（出力 v3_alerts。FIXWF-01）
 v3_step() {
-  local log=$1
+  local log=$1 code
   shift
   "$@" 2>&1 | tee "$log"
-  return "${PIPESTATUS[0]}"
+  code=${PIPESTATUS[0]}
+  if [ -n "${V3_ALERTS_FILE:-}" ]; then grep '^::error::' "$log" >> "$V3_ALERTS_FILE" || true; fi
+  return "$code"
 }
 
 # v3 を作って dist/v3 に書く。0 は公開できた、1 は v3 を公開しない（dist/v3 は前回のまま）、
@@ -86,6 +133,7 @@ v3_step() {
 build_v3() {
   local alert=0 log sandbox dir
   : > "$V3_REASONS_FILE"
+  : > "$V3_ALERTS_FILE"
   local tests=(tests/v3_*.test.mjs)
   if [ -e "${tests[0]}" ]; then
     # 固定データの試験（関門）。実データを含まない写しで流す
@@ -123,7 +171,9 @@ build_v3() {
   fi
   # 0 は全部作れた、2 は一部の名前を作れない（検査と publish_v3 がその名前だけ前回の項目を残すか、止める）、1 は入口の誤り
   local convert=0
-  node scripts/v3/convert_v3.mjs || convert=$?
+  log=$(mktemp)
+  v3_step "$log" node scripts/v3/convert_v3.mjs || convert=$?
+  rm -f "$log"
   case "$convert" in
     0) ;;
     2) v3_reason 変換の失敗

@@ -19,19 +19,22 @@
 //       日付の並びは「M/D」「D」を「・ , 、」でつなぐ形。空白だけの区切りのあとは M/D だけ。月をまたぐ D は 7 日以内（IMUTATE-01・BE-03）。
 //       並びに 1 つでも読めない項目があれば、その表の日付は全部使わない。
 //       年は並びごとに 1 回だけ決める: 最初の日が基準の日の 60 日前〜90 日後にちょうど 1 回入る年（無ければ使わない）。後の日はその次の日。
-//       基準の日は、料金の内容が最後に変わった日（取得が記録する content_at。datedBaseDay）。無い記録（各店の次の取得まで）は取った日。
+//       基準の日は、その表（見出しと日付の欄）を最初に見た日（取得が記録する dated_since。datedSectionBase）。無ければ
+//       料金の表が最後に変わった日（content_at。datedBaseDay）。どちらも無い記録（各店の次の取得まで）は取った日。
 //       並び全体が 120 日を超える・曜日の括弧（「(土)」「(祝)」）が合わない・見出しと行の列数が違う表は使わない（BE-02・IMUTATE-06・03）。
 //       ある日の表に無い時間帯（開店から表の最初の帯まで・帯の間・最後の帯から閉店まで）は "?"（ISAMPLE-02・IMUTATE-04）。
 //       学生の列は、注記が学割・学生と会員を同じ文で言う店では決められないので "?"（studentRule。ISAMPLE-01）。
 //     読めなかった日付つきの表の日は、読める範囲で期間（表は "?"）にする。日付も読めなければ店ごと period_undatable（BE-01）。
 //     通常の表（base）が使える店では、日付つきの表の日も期間の表になる（その日は base ではなくなる）。通常の表が無い店は base "?" のまま。
-//     ページが変わらないまま取った日だけ進んだ記録は、基準の日（content_at）が古いままなので、表の日付は過去になり使われない
-//     （翌年の同じ月日に去年の表を当てない）。限界: content_at が無い記録と、料金の内容の一部（お知らせ・営業時間など）だけが変わって
-//     content_at が新しくなった記録は、取った日に近い年と読む。止めるときは DATED_TABLES を false にする。
+//     表が変わらないまま取った日だけ進んだ記録は、基準の日（dated_since・content_at）が古いままなので、表の日付は過去になり使われない
+//     （翌年の同じ月日に去年の表を当てない）。お知らせ・営業時間・ほかの表・金額だけが変わっても、その表の基準の日は進まない（IMUTATE2-03）。
+//     限界: dated_since も content_at も無い記録（各店の次の取得まで）は取った日に近い年と読む。見出しか日付の欄が 1 字でも変わった表は
+//     新しい表として、変わった日を基準にする。止めるときは DATED_TABLES を false にする。
 //
 // 使い方: node scripts/v3/bigecho.mjs [--today YYYY-MM-DD] [--source <chain_prices.json>] [--out <本体.jsonl>] [--policies <policies.json>]
 //   書き出しの検査の日の優先は、policies の chain/bigecho の day_precedence（common と同じ。unknown は lib の既定）。
 //   today は日本時間の今日（省略時は CONVERT_TODAY、無ければ現在）。
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -762,7 +765,7 @@ const hasDateText = (text) => dateLists(text).lists.length > 0 || B.dateTokens(B
 // 表の日付を書く欄（時間帯・題・見出し・列見出し）
 const datedTexts = (section) => [section.time, section.title, section.heading, ...(section.header ?? []).slice(1)];
 // 日付の書かれた 30 分表（readDatedSection が読もうとする表と、条件付きのプランなどで読まない表）
-function isDatedSlotSection(section) {
+export function isDatedSlotSection(section) {
   if (!/30分/.test(B.norm(`${section.heading} ${section.time} ${section.title}`))) return false;
   return datedTexts(section).some(hasDateText);
 }
@@ -882,15 +885,27 @@ function dayMatches(day, days) {
 // v3 では、注記（表の注記と料金欄の見出し）の 1 つの文に「学割・学生」と「会員」があり、STUDENT_IS_MEMBER に当たらない店は、
 // 学割が会員でない学生にも効くか注記から決められないので、学生の列を "?" にする（通常の表・日付つきの表・フリータイム・パックとも）。
 // STUDENT_IS_MEMBER に当たる店は今までどおり（学生の列を作らない）。「小学生は会員料金の半額」の小学生と、
-// 「会員:1,940円」のような区分の金額の並びは数えない。v2 の出力は変えない
+// 「会員:1,940円」のような区分の金額の並びは数えない。v2 の出力は変えない。
+// FIXCONV-01: 会員の条件が学割とは別の文にある店（「※上記料金は会員価格です」「上記はすべて会員様料金となります。会員登録されていない
+// お客様の料金は…お問い合わせください」「※上記は会員料金となります」）も、表全体が会員の料金なので学生の列を "?" にする（MEMBERS_ONLY）。
+// 一般（会員でない人）の列は、公式の表に一般の行があるときだけ v2 が作る（行の無い店は列が無く、エンジンは区分が無いと読む）ので、そのまま。
+// 「表記おひとり料金は会員料金」のような、ひとりカラオケだけを言う文は数えない（文の頭が「上記・表記…」のときだけ）。
+// 「一般は上記と異なります」のように、どの料金のことか決められない文は "?" の側に倒す
 const STUDENT_PART = /[。※●■◆□◇☆★!！\n]/;
+const MEMBERS_ONLY = [
+  /^[\s・\-]*(?:上記|表記|表示|記載|こちら|以上)(?:の)?(?:料金|価格|金額)?(?:は|につきましては)?(?:一般様?以外は)?(?:すべて|全て)?会員(?:様)?(?:の)?(?:料金|価格)/,
+  /^[\s・\-]*(?:料金は|価格は)?(?:すべて|全て)会員(?:様)?(?:\(税込\))?(?:の)?(?:料金|価格)/,
+  /会員登録(?:を)?(?:され|して)(?:てい|い)?ない/,
+  /(?:非会員|会員様?以外|一般様?)(?:の方)?(?:の)?(?:料金|価格)?(?:(?!ひとり|一人)[^。※]){0,30}(?:お問い?合わせ|お問合せ|ご連絡|異な)/,
+];
 export function studentRule(shop) {
   const sections = shop.sections ?? [];
   const noteText = sections.map((section) => B.norm(section.note)).join(' ');
   if (B.STUDENT_IS_MEMBER.test(noteText)) return 'member';
   const texts = [...sections.map((section) => section.note), ...(shop.price_notes ?? [])];
   const parts = texts.flatMap((text) => B.norm(text ?? '').replace(/小学生/g, '').replace(/会員[:：]?[\d,]+円/g, '').split(STUDENT_PART));
-  return parts.some((part) => /学割|学生/.test(part) && /会員/.test(part)) ? 'unknown' : 'all';
+  if (parts.some((part) => /学割|学生/.test(part) && /会員/.test(part))) return 'unknown';
+  return parts.some((part) => MEMBERS_ONLY.some((pattern) => pattern.test(part.trim()))) ? 'unknown' : 'all';
 }
 
 // v2 の表（regular・solo の形）の学生の金額を "?" にする（studentRule が unknown の店）
@@ -916,6 +931,26 @@ export function datedBaseDay(shop, refDay) {
   return dayNumber(jstDate(content));
 }
 
+// 表の見出しと日付の欄（heading・time・title・header）の sha256 の先頭 16 文字。取得（update_chain_prices.py の section_key）と同じ値
+export function datedSectionKey(section) {
+  const text = (value) => (typeof value === 'string' ? value : null);
+  const header = Array.isArray(section.header) ? section.header.map(text) : [];
+  return createHash('sha256').update(JSON.stringify([text(section.heading), text(section.time), text(section.title), header])).digest('hex').slice(0, 16);
+}
+
+// 日付つきの表 1 つの年を決める基準の日（IMUTATE2-03）。取得が記録する dated_since（表ごとの、その見出しと日付を最初に見た日時）の
+// その表の値の日。ほかの表・金額・お知らせが変わっても進まないので、1 年残った年の無い表を翌年の日付と読まない。
+// 値が無い・整数でない・checked_at より後・checked_at が無いときは shopBase（datedBaseDay。content_at か取った日）
+export function datedSectionBase(shop, section, shopBase) {
+  const since = shop.dated_since;
+  const checked = shop.checked_at;
+  const valid = (value) => Number.isInteger(value) && value > 0;
+  if (!since || typeof since !== 'object' || Array.isArray(since) || !valid(checked)) return shopBase;
+  const value = since[datedSectionKey(section)];
+  if (!valid(value) || value > checked) return shopBase;
+  return dayNumber(jstDate(value));
+}
+
 // 店の日付つきの 30 分表を読む。日付つきの表が無い店は null。読めなければ { reason }。
 // 読めれば { days: Map<日の番号, 表の鍵>, tables: Map<表の鍵, { regular, solo }>（v2 の表の形）, other（使わなかった表がある） }
 export function readDatedTables(shop, refDay, week) {
@@ -927,7 +962,8 @@ export function readDatedTables(shop, refDay, week) {
     shopTax: sections.some((section) => /税[別抜]/.test(B.norm(`${section.heading} ${section.time} ${section.title} ${section.note}`)))
       || (shop.price_notes ?? []).some((text) => /税[別抜]/.test(B.norm(text))),
   };
-  const read = sections.map((section) => readDatedSection(section, ctx));
+  // 年の基準は表ごと（dated_since）。無い表は refDay（datedBaseDay）
+  const read = sections.map((section) => readDatedSection(section, { ...ctx, refDay: datedSectionBase(shop, section, refDay) }));
   const used = read.filter(Boolean);
   if (!used.length) return null;
   const failed = used.find((result) => result.fail);

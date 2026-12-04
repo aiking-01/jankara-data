@@ -1003,6 +1003,54 @@ test('ISAMPLE-01: 学割に会員が要ると注記にある店（「会員登�
   assert.ok(seen > 0);
 });
 
+test('FIXCONV-01: 学割とは別の文で表全体が会員の料金だと書いてある店も、学生（会員でない学生）の列を "?"。ひとりカラオケだけを言う文は数えない', () => {
+  const rule = (note, priceNotes = []) => V.studentRule({ sections: [{ note }], price_notes: priceNotes });
+  for (const note of [
+    '※上記料金は会員価格です',
+    '□上記はすべて会員様料金となります□会員登録されていないお客様の料金は店舗へ直接お問い合わせください',
+    '※上記は会員料金となります',
+    '※上記料金は会員様価格になります',
+    '料金はすべて会員料金となります',
+    '◆すべて会員(税込)料金、ドリンクバー付です◆非会員料金は店舗までご連絡下さい',
+    'お一人様料金、一般様料金(当日会員入会可能)につきましては、店舗までお問い合わせ下さいませ',
+    // どの料金のことか決められない文は "?" の側に倒す
+    '・表記おひとり料金は会員料金です・学生/一般は上記と異なります',
+  ]) assert.equal(rule(note), 'unknown', note);
+  for (const note of [
+    // ひとりカラオケの料金だけを言う文（文の頭が「上記・表記…会員」でない）
+    '「ひとりカラオケ」料金の表示価格は会員料金です',
+    '一般の方のひとりカラオケ料金は店舗までお問い合わせください',
+    '上記料金は税込表示となります',
+    '■小学生は会員、一般料金より室料半額',
+  ]) assert.equal(rule(note), 'all', note);
+  // v2 の判定（学割は会員料金）が先
+  assert.equal(rule('※学割料金は会員料金です※上記料金は会員価格です'), 'member');
+});
+
+test('実データ FIXCONV-01: 「上記料金は会員価格」などの店（be-0701・be-0931・be-0994・be-1010・be-1416・be-0823）は学生の列が "?" で、学生の金額を出さない。一般の列は公式の表に一般の行がある店だけ', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {
+  const shops = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8')).shops;
+  const ids = ['be-0701', 'be-0931', 'be-0994', 'be-1010', 'be-1416', 'be-0823'].filter((id) => shops[id]);
+  assert.ok(ids.length >= 4, '元データに対象の店が少なすぎる');
+  for (const id of ids) {
+    assert.equal(V.studentRule(shops[id]), 'unknown', id);
+    const r = V.convertShop(id, shops[id], { today: TODAY, precedence: PREC });
+    if (r.status !== 'priced') continue;
+    // be-0823 は「※上記は会員料金となります」とありながら一般の行もある。一般の行のある店はそのまま（一般の行の金額を出す）
+    const hasGeneralRow = (shops[id].sections ?? []).some((section) => (section.rows ?? []).some((line) => /^一般/.test(Current.norm(line[0] ?? ''))));
+    for (const table of r.tables) {
+      if (table === '?') continue;
+      if (!hasGeneralRow) assert.ok(!table.customers.includes('一般'), `${id} に一般の列`);
+      for (const plan of table.plans) {
+        const column = (plan.customers ?? table.customers).indexOf('学生');
+        if (column < 0) continue;
+        for (const line of plan.rows) assert.ok(line.prices[column] === null || line.prices[column] === '?', `${id} ${plan.name} ${line.label} 学生 ${line.prices[column]}`);
+      }
+    }
+  }
+  // ひとりカラオケだけを言う店は今までどおり（be-0408: 「ひとりカラオケ」料金の表示価格は会員料金）
+  if (shops['be-0408']) assert.equal(V.studentRule(shops['be-0408']), 'all');
+});
+
 test('切り替えの口: datedTables false（DATED_TABLES を切ったとき）は日付つきの表を使わず、その日付は期間 "?"（770a8c6 より前の動き）', () => {
   assert.equal(V.DATED_TABLES, true);
   const off = (id, shop = DATED[id]) => V.convertShop(id, shop, { today: TODAY, precedence: PREC, datedTables: false });
@@ -1076,7 +1124,7 @@ test('実データ: checked_at を 1・3・7・30・200 日進めても、日付
 
 // ---- content_at（料金の内容が最後に変わった日時）で日付つきの表の年を決める ----
 // ページが変わらないまま checked_at だけ進んだ記録（content_at は元の取った日のまま）で、日付つきの表が翌年の同じ月日に当たらない
-function staleShiftProblems(source, shifts) {
+function staleShiftProblems(source, shifts, move = (shop, n) => ({ ...shop, content_at: shop.checked_at, checked_at: shop.checked_at + n * 86400 })) {
   const problems = [];
   let shops = 0;
   const parts = (row) => [row.schedule.regular, ...(row.schedule.solo ? [row.schedule.solo] : [])];
@@ -1092,7 +1140,7 @@ function staleShiftProblems(source, shifts) {
     if (!dated.size) continue;
     shops += 1;
     for (const n of shifts) {
-      const moved = { ...shop, content_at: shop.checked_at, checked_at: shop.checked_at + n * 86400 };
+      const moved = move(shop, n);
       const after = V.convertShop(id, moved, { today: TODAY, precedence: PREC });
       if (after.status !== 'priced') continue; // 店ごと不明
       for (const p of after.schedule.regular.periods) {
@@ -1154,4 +1202,76 @@ test('content_at: 内容の変わった記録（content_at が取った日と同
   const row = V.convertShop('be-1071', { ...shop, checked_at: later, content_at: later }, { today: TODAY, precedence: PREC });
   assert.equal(row.status, 'priced');
   assert.ok(row.schedule.regular.periods.some((p) => p.label === DATED_PERIOD && p.table !== '?' && p.from >= '2027-11-01'));
+});
+
+// ---- dated_since（表ごとの、その見出しと日付を最初に見た日時。IMUTATE2-03） ----
+// ほかの表・金額・お知らせが変わって content_at が進んでも、同じ見出しと日付の表は最初に見た日を基準にする
+const keepDatedSince = (shop, n) => {
+  const later = shop.checked_at + n * 86400;
+  const since = Object.fromEntries((shop.sections ?? []).filter(V.isDatedSlotSection).map((section) => [V.datedSectionKey(section), shop.checked_at]));
+  return { ...shop, checked_at: later, content_at: later, dated_since: since };
+};
+const changedElsewhere = (shop, n) => ({ ...shop, checked_at: shop.checked_at + n * 86400, content_at: shop.checked_at + n * 86400 });
+
+test('dated_since: ほかの表が変わって content_at が進んでも、同じ見出しと日付の表は翌年の日に当たらない（見本）', () => {
+  const { shops, problems } = staleShiftProblems({ ...DATED, ...R4 }, [200, 330, 370], keepDatedSince);
+  assert.ok(shops >= 4, `日付つきの表を読む見本の店 ${shops}`);
+  assert.deepEqual(problems, []);
+  // dated_since が無いと（content_at だけ）翌年の日に当たる店がある（この試験が効いていることの確かめ）
+  assert.ok(staleShiftProblems({ ...DATED, ...R4 }, [330, 370], changedElsewhere).problems.length > 0);
+});
+
+test('実データ: ほかの表が変わって content_at が進んでも、dated_since のある日付つきの表は翌年の日に当たらない', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {
+  const source = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8'));
+  const bigecho = Object.fromEntries(Object.entries(source.shops).filter(([id]) => id.startsWith('be-')));
+  const { shops, problems } = staleShiftProblems(bigecho, [200, 330, 370], keepDatedSince);
+  assert.ok(shops >= 40, `日付つきの表を読む店 ${shops}`);
+  assert.deepEqual(problems, []);
+});
+
+test('dated_since: 取った日と同じ値は今までどおり。おかしい値・ほかの表の鍵・checked_at の無い記録は使わない（content_at に戻る）', () => {
+  let compared = 0;
+  for (const [id, shop] of Object.entries({ ...DATED, ...R4 })) {
+    if (!Number.isInteger(shop.checked_at)) continue;
+    const keys = (shop.sections ?? []).filter(V.isDatedSlotSection).map(V.datedSectionKey);
+    if (!keys.length) continue;
+    const plain = JSON.stringify(V.convertShop(id, shop, { today: TODAY, precedence: PREC }));
+    const same = (since, label, extra = {}) => assert.equal(JSON.stringify(V.convertShop(id, { ...shop, dated_since: since, ...extra }, { today: TODAY, precedence: PREC })), plain, `${id} ${label}`);
+    const all = (value) => Object.fromEntries(keys.map((key) => [key, value]));
+    same(all(shop.checked_at), '取った日と同じ');
+    same(all(shop.checked_at + 86400 * 3), '取った日より後（使わない）');
+    same(all(String(shop.checked_at - 86400 * 400)), '文字列（使わない）');
+    same(all(0), '0（使わない）');
+    same({ '0000000000000000': shop.checked_at - 86400 * 400 }, 'ほかの表の鍵（使わない）');
+    same([shop.checked_at - 86400 * 400], '配列（使わない）');
+    const noChecked = { ...shop, checked_at: undefined };
+    assert.equal(JSON.stringify(V.convertShop(id, { ...noChecked, dated_since: all(shop.checked_at - 86400 * 400) }, { today: TODAY, precedence: PREC })),
+      JSON.stringify(V.convertShop(id, noChecked, { today: TODAY, precedence: PREC })), `${id} checked_at が無い（使わない）`);
+    compared += 1;
+  }
+  assert.ok(compared >= 4);
+});
+
+test('dated_since の鍵: update_chain_prices.py の section_key と同じ値（tests/test_update_chain_prices.py も同じ値を確かめる）', () => {
+  assert.equal(V.datedSectionKey({ heading: '30分料金(税込)(11/27~12/3)', time: 'OPEN~18:00', title: null, header: ['', '月～金', '土・日・祝'] }), 'd9143a647482759f');
+  assert.equal(V.datedSectionKey({}), 'f242219eee46f18e');
+  // 文字列でない値は null と同じ
+  assert.equal(V.datedSectionKey({ heading: 3, header: 'x' }), V.datedSectionKey({}));
+});
+
+test('実データ: 取得が dated_since を付ける表（update_chain_prices.py の DATED_HINT）は、変換が日付つきの表と読むものを全部含む', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {
+  const py = readFileSync(join(ROOT, 'scripts', 'update_chain_prices.py'), 'utf8');
+  const hint = new RegExp(/^DATED_HINT = re\.compile\(r"(.+)"\)$/m.exec(py)[1]);
+  const source = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8'));
+  let dated = 0;
+  for (const [id, shop] of Object.entries(source.shops)) {
+    if (!id.startsWith('be-')) continue;
+    for (const section of shop.sections ?? []) {
+      if (!V.isDatedSlotSection(section)) continue;
+      dated += 1;
+      const texts = [section.time, section.title, section.heading, ...(Array.isArray(section.header) ? section.header.slice(1) : [])];
+      assert.ok(texts.some((text) => typeof text === 'string' && hint.test(text.normalize('NFKC'))), `${id} ${section.heading} ${section.time}`);
+    }
+  }
+  assert.ok(dated >= 40, `日付つきの表 ${dated}`);
 });

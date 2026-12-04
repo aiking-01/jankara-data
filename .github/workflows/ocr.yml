@@ -191,6 +191,8 @@ jobs:
     outputs:
       v3: ${{ steps.push.outputs.v3 }}
       v3_reasons: ${{ steps.push.outputs.v3_reasons }}
+      v3_alerts: ${{ steps.push.outputs.v3_alerts }}
+      v3_alert_lines: ${{ steps.push.outputs.v3_alert_lines }}
     steps:
       - uses: actions/checkout@v4
 
@@ -306,8 +308,10 @@ jobs:
       # v3 の知らせは、v2 とは別の題の issue に書く（v2 の失敗が毎日の v3 の知らせに埋もれないように。AUTO-03）。
       # partial（公開はした。知らせることがある）・failed（公開できず、前回の v3 が配られ続ける）・skipped（v2 を公開できず
       # v3 の段に進まなかった）はこの issue に書き、実行は失敗にしない（v3 を読むアプリはまだ配っていない。failed は
-      # ::error:: の注記を出す）。結果と理由（v3_reasons）が前回の書き込みと同じ間は書き足さない。ok の回に閉じる。
-      # 結果が空（publish が動かなかった・途中で止まった）回は v3 の issue に触れない（v2 の issue が知らせる）
+      # ::error:: の注記を出す）。ok の回に閉じる。結果が空（publish が動かなかった・途中で止まった）回は触れない。
+      # 書き足すのは、前回書いた印に比べて「結果が変わった」「理由の分類が増えた」「知らせの鍵（v3_alerts。検査と
+      # publish_v3 の ::error:: の文から数字を除いたものの鍵）が増えた」か、前回書いてから 7 日たったときだけ（FIXWF-01）。
+      # 知らせが消えただけの回は書かない。本文には、新しく出た ::error:: の文（数字つき。最大 10 行）を載せる
       - name: Report v3 notices
         id: v3notice
         if: always()
@@ -317,10 +321,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           V3_RESULT: ${{ needs.publish.outputs.v3 }}
           V3_REASONS: ${{ needs.publish.outputs.v3_reasons }}
+          V3_ALERTS: ${{ needs.publish.outputs.v3_alerts }}
+          V3_ALERT_LINES: ${{ needs.publish.outputs.v3_alert_lines }}
         run: |
           set -euo pipefail
           title='[Data CI] v3 notice (OCR)'
           run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          today="$(date -u +%F)"
           case "${V3_RESULT:-}" in
             ok) note='' ;;
             '') echo "v3 の結果がありません（publish が動かなかったか、途中で止まりました）。v3 の issue には触れません"
@@ -340,19 +347,58 @@ jobs:
           fi
           if [[ "$V3_RESULT" == partial ]]; then level=warning; else level=error; fi
           echo "::${level}::v3=${V3_RESULT}（理由: ${V3_REASONS:-なし}）。issue「${title}」に書きます（この実行は v3 の知らせでは失敗にしません）"
-          # 前回と同じ結果と理由なら書き足さない（本文の最後の行の印で比べる。人のコメントは印が無いので数えない）
-          marker="<!-- v3-notice: ${V3_RESULT} / ${V3_REASONS:-} -->"
-          if [[ -n "$current" ]]; then
+          # 「鍵<TAB>元の文」の行（push_data.sh が base64 にして渡す）
+          table="$(printf '%s' "${V3_ALERT_LINES:-}" | base64 -d 2>/dev/null || true)"
+          alerts="${V3_ALERTS:-}"
+          count="$(printf '%s\n' "$table" | grep -c . || true)"
+          # 印: 結果・理由の分類・知らせの鍵・書いた日。前回の印は、印のある最後の書き込みから読む（人のコメントは数えない）
+          marker="<!-- v3-notice: result=${V3_RESULT}; reasons=${V3_REASONS:-}; alerts=${alerts}; at=${today}; -->"
+          why=()
+          new_keys=''
+          if [[ -z "$current" ]]; then
+            why+=('新しい知らせ')
+            new_keys="$alerts"
+          else
             last="$(gh issue view "$current" --json body,comments \
               --jq '[.body] + [.comments[].body] | map(select(contains("<!-- v3-notice:"))) | last // ""')"
             last="${last//$'\r'/}"
-            if grep -qxF -- "$marker" <<<"$last"; then
-              echo "前回と同じ結果と理由なので、issue #${current} には書き足しません"
-              exit 0
+            prev="$(printf '%s\n' "$last" | grep -o '<!-- v3-notice:.*-->' | tail -n 1 || true)"
+            field() { printf '%s\n' "$prev" | sed -n "s/.*[ ;]$1=\([^;]*\);.*/\1/p" | head -n 1; }
+            p_result="$(field result)"; p_reasons="$(field reasons)"; p_alerts="$(field alerts)"; p_at="$(field at)"
+            if [[ "$p_result" != "$V3_RESULT" ]]; then why+=("結果が変わりました（${p_result:-なし} → ${V3_RESULT}）"); fi
+            while IFS= read -r reason; do
+              if [[ -n "$reason" ]] && ! printf '%s\n' "$p_reasons" | sed 's/、/\n/g' | grep -qxF -- "$reason"; then
+                why+=("理由が増えました（${reason}）")
+              fi
+            done < <(printf '%s\n' "${V3_REASONS:-}" | sed 's/、/\n/g')
+            for key in $alerts; do
+              if [[ " $p_alerts " != *" $key "* ]]; then new_keys="${new_keys:+$new_keys }$key"; fi
+            done
+            if [[ -n "$new_keys" ]]; then why+=('前回に無い知らせが出ました'); fi
+            if [[ ${#why[@]} -eq 0 ]]; then
+              if [[ "$p_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && \
+                 (( ( $(date -u -d "$today" +%s) - $(date -u -d "$p_at" +%s) ) / 86400 >= 7 )); then
+                why+=("前回の書き込み（${p_at}）から 7 日たちました。同じ知らせが続いています")
+              else
+                echo "前回の印に無い知らせはありません（消えただけの知らせは書きません）。issue #${current} には書き足しません"
+                exit 0
+              fi
             fi
           fi
-          body="$(printf 'v3 の公開の知らせです（v2 の公開とは別の issue です）。\n\n実行ログ: %s\n\nv3=%s\n%s\nv3 の理由: %s\n\n%s\n' \
-            "$run_url" "$V3_RESULT" "$note" "${V3_REASONS:-なし}" "$marker")"
+          # 載せる文: 新しく出た知らせの元の文。無ければ（結果が変わった・7 日たった・鍵が全体の鍵）今の知らせ。最大 10 行
+          pick() {
+            printf '%s\n' "$table" | awk -F '\t' -v keys=" $1 " 'NF >= 2 && (keys == "  " || index(keys, " " $1 " ")) && n < 10 {
+              sub(/^[^\t]*\t/, ""); print; n++ }'
+          }
+          shown=''
+          if [[ -n "$new_keys" ]]; then shown="$(pick "$new_keys")"; label='新しく出た知らせ'; fi
+          if [[ -z "$shown" ]]; then shown="$(pick '')"; label='今の知らせ'; fi
+          # issue の印や Markdown を壊さない（コードの囲みの中に置き、<!-- と ``` を崩す）
+          shown="$(printf '%s\n' "$shown" | sed -e 's/<!--/<!- -/g' -e 's/-->/- ->/g' -e "s/\`\`\`/'''/g")"
+          reasons_text=''
+          for item in "${why[@]}"; do reasons_text="${reasons_text:+${reasons_text}／}${item}"; done
+          body="$(printf 'v3 の公開の知らせです（v2 の公開とは別の issue です）。\n\n実行ログ: %s\n\nv3=%s\n%s\nv3 の理由: %s\n書き足した理由: %s\n知らせの種類: %s\n\n%s（最大 10 行。数字はこの回の値）:\n```\n%s\n```\n\n%s\n' \
+            "$run_url" "$V3_RESULT" "$note" "${V3_REASONS:-なし}" "$reasons_text" "$count" "$label" "${shown:-（なし）}" "$marker")"
           if [[ -z "$current" ]]; then
             gh issue create --title "$title" --body "$body"
           else

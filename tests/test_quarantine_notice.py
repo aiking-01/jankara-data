@@ -1,11 +1,14 @@
-"""検査で外して隔離した店（source/quarantine.json）の扱いを確かめる（AUTO-02）。通信はしない。
+"""検査で外して隔離した店（source/quarantine.json）の扱いを確かめる（AUTO-02・FIXOPS-02/04/05/06/09・IREPLAY-01）。通信はしない。
 
-- 隔離した店も取得の日時（seen.json）を残し、3 日に 1 回の周期で取る（毎回「新しい店」として取らない）
-- 隔離の数といちばん古い隔離を毎回 1 行で出し、7 日を超えた店があれば ::error:: で知らせる（同じ店の組では週に 1 回まで）
+- 隔離した店も取得の日時（seen.json）を残し、各取得スクリプトの force を通しても 3 日に 1 回の周期で取る
+- 隔離の数・いちばん古い隔離・7 日を超えた店（毎週月曜 0 時の時点）を出す。v2 の失敗（::error::）にはしない
+- 配られた店と、店の一覧から消えた店は隔離から外す。知らせを覚えておく記録（notice）は書かない
 - 自動では受け入れない（壊れた取得を正しい変化として受け入れない）
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -87,67 +90,231 @@ class CrawlDateTests(unittest.TestCase):
         self.assertEqual(seen.load(state_file)["files"]["source/chain_prices.json"], {"be-1": NOW, "be-2": NOW})
 
 
-class NoticeTests(unittest.TestCase):
+class Stop(Exception):
+    """取る店を決めたところで、取得の前に止める"""
+
+
+class ForcedShopTests(unittest.TestCase):
+    """各取得スクリプトの実際の force を通して、隔離した店（元データに記録が無く、seen に日時がある店）が、取った翌日に
+    また選ばれないことを確かめる（FIXOPS-02。記録の無い店を force が「表の範囲・URL が違う店」として毎回取っていた）。
+    新しい店（seen にも無い店）と、記録の形や URL が変わった店は、今までどおり毎回取る。"""
+
     def setUp(self):
-        for cleanup in (v.QUARANTINE.clear, v.QUARANTINE_SINCE.clear, v.QUARANTINE_NOTICE.clear):
-            cleanup()
-            self.addCleanup(cleanup)
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("CRAWL_ALL", None)
 
-    def test_summary_shows_the_count_and_the_oldest_quarantine(self):
-        v.QUARANTINE.update({"chain_prices": {"be-1": table(9), "be-2": table(9)}, "prices": {"251": {}}})
-        v.QUARANTINE_SINCE.update({"chain_prices": {"be-1": NOW - 2 * DAY, "be-2": NOW - DAY}, "prices": {"251": NOW - DAY}})
-        summary, alert = v.quarantine_status(NOW, remember=True)
-        self.assertEqual(summary, "隔離（検査で外して配っていない店）: chain_prices 2 店・prices 1 店。"
-                                  "いちばん古い隔離の起点は 2026-12-05（chain_prices/be-1）")
-        self.assertIsNone(alert)
-        v.QUARANTINE.clear()
-        self.assertEqual(v.quarantine_status(NOW, remember=True), ("隔離（検査で外して配っていない店）: 0 店", None))
+    def plan(self, source: str, ids: dict, run) -> list:
+        """ids: 役目 → ID。q は昨日取って隔離した店、s は記録の形（URL）が変わった店、new は新しい店、a〜d は普通の店"""
+        files = {ids["q"]: NOW - DAY, ids["s"]: NOW - 2 * 3600}
+        files.update({ids[name]: NOW - (2 + index) * DAY for index, name in enumerate("dcba")})  # a がいちばん古い
+        state = {"schema_version": 1, "files": {source: files}, "tried": {}, "lists": {}}
+        chosen = []
+        real = crawl_plan.due
 
-    def test_long_quarantine_is_an_error_once_a_week_or_when_more_shops_join(self):
-        v.QUARANTINE.update({"chain_prices": {"be-1": table(9), "be-2": table(9)}})
-        v.QUARANTINE_SINCE.update({"chain_prices": {"be-1": NOW - 8 * DAY, "be-2": NOW - 3 * DAY}})
-        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "41"}):
-            _, alert = v.quarantine_status(NOW, remember=True)
-        self.assertIn("隔離して 7 日を超えた店が 1 店あります（chain_prices/be-1）", alert)
-        self.assertEqual(v.QUARANTINE_NOTICE, {"at": NOW, "keys": ["chain_prices/be-1"], "run": "41"})
-        # 翌日は同じ店の組なので鳴らさない
-        self.assertIsNone(v.quarantine_status(NOW + DAY, remember=True)[1])
-        # 3 日後に be-2 も 7 日を超えたら、店が増えたので知らせる
-        _, alert = v.quarantine_status(NOW + 4 * DAY, remember=True)
-        self.assertIn("2 店あります（chain_prices/be-1, chain_prices/be-2）", alert)
-        self.assertIsNone(v.quarantine_status(NOW + 5 * DAY, remember=True)[1])
-        # 同じ組のままでも 7 日たてばもう一度知らせる
-        self.assertIsNotNone(v.quarantine_status(NOW + 11 * DAY, remember=True)[1])
+        def due(shops, record, src, now, *, force=lambda key: False, **_):
+            self.assertEqual(src, source)
+            chosen.extend(real(shops, record, src, now, force=force, state=state))
+            raise Stop
 
-    def test_without_remember_the_notice_is_not_recorded(self):
-        v.QUARANTINE.update({"chain_prices": {"be-1": table(9)}})
-        v.QUARANTINE_SINCE.update({"chain_prices": {"be-1": NOW - 8 * DAY}})
-        self.assertIsNotNone(v.quarantine_status(NOW, remember=False)[1])
-        self.assertEqual(v.QUARANTINE_NOTICE, {})
+        with mock.patch.object(crawl_plan, "due", side_effect=due), self.assertRaises(Stop):
+            run()
+        return chosen
+
+    def expect(self, chosen: list, ids: dict) -> None:
+        # 割り当ては 7 店の 3 分の 1 で 3 店。new と s で 2 店、残りの 1 店はいちばん古い a。隔離した q は 3 日たつまで取らない
+        self.assertEqual(sorted(chosen), sorted([ids["new"], ids["s"], ids["a"]]))
+        self.assertNotIn(ids["q"], chosen)
+
+    def test_bigecho(self):
+        import update_chain_prices as prices
+
+        ids = {name: f"be-{name}" for name in ("new", "q", "s", "a", "b", "c", "d")}
+        records = {ids[name]: {"scope": prices.SCOPE, "sections": []} for name in "abcd"}
+        records[ids["s"]] = {"scope": "old", "sections": []}
+        with mock.patch.object(prices, "load_previous", return_value=records), \
+                mock.patch.object(prices, "shop_ids", return_value=list(ids.values())):
+            chosen = self.plan("source/chain_prices.json", ids, lambda: prices.update(log=lambda *_: None))
+        self.expect(chosen, ids)
+
+    def test_joysound(self):
+        import update_joysound_prices as prices
+
+        ids = {name: f"js-{name}" for name in ("new", "q", "s", "a", "b", "c", "d")}
+        url = {key: f"https://shop.joysound.com/shop/{key}/" for key in ids.values()}
+        records = {ids[name]: {"scope": prices.SCOPE, "page": url[ids[name]], "status": "priced"} for name in "abcd"}
+        records[ids["s"]] = {"scope": prices.SCOPE, "page": "https://shop.joysound.com/shop/moved/", "status": "priced"}
+        listing = {"shops": [{"id": key, "chain": "JOYSOUND", "url": url[key]} for key in ids.values()]}
+
+        def load_json(path, default):
+            return listing if Path(path).name == "chains.json" else {"updated_at": 1, "shops": records}
+
+        with mock.patch.object(prices, "load_json", side_effect=load_json):
+            chosen = self.plan("source/joysound_prices.json", ids,
+                               lambda: prices.update(log=lambda *_: None, fetcher=object(), now=NOW))
+        self.expect(chosen, ids)
+
+    def test_utahiro(self):
+        import update_utahiro_prices as prices
+
+        ids = {name: f"uh-{name}" for name in ("new", "q", "s", "a", "b", "c", "d")}
+        url = {key: f"https://utahiroba.jp/shops/{key}/" for key in ids.values()}
+        records = {ids[name]: {"page": url[ids[name]]} for name in "abcd"}
+        records[ids["s"]] = {"page": "https://utahiroba.jp/shops/moved/"}
+        listed = {key: {"id": key, "chain": prices.CHAIN, "url": url[key]} for key in ids.values()}
+        with mock.patch.object(prices, "load", return_value={"updated_at": 1, "shops": records}), \
+                mock.patch.object(prices.update_chains, "load_previous", return_value=listed):
+            chosen = self.plan(prices.SEEN_SOURCE, ids,
+                               lambda: prices.update(log=lambda *_: None, now=NOW, fetcher=object()))
+        self.expect(chosen, ids)
+
+
+def since_days(week: int, days: float) -> int:
+    return int(week - days * DAY)
+
+
+class OverviewTests(unittest.TestCase):
+    """隔離の状態（seen.quarantine_overview）。validate_data.py の 1 行と monitor_freshness.py の出力が同じものを使う"""
+
+    def test_week_starts_on_monday_midnight_in_japan(self):
+        from datetime import datetime, timedelta, timezone
+
+        week = seen.week_start(NOW)  # NOW は 2026-12-07（月）08:33（日本時間）
+        start = datetime.fromtimestamp(week, timezone(timedelta(hours=9)))
+        self.assertEqual((start.weekday(), start.hour, start.minute), (0, 0, 0))
+        self.assertEqual(start.date().isoformat(), "2026-12-07")
+        self.assertEqual(seen.week_start(week), week)
+        self.assertEqual(seen.week_start(week - 1), week - 7 * DAY)
+
+    def test_counts_oldest_and_shops_past_seven_days_at_the_start_of_the_week(self):
+        week = seen.week_start(NOW)
+        sources = {"chain_prices": {"be-1": table(9), "be-2": table(9), "be-3": table(9)}, "prices": {"251": {}}}
+        since = {"chain_prices": {"be-1": since_days(week, 9), "be-2": since_days(week, 7),
+                                  "be-3": since_days(week, 6.9)},
+                 "prices": {"251": since_days(week, 1)}}
+        overview = seen.quarantine_overview(sources, since, NOW)
+        self.assertEqual(overview["count"], 4)
+        self.assertEqual(overview["counts"], {"chain_prices": 3, "prices": 1})
+        self.assertEqual(overview["oldest"][:2], ("chain_prices", "be-1"))
+        # be-3 は今（月曜の朝）には 7 日を超えているが、週の初め（月曜 0 時）には超えていないので、来週に数える
+        self.assertEqual(overview["overdue"], ["chain_prices/be-1", "chain_prices/be-2"])
+        self.assertRegex(overview["key"], r"^[0-9a-f]{12}$")
+        summary = seen.quarantine_summary(overview)
+        self.assertTrue(summary.startswith("隔離（検査で外して配っていない店）: chain_prices 3 店・prices 1 店。"
+                                           "いちばん古い隔離の起点は "), summary)
+        self.assertIn("7 日を超えた店: 2 店", summary)
+        note = seen.quarantine_note(overview)
+        self.assertIn("隔離して 7 日を超えた店が 2 店あります（chain_prices/be-1, chain_prices/be-2）", note)
+        self.assertNotIn("\n", note)
+
+    def test_nothing_quarantined(self):
+        overview = seen.quarantine_overview({}, {}, NOW)
+        self.assertEqual((overview["count"], overview["overdue"], overview["key"], overview["oldest"]), (0, [], "", None))
+        self.assertEqual(seen.quarantine_summary(overview), "隔離（検査で外して配っていない店）: 0 店")
+
+    def test_shops_crossing_seven_days_on_different_days_change_the_set_once_a_week(self):
+        # IREPLAY-01: 起点が店ごとにずれている（since の無い古い隔離を最後に検査を通った日で埋めた本番の 12-04 の状態）と、
+        # 7 日を超えた店が毎日 1 店ずつ増え、毎日知らせていた。週の初めの時点で数えるので、組が変わるのは週に 1 回まで
+        week = seen.week_start(NOW)
+        sources = {"chain_prices": {f"be-{day}": table(9) for day in range(2, 13)}}
+        since = {"chain_prices": {f"be-{day}": since_days(week, day) for day in range(2, 13)}}
+        samples = []
+        for hour in range(0, 21 * 24, 6):
+            now = week + 4 * 3600 + hour * 3600
+            samples.append((seen.week_start(now), seen.quarantine_overview(sources, since, now)["key"]))
+        changes = [(before, after) for before, after in zip(samples, samples[1:]) if before[1] != after[1]]
+        # 1 週目は 7〜12 日前の店、2 週目からは全部（3 週目も同じ組）。組が変わるのは 2 週目の初めの 1 回だけ
+        self.assertEqual(len(changes), 1, changes)
+        self.assertNotEqual(changes[0][0][0], changes[0][1][0])  # 週の境でだけ変わる
+        # 今で数えると、同じ 3 週の間に組が 5 回変わっていた（毎日 1 店ずつ 7 日を超える）
+        daily = [sorted(key for key, start in since["chain_prices"].items() if now - start >= 7 * DAY)
+                 for now in (week + 4 * 3600 + hour * 3600 for hour in range(0, 21 * 24, 6))]
+        self.assertEqual(sum(1 for before, after in zip(daily, daily[1:]) if before != after), 5)
 
     def test_old_quarantine_without_since_counts_from_its_last_good_check(self):
-        # since を残し始める前の隔離（本番の 15 店）は、最後に検査を通った記録の確認日時から数える
-        v.QUARANTINE.update({"chain_prices": {"be-1": table(9)}})
-        _, alert = v.quarantine_status(NOW, remember=False)
-        self.assertIn("chain_prices/be-1", alert)
+        sources = {"chain_prices": {"be-1": table(9)}}  # table の checked_at は NOW の 10 日前
+        overview = seen.quarantine_overview(sources, {}, NOW)
+        self.assertEqual(overview["oldest"], ("chain_prices", "be-1", NOW - 10 * DAY))
+        self.assertEqual(overview["overdue"], ["chain_prices/be-1"])
 
-    def test_file_keeps_since_and_notice_and_reads_them_back(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            write(root / "source" / "chain_prices.json", {"updated_at": 1, "shops": {"be-1": table(1)}})
-            v.QUARANTINE.update({"chain_prices": {"be-1": table(9), "be-2": table(9)}})
-            v.QUARANTINE_SINCE.update({"chain_prices": {"be-1": NOW - DAY}})
-            v.QUARANTINE_NOTICE.update({"at": NOW, "keys": ["chain_prices/be-2"]})
-            with mock.patch.object(v, "ROOT", root):
-                v.save_quarantine(NOW)
-                saved = json.loads((root / v.QUARANTINE_FILE).read_text(encoding="utf-8"))
-                v.load_quarantine()
+
+class SaveTests(unittest.TestCase):
+    """quarantine.json: 配られた店・店の一覧から消えた（閉店した）店を外し、知らせの記録（notice）は書かない"""
+
+    def setUp(self):
+        for cleanup in (v.QUARANTINE.clear, v.QUARANTINE_SINCE.clear, v.REVERTED.clear, v.REPAIRED.clear,
+                        v.ISSUE_SOURCES.clear):
+            cleanup()
+            self.addCleanup(cleanup)
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = root = Path(self.directory.name)
+        write(root / "chains.json", {"schema_version": 1, "updated_at": 1,
+                                     "shops": [{"id": key, "chain": "ビッグエコー"} for key in ("be-1", "be-2", "be-3")]})
+        write(root / "source" / "chain_prices.json", {"updated_at": 1, "shops": {"be-1": table(1)}})
+        write(root / "source" / "prices.json", {"updated_at": 1, "shops": []})
+        patcher = mock.patch.object(v, "ROOT", root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def saved(self) -> dict:
+        return json.loads((self.root / v.QUARANTINE_FILE).read_text(encoding="utf-8"))
+
+    def test_file_keeps_since_drops_the_old_notice_and_reads_back(self):
+        write(self.root / v.QUARANTINE_FILE, {
+            "schema_version": 1, "sources": {"chain_prices": {"be-1": table(9), "be-2": table(9)}},
+            "since": {"chain_prices": {"be-1": NOW - DAY}},
+            "notice": {"at": NOW, "keys": ["chain_prices/be-2"], "run": "41"}})
+        v.load_quarantine()
+        v.save_quarantine(NOW)
+        saved = self.saved()
         # 配られた be-1 は隔離から外れ、since も消える。be-2 の since は最後に検査を通った記録の確認日時で埋める
         self.assertEqual(list(saved["sources"]["chain_prices"]), ["be-2"])
         self.assertEqual(saved["since"], {"chain_prices": {"be-2": NOW - 10 * DAY}})
-        self.assertEqual(saved["notice"], {"at": NOW, "keys": ["chain_prices/be-2"]})
+        # 知らせを覚えておく記録は書かない（refresh と OCR が別々に書いて git rebase がぶつかった。FIXOPS-05・FIXOPS-08）
+        self.assertNotIn("notice", saved)
+        v.load_quarantine()
         self.assertEqual(v.QUARANTINE_SINCE, {"chain_prices": {"be-2": NOW - 10 * DAY}})
-        self.assertEqual(v.QUARANTINE_NOTICE, {"at": NOW, "keys": ["chain_prices/be-2"]})
+
+    def test_shops_gone_from_the_list_leave_the_quarantine(self):
+        # FIXOPS-09: 閉店して chains.json から消えた be-9 は取りに行かないので、外さないと知らせが続く。
+        # ジャンカラ（prices）の番号は chains.json に無いので、一覧では外さない
+        v.QUARANTINE.update({"chain_prices": {"be-2": table(9), "be-9": table(9)}, "prices": {"251": table(9)}})
+        removed = v.prune_quarantine()
+        self.assertEqual(removed, ["chain_prices/be-9"])
+        self.assertEqual(v.QUARANTINE, {"chain_prices": {"be-2": table(9)}, "prices": {"251": table(9)}})
+
+    def test_an_empty_or_unreadable_list_removes_nothing(self):
+        v.QUARANTINE.update({"chain_prices": {"be-9": table(9)}})
+        write(self.root / "chains.json", {"schema_version": 1, "updated_at": 1, "shops": []})
+        self.assertEqual(v.prune_quarantine(), [])
+        (self.root / "chains.json").write_text("{", encoding="utf-8")
+        self.assertEqual(v.prune_quarantine(), [])
+        self.assertEqual(v.QUARANTINE, {"chain_prices": {"be-9": table(9)}})
+
+    def run_main(self) -> list[str]:
+        output = io.StringIO()
+        with mock.patch.object(v, "run_validation", return_value=([], [])), \
+                mock.patch.object(v, "record_list_acceptance"), \
+                mock.patch.object(v, "_now", return_value=NOW), \
+                mock.patch.object(sys, "argv", ["validate_data.py", "--stage", "sources", "--repair"]), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(v.main(), 0)
+        return output.getvalue().splitlines()
+
+    def test_main_counts_after_removing_delivered_and_closed_shops_and_does_not_raise_an_error(self):
+        # FIXOPS-04: 今回配られるようになった be-1 と、閉店した be-9 を、7 日を超えた店に数えない
+        write(self.root / v.QUARANTINE_FILE, {
+            "schema_version": 1, "sources": {"chain_prices": {"be-1": table(9), "be-2": table(9), "be-9": table(9)}},
+            "since": {"chain_prices": {"be-1": NOW - 30 * DAY, "be-2": NOW - DAY, "be-9": NOW - 30 * DAY}}})
+        lines = self.run_main()
+        self.assertIn("[data-check] 店の一覧から消えた店を隔離から外しました: chain_prices/be-9", lines)
+        self.assertTrue(any(line.startswith("[data-check] 隔離（検査で外して配っていない店）: chain_prices 1 店。")
+                            and "7 日を超えた店: 0 店" in line for line in lines), lines)
+        # 隔離の知らせは v2 の失敗と混ぜない（::error:: にしない。monitor_freshness.py が出力に出す。FIXOPS-06）
+        self.assertFalse([line for line in lines if line.startswith("::error::")], lines)
+        self.assertEqual(self.saved()["since"], {"chain_prices": {"be-2": NOW - DAY}})
 
 
 if __name__ == "__main__":

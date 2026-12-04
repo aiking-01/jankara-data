@@ -13,7 +13,7 @@ import { commonLooks, convertManeki, EXTRACT_VERSION, manekiConverter } from '..
 import { addDays, dayNumber, fromDayNumber, jstDate, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import {
   calendarNoteTouches, classifyOldNote, convertManekiV3, convertShop, laterCloseOnly, looksAsRead, noticeSpans, oldNoteSentences, pricedOn, readCalendarText,
-  readDateOf,
+  readDateOf, splitDateIn,
   readCalendarTokens, readPatternTable,
 } from '../scripts/v3/maneki.mjs';
 
@@ -377,22 +377,66 @@ test('IMUTATE-02: 字間の空いた日付の告知は、読んだ日をずら�
   }
 });
 
-test('IMUTATE-02: noticeSpans は、つなぐと月・日になる字間の空いた数字（「1 2月」「1月1 0日」「1月1 1 日」）を splitDate に返す', () => {
-  const today = dayNumber('2026-12-02');
-  for (const text of ['1 2月1 日～1 2月3日は特別料金です', '1月1 0日は特別料金です', '1月1 1 日・12日は休業します', '1 2月1日は特別料金です']) {
-    const { splitDate } = noticeSpans([{ text, reference: null }], today);
-    assert.ok(splitDate, text);
+// 期待を変えた（IMUTATE2-01・IMUTATE2-04）: noticeSpans の splitDate は呼び出し側で使われていなかったので消し、
+// 割れの判定（splitDateIn。店を止めるのは splitDateNotice）を直接確かめる。「M/D」の形の割れも止めるようにしたので、
+// 前は止めないとしていた「通常1 1/17」は割れとして当たる（カレンダーの告知は splitDateNotice が見ないので、枠の語で店は止まらない。下の実データの試験）
+test('IMUTATE-02・IMUTATE2-01: splitDateIn は、つなぐと月・日になる字間の空いた数字（「1 2月」「1月1 0日」「2/1 5」「1 2/15」）を返す', () => {
+  for (const text of ['1 2月1 日～1 2月3日は特別料金です', '1月1 0日は特別料金です', '1月1 1 日・12日は休業します', '1 2月1日は特別料金です',
+    '2/1 5~混雑緩和のため', '1 2/15~特別料金です', '12/2 5は休業します', '1 2/2 5は休業します', '2026/1 2/25は休業します', '2026/12/2 5は休業します',
+    '2026.12.3 1は休業します', '12/ 2 5は休業します', '通常1 1/17 1/18']) {
+    assert.ok(splitDateIn(text), text);
   }
   // つないでも月・日にならない並び（前の数は別の欄の数）は、今までどおり後ろの日付を読む
-  let found = noticeSpans([{ text: '特別2 1月3日は特別料金です', reference: null }], today);
-  assert.equal(found.splitDate, null);
-  assert.deepEqual(found.spans.map((span) => [fromDayNumber(span.start), fromDayNumber(span.end)]), [['2027-01-03', '2027-01-03']]);
-  // 料金表の数字の並び（「5 5月~金」= 55 と 月~金）・時刻（「1 0:00」）・字間の無い日付は止めない
-  for (const text of ['未実施 18:00 翌7:00 5 5月~金・祝前 土・日・祝', '1 0:00から営業 12月24日は特別料金', '12月24日・25日は特別料金です']) {
-    assert.equal(noticeSpans([{ text, reference: null }], today).splitDate, null, text);
+  const today = dayNumber('2026-12-02');
+  assert.equal(splitDateIn('特別2 1月3日は特別料金です'), null);
+  assert.deepEqual(noticeSpans([{ text: '特別2 1月3日は特別料金です', reference: null }], today).spans
+    .map((span) => [fromDayNumber(span.start), fromDayNumber(span.end)]), [['2027-01-03', '2027-01-03']]);
+  // 料金表の数字の並び（「5 5月~金」= 55 と 月~金）・時刻（「1 0:00」）・字間の無い日付・空白で並べた日付の列（「1/3 1/4」）・
+  // つないでも月・日にならない割れ（「2/4 5」= 45 日、「1 5/3」= 15 月）は止めない
+  for (const text of ['未実施 18:00 翌7:00 5 5月~金・祝前 土・日・祝', '1 0:00から営業 12月24日は特別料金', '12月24日・25日は特別料金です',
+    '1/1 1/2 1/3 1/4 1/5 1/6 1/7', '12/31 1/1 1/2は休業', '2/4 5~特別料金', '1 5/3~特別料金', '室料 3 0分 1 00円']) {
+    assert.equal(splitDateIn(text), null, text);
   }
-  // 月/日 の形（カレンダーの「通常1 1/17」= 枠の語と日付）は、字間の割れと区別できないが、今のデータでは枠の語なので止めない
-  assert.equal(noticeSpans([{ text: '通常1 1/17 1/18', reference: null }], today).splitDate, null);
+});
+
+test('IMUTATE2-01: 「M/D」の形の字間の割れ（石橋店の news「2/15~」を「2/1 5~」「1 2/15~」に変えた形）は、店を notice_unclear にする', () => {
+  const ISHIBASHI = 'mn-ishibashi-store';
+  // 割れていない元の文: 2/15 からの "?"（ZEROカラの保証時間の変更は読み分けない）。2/1〜2/14 は通常の表
+  const base = convert(ISHIBASHI);
+  assertValid(base);
+  assert.equal(base.status, 'priced');
+  assert.equal(periodOn(base, '2027-02-15')?.table, '?');
+  assert.equal(Number.isInteger(tableOn(base, '2027-02-01')), false, '2/1 は通常の表（base）');
+  for (const split of ['2/1 5~', '1 2/15~', '2/ 1 5~']) {
+    const shop = shopOf(ISHIBASHI);
+    shop.news[0].text = shop.news[0].text.replace('2/15~', split);
+    const row = convert(ISHIBASHI, shop);
+    assertValid(row);
+    // 前は「2/1」の 1 日だけを "?" にして、2/15 以降に通常の金額を確定で出していた
+    assert.deepEqual([row.status, row.reason], ['unknown', 'notice_unclear'], `${split} ${row.detail ?? ''}`);
+    assert.match(row.detail, /^notice-date-gap /, split);
+  }
+  // カレンダーの店（御殿場店）でも、カレンダーでない告知の割れは止める
+  const gotemba = shopOf(GOTEMBA);
+  gotemba.news = [...gotemba.news, { date: '2026-11-25', text: '1 2/24は休業します' }];
+  const row = convert(GOTEMBA, gotemba);
+  assertValid(row);
+  assert.deepEqual([row.status, row.reason], ['unknown', 'notice_unclear'], row.detail ?? '');
+  assert.match(row.detail, /^notice-date-gap /);
+});
+
+test('IMUTATE2-01: 実データでは、カレンダーの枠の語（「通常1 1/17」）の店は notice-date-gap にならない', { skip: !haveReal && '実データが無い' }, () => {
+  const source = JSON.parse(readFileSync(SOURCE, 'utf8'));
+  const today = jstDate(Math.floor(Date.now() / 1000));
+  let framed = 0;
+  for (const [id, shop] of Object.entries(source.shops)) {
+    const calendar = (shop.notices ?? []).filter((notice) => notice?.text?.includes('特別料金表カレンダー'));
+    if (!calendar.some((notice) => splitDateIn(notice.text))) continue;
+    framed += 1;
+    const row = convertShop(id, shop, { today, looks: looksAsRead(source.shops, { updatedAt: source.updated_at, today }) });
+    assert.doesNotMatch(row.detail ?? '', /^notice-date-gap /, id);
+  }
+  assert.ok(framed >= 1, 'カレンダーの枠の語で割れに見える店が実データにある');
 });
 
 // ---- 変換した日（today）に依らない（SPEC 5.8「変換した日」） ----

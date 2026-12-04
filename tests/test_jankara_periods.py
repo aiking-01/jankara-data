@@ -243,7 +243,7 @@ PAGES_1202 = {
     68: "jankara_shop68_packs_20261202.html",          # パックの多い店
 }
 DAY_1202 = date(2026, 12, 2)
-V2_ONLY = {"period_tables", "unperiod_tables", "alert_texts", "soft_drink_included"}
+V2_ONLY = {"period_tables", "unperiod_tables", "alert_texts", "soft_drink_included", "tables_at"}
 
 
 def page_1202(number):
@@ -293,6 +293,13 @@ class Pages20261202Test(unittest.TestCase):
                 issues = []
                 validate_data._jankara(shop, None, str(number), issues)
                 self.assertEqual(issues, [])
+
+    # FIXCONV-02: 取得が足した tables_at（表の変わった時刻。v3 の変換だけが読む）は、配信 v2 に出さない
+    def test_tables_at_is_not_published_in_v2(self):
+        shop = u.parse_shop(253, page_1202(253), DAY_1202)
+        u.stamp(shop, None, 1796185081)
+        self.assertIn("tables_at", shop)
+        self.assertNotIn("tables_at", publish.compact_shop(shop, 0))
 
     def test_v3_fixture_is_what_the_parser_reads(self):
         # tests/fixtures/v3/jankara/period_tabs_shops_20261202.json（v3 の変換の試験の入力）は、この 5 ページを

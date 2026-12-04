@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import base64
 import os
 import shutil
 import subprocess
@@ -782,6 +783,19 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertTrue(any("主な理由は壊れによる不明" in m for m in alerts), reports[3].alerts + reports[3].warnings)
         self.assertEqual(self.watch_state()["names"]["bigecho"]["collapse"]["cause"], "broken")
 
+    def test_broken_rows_keep_alerting_until_they_are_repaired(self):
+        # FIXOPS-01: 期間の崩れの間に残りの店が壊れた回のあと、壊れた店がそのままなら、翌日も翌々日も ::error::（alerts）のまま。
+        # 前は 3 回目から ::warning:: に下がり、v3=ok になって知らせの issue が閉じていた。壊れた店が直ったら ::warning:: に戻る
+        period = {f"be-{i:03d}": "period_undatable" for i in range(24)}
+        broken = {**period, **{f"be-{i:03d}": "unreadable" for i in range(24, 40)}}
+        reports = self.bigecho_steps([period, period, broken, broken, broken, broken, period])
+        mine = lambda report, kind: [m for m in getattr(report, kind) if m.startswith("v3/bigecho:")]
+        for day in (3, 4, 5, 6):
+            self.assertTrue(any("壊れ" in m for m in mine(reports[day], "alerts")), (day, reports[day].alerts, reports[day].warnings))
+        self.assertEqual(mine(reports[7], "alerts"), [], reports[7].alerts)  # 壊れた 16 店が金額ありに戻った日
+        self.assertTrue(mine(reports[7], "warnings"))
+        self.assertEqual(self.watch_state()["names"]["bigecho"]["collapse"]["cause"], "period")
+
     def test_priced_shops_lost_in_several_steps_are_noticed(self):
         # OPS-02: 金額のある店が、毎回「前回の半分以上は残る」速さで減る（40 → 26 → 17 → 11。店ごとに 3 日に 1 回取るチェーンでは、
         # 形の変化はこう入る）。前回との比べにも、毎回書き直される good との比べにも当たらないので、直近の高水位と比べて知らせる
@@ -1224,6 +1238,8 @@ class WorkflowTextTests(unittest.TestCase):
             (tests / "test_ok.py").write_text(passing, encoding="utf-8")
             (tests / "test_validate_x.py").write_text(passing, encoding="utf-8")
             (tests / "test_v3_broken.py").write_text(failing, encoding="utf-8")
+            # FIXWF-05: ワークフローの作りの試験も関門に入れない（data-safety が流す）
+            (tests / "test_workflow_ci.py").write_text(failing, encoding="utf-8")
             run = lambda: subprocess.run([BASH, "-c", script], cwd=temp, capture_output=True, text=True,
                                          encoding="utf-8", errors="replace", timeout=120)
             proc = run()
@@ -1281,6 +1297,15 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertIn("V3_RESULT: ${{ needs.publish.outputs.v3 }}", v3notice)
         self.assertIn("V3_REASONS: ${{ needs.publish.outputs.v3_reasons }}", v3notice)
         self.assertNotIn("needs.publish.outputs.v3 != 'ok'", monitor_job)
+        # FIXWF-01: 知らせの鍵と元の文も渡す
+        self.assertIn("v3_alerts: ${{ steps.push.outputs.v3_alerts }}", publish)
+        self.assertIn("v3_alert_lines: ${{ steps.push.outputs.v3_alert_lines }}", publish)
+        self.assertIn("V3_ALERTS: ${{ needs.publish.outputs.v3_alerts }}", v3notice)
+        self.assertIn("V3_ALERT_LINES: ${{ needs.publish.outputs.v3_alert_lines }}", v3notice)
+        refresh = (ROOT / ".github" / "workflows" / "refresh.yml").read_text(encoding="utf-8")
+        refresh_notice = refresh.split("name: Report v3 notices", 1)[1].split("- name:", 1)[0]
+        self.assertIn("V3_ALERTS: ${{ steps.publish.outputs.v3_alerts }}", refresh_notice)
+        self.assertIn("V3_ALERT_LINES: ${{ steps.publish.outputs.v3_alert_lines }}", refresh_notice)
 
 
 # push_data.sh を、検査・変換・公開を偽物にした一時 git リポジトリで動かす。
@@ -1296,6 +1321,8 @@ if "--stage" in args and args[args.index("--stage") + 1] == "v3":
         sys.exit(1)
     if mode == "alert":
         print("::error::v3/jankara: 金額のある店がありません")
+    for text in filter(None, os.environ.get("STUB_V3_ALERT_TEXT", "").split("|")):
+        print("::error::" + text)
     sys.exit(1 if mode == "fail" else 0)
 if sys.argv[0].endswith("/publish.py"):
     pathlib.Path("dist").mkdir(exist_ok=True)
@@ -1345,6 +1372,7 @@ class PushDataRunTests(unittest.TestCase):
             "scripts/v3/publish_v3.py": STUB_PY,
             "scripts/convert.mjs": "",
             "scripts/v3/convert_v3.mjs": ("process.exitCode = { fail: 1, partial: 2 }[process.env.STUB_V3_CONVERT] ?? 0;\n"
+                                          "if (process.env.STUB_V3_CONVERT_ERROR) console.log('::error::' + process.env.STUB_V3_CONVERT_ERROR);\n"
                                           "if (process.env.STUB_V3_CONVERT === 'hang') setInterval(() => {}, 1000);\n"
                                           # v3 の段（bash -c build_v3）がほかから殺された回（メモリ不足の SIGKILL など）
                                           "if (process.env.STUB_V3_CONVERT === 'kill') process.kill(process.ppid, 'SIGKILL');\n"
@@ -1357,7 +1385,7 @@ class PushDataRunTests(unittest.TestCase):
                                       "        self.assertFalse(pathlib.Path('source').exists(), '実データの無い写しで流す')\n"
                                       "        self.assertNotEqual(os.environ.get('STUB_V3_PYTEST'), 'fail')\n"
                                       # data-2: 運用の環境変数を関門の試験に渡さない
-                                      "        for key in ('V3_ACCEPT_DROP', 'GITHUB_OUTPUT', 'V3_REASONS_FILE'):\n"
+                                      "        for key in ('V3_ACCEPT_DROP', 'GITHUB_OUTPUT', 'V3_REASONS_FILE', 'V3_ALERTS_FILE'):\n"
                                       "            self.assertNotIn(key, os.environ)\n"),
             "tests/a.test.mjs": "import test from 'node:test';\ntest('v2', () => {});\n",
             # 固定データの試験（関門）と、実データ（source/）が無ければ飛ばす試験（知らせるだけ）。P1
@@ -1453,6 +1481,48 @@ class PushDataRunTests(unittest.TestCase):
                 self.assertEqual(self.state(), "v3=partial")
                 self.assertEqual(self.reasons(), reason)
         self.assertIn("::warning::v3: 実データ", self.run_push(STUB_V3_REAL="fail").stdout)
+
+    def alert_table(self) -> list[tuple[str, str]]:
+        encoded = self.outputs().get("v3_alert_lines", "")
+        text = base64.b64decode(encoded).decode("utf-8") if encoded else ""
+        return [tuple(line.split(chr(9), 1)) for line in text.splitlines()]
+
+    def test_v3_alerts_are_keyed_without_numbers(self):
+        # FIXWF-01: 検査・変換・publish_v3 の ::error:: の文から、数字を除いた鍵の集合を出力 v3_alerts に書く
+        drop = "v3/jankara: 金額のある店が {} 店減りました（{}。前回 {} 店）"
+        self.run_push(STUB_V3_ALERT_TEXT=drop.format(12, "2026-12-04", "1,234"))
+        self.assertEqual(self.state(), "v3=partial")
+        keys = self.outputs()["v3_alerts"].split()
+        self.assertEqual(len(keys), 1)
+        self.assertRegex(keys[0], r"^[0-9a-f]{8}$")
+        self.assertEqual(self.alert_table(), [(keys[0], drop.format(12, "2026-12-04", "1,234"))], "元の文は数字つき")
+        # 数・日付だけ違う知らせは同じ鍵
+        self.output.unlink()
+        self.run_push(STUB_V3_ALERT_TEXT=drop.format(3, "2026-12-05", "987"))
+        self.assertEqual(self.outputs()["v3_alerts"], keys[0])
+        # 別の知らせ（検査・変換・公開）は別の鍵。同じ知らせは 1 つにまとめ、鍵の順に並べる
+        self.output.unlink()
+        self.run_push(STUB_V3_ALERT_TEXT=f"{drop.format(1, '2026-12-05', '2')}|{drop.format(5, '2026-12-06', '7')}",
+                      STUB_V3_PUBLISH="partial", STUB_V3_CONVERT_ERROR="v3/chains: 変換できません")
+        table = self.alert_table()
+        self.assertEqual(len(table), 3, table)
+        self.assertEqual(self.outputs()["v3_alerts"].split(), [key for key, _ in table])
+        self.assertEqual([key for key, _ in table], sorted(key for key, _ in table))
+        self.assertIn(keys[0], self.outputs()["v3_alerts"].split())
+        texts = [text for _, text in table]
+        self.assertIn("v3 kan: 前回の項目を残します", texts)
+        self.assertIn("v3/chains: 変換できません", texts)
+        # 40 を超えたら全体の鍵 1 つ
+        self.output.unlink()
+        self.run_push(STUB_V3_ALERT_TEXT="|".join(f"知らせ {chr(0x3042 + i)}" for i in range(41)))
+        self.assertRegex(self.outputs()["v3_alerts"], r"^all:[0-9a-f]{16}$")
+        self.assertEqual(len(self.alert_table()), 41)
+        # 知らせが無い回は空
+        self.output.unlink()
+        self.run_push()
+        self.assertEqual(self.state(), "v3=ok")
+        self.assertEqual(self.outputs()["v3_alerts"], "")
+        self.assertEqual(self.outputs()["v3_alert_lines"], "")
 
     def test_fixed_python_tests_are_part_of_the_gate(self):
         # POLICY-07: validate・publish_v3 の回帰を捕まえる python の v3 の試験も、写しで流して関門にする

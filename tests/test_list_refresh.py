@@ -266,7 +266,7 @@ class RevertedListTests(unittest.TestCase):
 
 
 class MonitorSourceTests(unittest.TestCase):
-    """monitor_freshness.py: 店の一覧を最後に受け入れた日の古さと、隔離が長い店の知らせ"""
+    """monitor_freshness.py: 店の一覧を最後に受け入れた日の古さと、隔離の状態の出力（失敗にはしない）"""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -299,23 +299,59 @@ class MonitorSourceTests(unittest.TestCase):
         write(self.dist / "manifest.json", {"schema_version": 2, "files": {"chains": {"checked_at": NOW - 30 * DAY}}})
         self.assertEqual(monitor.inspect_sources(self.source, self.dist, NOW), [])
 
-    def test_quarantine_notice_is_reported_only_in_the_run_that_made_it(self):
+    def test_quarantine_is_not_a_failure(self):
+        # FIXOPS-06: 隔離の知らせは v2 の失敗（issue「Refreshの失敗・配信鮮度の異常」）に入れない
         self.seen({"chains": NOW - DAY, "chains_accepted": NOW - DAY})
         write(self.source / "quarantine.json", {"schema_version": 1, "sources": {"chain_prices": {"be-1": {}}},
+                                                "since": {"chain_prices": {"be-1": NOW - 30 * DAY}},
                                                 "notice": {"at": NOW - 3600, "keys": ["chain_prices/be-1"], "run": "41"}})
         with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "41"}):
-            issues = monitor.inspect_sources(self.source, self.dist, NOW)
-        self.assertEqual(len(issues), 1)
-        self.assertIn("chain_prices/be-1", issues[0])
-        # 別の実行（ocr.yml など）では、すぐ後でも知らせない
-        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "42"}):
             self.assertEqual(monitor.inspect_sources(self.source, self.dist, NOW), [])
-        # Actions の外では時間で決める
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GITHUB_RUN_ID", None)
-            self.assertEqual(len(monitor.inspect_sources(self.source, self.dist, NOW)), 1)
-            self.assertEqual(monitor.inspect_sources(self.source, self.dist, NOW + DAY), [])
 
+    def test_quarantine_outputs(self):
+        write(self.source / "quarantine.json", {
+            "schema_version": 1, "sources": {"chain_prices": {"be-1": {}, "be-2": {}}, "prices": {"251": {}}},
+            "since": {"chain_prices": {"be-1": NOW - 30 * DAY, "be-2": NOW - DAY}, "prices": {"251": NOW - 9 * DAY}}})
+        values = monitor.quarantine_outputs(self.source, NOW)
+        self.assertEqual(set(values), {"quarantine_count", "quarantine_overdue", "quarantine_oldest",
+                                       "quarantine_key", "quarantine_note"})
+        self.assertEqual(values["quarantine_count"], "3")
+        self.assertEqual(values["quarantine_overdue"], "2")
+        self.assertEqual(values["quarantine_oldest"], "2026-11-07")
+        self.assertRegex(values["quarantine_key"], r"^[0-9a-f]{12}$")
+        self.assertIn("隔離して 7 日を超えた店が 2 店あります（chain_prices/be-1, prices/251）", values["quarantine_note"])
+        self.assertTrue(all("\n" not in value and "\r" not in value for value in values.values()))
+        # 同じ店の組なら同じ key（ワークフローは key が変わったときだけ issue に書く）
+        self.assertEqual(monitor.quarantine_outputs(self.source, NOW + DAY)["quarantine_key"], values["quarantine_key"])
+
+    def test_no_quarantine_file_means_zero(self):
+        values = monitor.quarantine_outputs(self.source, NOW)
+        self.assertEqual((values["quarantine_count"], values["quarantine_overdue"], values["quarantine_oldest"],
+                          values["quarantine_key"]), ("0", "0", "", ""))
+        (self.source).mkdir(parents=True, exist_ok=True)
+        (self.source / "quarantine.json").write_text("{", encoding="utf-8")
+        self.assertIsNone(monitor.quarantine_outputs(self.source, NOW))
+
+    def test_main_writes_the_outputs_and_does_not_fail_for_quarantine(self):
+        self.seen({"chains": NOW - DAY, "chains_accepted": NOW - DAY})
+        write(self.source / "quarantine.json", {"schema_version": 1, "sources": {"chain_prices": {"be-1": {}}},
+                                                "since": {"chain_prices": {"be-1": NOW - 30 * DAY}}})
+        out = Path(self.directory.name) / "github_output"
+        output = io.StringIO()
+        with mock.patch.object(monitor, "inspect", return_value=[]), \
+                mock.patch.object(monitor, "inspect_v3", return_value=[]), \
+                mock.patch.object(monitor.time, "time", return_value=NOW), \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
+                mock.patch.object(sys, "argv", ["monitor_freshness.py", "--dist", str(self.dist)]), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(monitor.main(), 0)
+        lines = out.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line.split("=", 1)[0] for line in lines],
+                         ["quarantine_count", "quarantine_overdue", "quarantine_oldest", "quarantine_key", "quarantine_note"])
+        self.assertIn("quarantine_overdue=1", lines)
+        printed = output.getvalue().splitlines()
+        self.assertTrue(any(line.startswith("::warning::隔離して 7 日を超えた店が 1 店") for line in printed), printed)
+        self.assertFalse([line for line in printed if line.startswith("::error::")], printed)
 
 if __name__ == "__main__":
     unittest.main()

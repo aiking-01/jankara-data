@@ -10,7 +10,9 @@ v3 の料金の本体の確認日時が v2 より何日も遅れていない（�
 比べる。conversion_error の店が多い）ことは知らせ（::warning::）にするだけで、失敗にしない（validate_data.py --stage v3 が
 意図して公開した本体。SPEC 2.4 の P2。POLICY-02）。
 元データの側（source/）では、店の一覧（chains.json）を最後に受け入れた日が古すぎないこと（取り直しが検査で戻され続けて
-いないか。ICRITIC-01）と、隔離が長い店の知らせ（validate_data.py が週に 1 回まで出す。AUTO-02）を確かめる。
+いないか。ICRITIC-01）を確かめる。隔離した店（source/quarantine.json）の状態は、失敗にせず（v2 の失敗の issue と混ぜない。
+FIXOPS-06）、GITHUB_OUTPUT に quarantine_count・quarantine_overdue・quarantine_oldest・quarantine_key・quarantine_note を出す。
+ワークフローは quarantine_key が変わったときだけ、別の issue に quarantine_note を書く（AUTO-02）。
 """
 from __future__ import annotations
 
@@ -23,6 +25,8 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+import seen  # scripts/ にある（隔離の状態を validate_data.py と同じ数え方で出す）
 
 REQUIRED = ("chains", "jankara")
 # 料金のファイルは、配れる店がなくなると publish.py が manifest に載せない（期間限定の料金や、長く確かめられない店を外した結果）。
@@ -372,13 +376,12 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS,
 # ふだんは 6〜7 日で進み、一覧の取得が 1〜2 日続けて失敗して翌日に取り直しても 9 日に届かないので、10 日なら誤って鳴らない。
 # 取り直しが 1 回でも検査で戻されると、次の取り直し（6 日後）の前にここで鳴る（戻したことは validate_data.py の ::error:: にも出る）
 LIST_MAX_DAYS = 10
-# validate_data.py が隔離の長い店を知らせた回（quarantine.json の notice.run が同じ GITHUB_RUN_ID）だけ、ここでも知らせる
-# （週に 1 回まで）。Actions の外では、知らせてからこの時間の内なら知らせる
-QUARANTINE_NOTICE_HOURS = 6
+# GITHUB_OUTPUT に出す隔離の状態（この順）。値はどれも 1 行
+QUARANTINE_OUTPUTS = ("quarantine_count", "quarantine_overdue", "quarantine_oldest", "quarantine_key", "quarantine_note")
 
 
 def inspect_sources(source: Path, dist: Path, now: int) -> list[str]:
-    """店の一覧を最後に受け入れた日の古さと、隔離が長い店の知らせを確かめる。seen.json が無ければ（試験の dist など）見ない。"""
+    """店の一覧を最後に受け入れた日の古さを確かめる。seen.json が無ければ（試験の dist など）見ない。"""
     issues: list[str] = []
     try:
         lists = json.loads((source / "seen.json").read_text(encoding="utf-8")).get("lists")
@@ -403,23 +406,43 @@ def inspect_sources(source: Path, dist: Path, now: int) -> list[str]:
                               "失敗し続けています。refresh のログの validate_data.py の ::error:: と「Update shops」を見てください")
             else:
                 print(f"chains: 店の一覧を最後に受け入れたのは {_utc(accepted)}（{age / 86400:.1f} 日前）")
-    try:
-        notice = json.loads((source / "quarantine.json").read_text(encoding="utf-8")).get("notice")
-    except (OSError, ValueError, AttributeError):
-        notice = None
-    run = os.environ.get("GITHUB_RUN_ID")
-    if not isinstance(notice, dict) or not _int(notice.get("at")):
-        fresh = False
-    elif run:
-        fresh = notice.get("run") == run  # ocr.yml の実行は、refresh の知らせをもう一度出さない
-    else:
-        fresh = 0 <= now - notice["at"] <= QUARANTINE_NOTICE_HOURS * 3600
-    if fresh:
-        keys = [key for key in notice.get("keys", []) if isinstance(key, str)]
-        issues.append(f"隔離して 7 日を超えた店が {len(keys)} 店あります（{', '.join(keys[:10])}"
-                      f"{' ほか' if len(keys) > 10 else ''}）。検査で外され、配られないままです。公式の表を確かめ、"
-                      "正しい変更なら README の「隔離した店」の手順で受け入れてください（同じ店の組では週に 1 回だけ知らせます）")
     return issues
+
+
+def quarantine_outputs(source: Path, now: int) -> dict[str, str] | None:
+    """隔離の状態（QUARANTINE_OUTPUTS の名前 → 1 行の値）。quarantine.json が無ければ 0 店、読めなければ None。
+
+    quarantine_count: 隔離している店の数。quarantine_overdue: 隔離して 7 日を超えた店の数（週の初め＝月曜 0 時（日本時間）の
+    時点で数える。seen.quarantine_overview）。quarantine_oldest: いちばん古い隔離の起点の日（日本時間 YYYY-MM-DD。無ければ空）。
+    quarantine_key: 7 日を超えた店の組を表す 12 文字（組が同じなら同じ。無ければ空）。quarantine_note: 人に見せる 1 行"""
+    path = source / "quarantine.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        sources, since = doc.get("sources") or {}, doc.get("since") or {}
+        if not isinstance(sources, dict) or not isinstance(since, dict):
+            return None
+        overview = seen.quarantine_overview(sources, since, now)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    values = {"quarantine_count": str(overview["count"]), "quarantine_overdue": str(len(overview["overdue"])),
+              "quarantine_oldest": seen.jst_day(overview["oldest"][2]) if overview["oldest"] else "",
+              "quarantine_key": overview["key"], "quarantine_note": seen.quarantine_note(overview)}
+    return {name: " ".join(values[name].split()) for name in QUARANTINE_OUTPUTS}
+
+
+def report_quarantine(source: Path, now: int) -> None:
+    """隔離の状態を出す。7 日を超えた店があれば ::warning::（失敗にはしない）。GITHUB_OUTPUT があればそこにも書く"""
+    values = quarantine_outputs(source, now)
+    if values is None:
+        print(f"::warning::{source / 'quarantine.json'} を読めないので、隔離の状態を出せません", flush=True)
+        return
+    marker = "::warning::" if values["quarantine_overdue"] != "0" else "[quarantine] "
+    print(f"{marker}{values['quarantine_note']}", flush=True)
+    target = os.environ.get("GITHUB_OUTPUT")
+    if target:
+        with open(target, "a", encoding="utf-8") as output:
+            for name in QUARANTINE_OUTPUTS:
+                output.write(f"{name}={values[name]}\n")
 
 
 def main() -> int:
@@ -435,7 +458,9 @@ def main() -> int:
     notices: list[str] = []
     v2_issues = inspect(args.dist, now, args.max_hours)
     v3_issues = inspect_v3(args.dist, now, notices=notices)
-    source_issues = inspect_sources(args.source or args.dist.parent / "source", args.dist, now)
+    source = args.source or args.dist.parent / "source"
+    source_issues = inspect_sources(source, args.dist, now)
+    report_quarantine(source, now)
     # v3 の知らせは失敗にしない（POLICY-02）。v2 の異常と v3 の異常は分けて数える（どちらの異常かを見分ける）
     for notice in notices:
         print(f"::warning::v3 の知らせ（失敗にはしません）: {notice}", flush=True)
