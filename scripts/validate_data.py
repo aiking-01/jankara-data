@@ -17,7 +17,7 @@ import re
 import subprocess
 import sys
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -59,7 +59,8 @@ PREFIX = {
 }
 # verified_at はカラオケ館の画像を確かめた日時（料金の中身ではない）
 # content_at: ビッグエコーの「料金の内容が最後に変わった日」。内容が変われば、ほかの欄も変わるので、これだけの違いは変更に数えない
-CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at"}
+# tables_at: ジャンカラの「料金の表が最後に変わった日」（同じ考え）
+CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "tables_at"}
 JAPANESE_REGION = re.compile(r"^(?:北海道|東京都|大阪府|京都府|.{2,3}県)")
 NO_HTML = re.compile(r"<(?:html|body|title|script|div|h[1-6]|!doctype)\b|(?:502 Bad Gateway|Access Denied|404 Not Found)", re.I)
 PRICE_TEXT = re.compile(r"^(?:[¥￥]?\s*)?(\d{1,3}(?:,\d{3})*|\d+)(?:\s*円)?$")
@@ -378,6 +379,24 @@ def _jankara_periods(periods, key, issues):
             issues.append(f"{path}: 通常料金がすべて欠損")
 
 
+def _jankara_period_of(item):
+    """ジャンカラの記録の表が、どの期間タブのものか: 取った日（checked_at の日本時間の日）を含むタブの (from, to)。
+    店のページの静的な HTML には、取った時点の「今の期間」の表が入る（2026-12-04 に実際の取得で確認。タブの見出しは同じまま、
+    12/4 から 3 つのタブとも 12/4〜12/17 の表に変わった）。期間タブが無い・取った日が分からない・どのタブにも入らなければ None。"""
+    periods = item.get("period_tables") if isinstance(item, dict) else None
+    at = item.get("checked_at") if isinstance(item, dict) else None
+    if not isinstance(periods, list) or type(at) is not int:
+        return None
+    day = (datetime.fromtimestamp(at, timezone.utc) + timedelta(hours=9)).date().isoformat()
+    for period in periods:
+        if not isinstance(period, dict):
+            continue
+        start, end = period.get("from"), period.get("to")
+        if (start is None or (isinstance(start, str) and start <= day)) and (end is None or (isinstance(end, str) and day <= end)):
+            return (start, end)
+    return None
+
+
 def _jankara(item, old, key, issues):
     _location(item, key, issues)
     if not str(key).isdigit() or item.get("id") != int(key):
@@ -398,9 +417,13 @@ def _jankara(item, old, key, issues):
         for kind in ("regular", "solo"):
             for k, v in _price_values(_unrepeated(old.get(kind)), f"{key}.old.{kind}", [], min_price=0).items():
                 old_values[(kind,) + k] = v
-        if sum(v is not None for v in old_values.values()) >= 5 and count < sum(v is not None for v in old_values.values()) * 0.65:
-            issues.append(f"{key}: 料金セルが大量に欠落")
-        _price_delta(old_values, values, key, issues)
+        # 前回と今回で、表の期間（期間タブ）が違うときは、金額の急な変化・表の数の変化を誤りとしない。年末年始の期間の表は、
+        # 学生会員のフリータイムなどが通常の 3 倍を超え、プランの数も変わる（2026-12-04 に、正しい表の 10 店が「料金が急騰」で
+        # 外されて v2 から消えた）。同じ期間どうし・期間タブの無い記録どうしは、今までどおり比べる。金額の上限などの検査は常に行う
+        if _jankara_period_of(item) == _jankara_period_of(old):
+            if sum(v is not None for v in old_values.values()) >= 5 and count < sum(v is not None for v in old_values.values()) * 0.65:
+                issues.append(f"{key}: 料金セルが大量に欠落")
+            _price_delta(old_values, values, key, issues)
 
 
 def _bigecho_raw(item, old, key, issues):

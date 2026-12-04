@@ -102,6 +102,28 @@ class PricesTests(unittest.TestCase):
         v._jankara(jankara(1400), jankara(200), "1", issues)
         self.assertTrue(any("急騰" in issue for issue in issues))
 
+    def test_price_spike_across_period_tabs_is_accepted(self):
+        # 2026-12-04: 公式のページが年末年始の期間（12/4〜12/17）の表に切り替わり、正しい表の 10 店が「料金が急騰」で外された。
+        # 前回と今回で表の期間（取った日を含む期間タブ）が違うときは、急な変化を誤りとしない。同じ期間の中の急騰は今までどおり止める
+        tabs = [{"label": "12/3まで の料金", "from": None, "to": "2026-12-03", "regular": [], "solo": []},
+                {"label": "12/4〜12/17 の料金", "from": "2026-12-04", "to": "2026-12-17", "regular": [], "solo": []}]
+        dec2, dec4, dec5 = 1796180000, 1796351000, 1796440000  # 12-02 14:53・12-04 14:23・12-05 15:06（日本時間）
+        self.assertEqual(v._jankara_period_of({"period_tables": tabs, "checked_at": dec2}), (None, "2026-12-03"))
+        self.assertEqual(v._jankara_period_of({"period_tables": tabs, "checked_at": dec4}), ("2026-12-04", "2026-12-17"))
+        old = {**jankara(200), "period_tables": tabs, "checked_at": dec2}
+        new = {**jankara(1400), "period_tables": tabs, "checked_at": dec4}
+        issues = []
+        v._jankara(new, old, "1", issues)
+        self.assertFalse(any("急騰" in issue or "欠落" in issue for issue in issues), issues)
+        # 同じ期間の中（12/4 に取った記録と 12/5 に取った記録）の急騰は止める
+        issues = []
+        v._jankara({**new, "checked_at": dec5}, {**jankara(200), "period_tables": tabs, "checked_at": dec4}, "1", issues)
+        self.assertTrue(any("急騰" in issue for issue in issues), issues)
+        # 期間が違っても、金額の上限の検査は効く
+        issues = []
+        v._jankara({**jankara(30000), "period_tables": tabs, "checked_at": dec4}, old, "1", issues)
+        self.assertTrue(any("不自然な料金" in issue for issue in issues), issues)
+
     def test_price_change_in_normal_range_is_accepted(self):
         issues = []
         v._jankara(jankara(350), jankara(300), "1", issues)
