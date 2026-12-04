@@ -6,6 +6,7 @@ import lzma
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -108,21 +109,93 @@ class PricesTests(unittest.TestCase):
         tabs = [{"label": "12/3まで の料金", "from": None, "to": "2026-12-03", "regular": [], "solo": []},
                 {"label": "12/4〜12/17 の料金", "from": "2026-12-04", "to": "2026-12-17", "regular": [], "solo": []}]
         dec2, dec4, dec5 = 1796180000, 1796351000, 1796440000  # 12-02 14:53・12-04 14:23・12-05 15:06（日本時間）
+        dec8 = dec5 + 3 * 86400
         self.assertEqual(v._jankara_period_of({"period_tables": tabs, "checked_at": dec2}), (None, "2026-12-03"))
-        self.assertEqual(v._jankara_period_of({"period_tables": tabs, "checked_at": dec4}), ("2026-12-04", "2026-12-17"))
+        self.assertEqual(v._jankara_period_of({"period_tables": tabs, "checked_at": dec5}), ("2026-12-04", "2026-12-17"))
         old = {**jankara(200), "period_tables": tabs, "checked_at": dec2}
         new = {**jankara(1400), "period_tables": tabs, "checked_at": dec4}
         issues = []
         v._jankara(new, old, "1", issues)
         self.assertFalse(any("急騰" in issue or "欠落" in issue for issue in issues), issues)
-        # 同じ期間の中（12/4 に取った記録と 12/5 に取った記録）の急騰は止める
+        # 同じ期間の中（12/5 に取った記録と 12/8 に取った記録）の急騰は止める
         issues = []
-        v._jankara({**new, "checked_at": dec5}, {**jankara(200), "period_tables": tabs, "checked_at": dec4}, "1", issues)
+        v._jankara({**new, "checked_at": dec8}, {**jankara(200), "period_tables": tabs, "checked_at": dec5}, "1", issues)
         self.assertTrue(any("急騰" in issue for issue in issues), issues)
         # 期間が違っても、金額の上限の検査は効く
         issues = []
         v._jankara({**jankara(30000), "period_tables": tabs, "checked_at": dec4}, old, "1", issues)
         self.assertTrue(any("不自然な料金" in issue for issue in issues), issues)
+
+    def test_first_day_record_is_not_compared_as_the_same_period(self):
+        # r8 の G2-01: 期間の初日の朝に取った記録は、表がまだ前の期間のことがある（取得・変換の「初日の決まり」）。
+        # その記録と、翌日に取った新しい期間の正しい表を「同じ期間」として比べると、年末年始の値上がりを「料金が急騰」として
+        # 店を外し、隔離した初日の記録と比べ続けて、期間のあいだ店が配られない
+        tabs = [{"label": "12/4〜12/17 の料金", "from": "2026-12-04", "to": "2026-12-17", "regular": [], "solo": []},
+                {"label": "12/18〜1/3 の料金", "from": "2026-12-18", "to": "2027-01-03", "regular": [], "solo": []}]
+        at = lambda day, hour=5: int(datetime.fromisoformat(f"{day}T{hour:02d}:10:00+09:00").timestamp())  # noqa: E731
+        first = {"period_tables": tabs, "checked_at": at("2026-12-18")}
+        self.assertIs(v._jankara_period_of(first), v.JANKARA_PERIOD_UNDECIDED)
+        self.assertIs(v._jankara_period_of({**first, "checked_at": at("2026-12-18", 23)}), v.JANKARA_PERIOD_UNDECIDED)
+        self.assertEqual(v._jankara_period_of({**first, "checked_at": at("2026-12-19")}), ("2026-12-18", "2027-01-03"))
+        self.assertEqual(v._jankara_period_of({**first, "checked_at": at("2026-12-17", 23)}), ("2026-12-04", "2026-12-17"))
+        # 最後のタブの終わりの翌日（1/4。次のタブがまだ無い）も、表がまだ年末年始のことがあるので決めない。その先は期間なし
+        self.assertIs(v._jankara_period_of({**first, "checked_at": at("2027-01-04")}), v.JANKARA_PERIOD_UNDECIDED)
+        self.assertIsNone(v._jankara_period_of({**first, "checked_at": at("2027-01-05")}))
+        cases = [
+            # (前回の日・金額, 今回の日・金額, 急な変化として止めるか)
+            (("2026-12-18", 200), ("2026-12-19", 1400), False),  # 初日の朝（前の表）→ 翌日（年末年始の表）
+            (("2026-12-18", 200), ("2026-12-18", 1400), False),  # 初日の朝 → 初日の昼（手で動かした回）
+            (("2026-12-18", 200), ("2026-12-25", 1400), False),  # 隔離した初日の記録と、後の日の取得
+            (("2026-12-17", 200), ("2026-12-18", 1400), False),  # 前の期間 → 初日
+            (("2027-01-04", 1400), ("2027-01-05", 200), False),  # 逆向き: 年末年始の表のままの 1/4 → 通常の表（急落）
+            (("2027-01-03", 1400), ("2027-01-04", 200), False),
+            (("2026-12-19", 200), ("2026-12-22", 1400), True),   # 同じ期間の中は今までどおり止める
+            (("2026-12-19", 1400), ("2026-12-22", 200), True),
+            (("2027-01-05", 200), ("2027-01-08", 1400), True),   # どのタブにも入らない日どうしも今までどおり
+        ]
+        for (old_day, old_price), (new_day, new_price), stopped in cases:
+            with self.subTest(old=old_day, new=new_day):
+                issues = []
+                v._jankara({**jankara(new_price), "period_tables": tabs, "checked_at": at(new_day)},
+                           {**jankara(old_price), "period_tables": tabs, "checked_at": at(old_day)}, "1", issues)
+                self.assertEqual(any("急騰" in issue or "急落" in issue for issue in issues), stopped, issues)
+        # 期間タブの無い記録どうしは今までどおり比べる。初日の記録と期間タブの無い記録は比べない
+        issues = []
+        v._jankara(jankara(1400), jankara(200), "1", issues)
+        self.assertTrue(any("急騰" in issue for issue in issues))
+        issues = []
+        v._jankara(jankara(1400), {**jankara(200), **first}, "1", issues)
+        self.assertFalse(any("急騰" in issue for issue in issues), issues)
+        # 初日の記録でも、金額の上限の検査は効く
+        issues = []
+        v._jankara({**jankara(30000), "period_tables": tabs, "checked_at": at("2026-12-19")}, {**jankara(200), **first}, "1", issues)
+        self.assertTrue(any("不自然な料金" in issue for issue in issues), issues)
+
+    def test_period_rule_agrees_with_the_crawl(self):
+        # 検査の期間の判定は、取得（update_prices.live_tab）・変換（jankara.mjs の liveTabIndex）と同じ決まり:
+        # 取得が「初日」と言う記録は決めない、表を置けると言う記録はそのタブ、どのタブにも入らない記録は期間なし（終わりの翌日は決めない）
+        import update_prices as u
+        tabs = [{"label": "", "from": a, "to": b, "regular": tariff(), "solo": []}
+                for a, b in ((None, "2026-12-03"), ("2026-12-04", "2026-12-17"), ("2026-12-18", "2027-01-03"))]
+        day = datetime(2026, 11, 28, 12, tzinfo=timezone(timedelta(hours=9)))
+        seen = set()
+        while day.date().isoformat() <= "2027-01-08":
+            for hour in (0, 5, 12, 23):
+                record = {"period_tables": tabs, "checked_at": int(day.replace(hour=hour).timestamp())}
+                index, why = u.live_tab(record)
+                period = v._jankara_period_of(record)
+                seen.add(why)
+                with self.subTest(day=day.date().isoformat(), hour=hour):
+                    if why == "first-day":
+                        self.assertIs(period, v.JANKARA_PERIOD_UNDECIDED)
+                    elif why is None:
+                        self.assertEqual(period, (tabs[index]["from"], tabs[index]["to"]))
+                    else:
+                        self.assertEqual(why, "out-of-range")
+                        expected = v.JANKARA_PERIOD_UNDECIDED if day.date().isoformat() == "2027-01-04" else None
+                        self.assertIs(period, expected)
+            day += timedelta(days=1)
+        self.assertEqual(seen, {None, "first-day", "out-of-range"})
 
     def test_price_change_in_normal_range_is_accepted(self):
         issues = []

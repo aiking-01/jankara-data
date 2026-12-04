@@ -151,7 +151,8 @@ def publish_file(name: str, document: dict, old: dict | None, dist: Path = DIST,
     data = lzma.compress(payload, format=lzma.FORMAT_XZ,
                          check=lzma.CHECK_CRC32, filters=XZ_FILTERS)
     (dist / f"{name}.json.xz").write_bytes(data)
-    # 巡回済みでも元データが時刻だけの差分なら select_changes.py が巻き戻す。
+    # 巡回済みでも元データが時刻だけの差分なら select_changes.py が巻き戻す
+    # （ジャンカラの期間タブの境の後は例外で、確認日時だけの変化もコミットされる。select_changes.py の tabs_moved）。
     # 検証を通過した正常なRefreshだけ、manifest側の確認日時を進める。
     checked_at = max(document["updated_at"], old["checked_at"] if old else 0, confirmed_at)
     print(f"{name}: {count} 店 {len(data):,} バイト", flush=True)
@@ -161,7 +162,7 @@ def publish_file(name: str, document: dict, old: dict | None, dist: Path = DIST,
 
 
 def main() -> int:
-    # sourceの確認日時を時刻だけのコミットにせず、manifestだけ正常巡回を記録する。
+    # sourceの確認日時を時刻だけのコミットにせず、manifestだけ正常巡回を記録する（ジャンカラの期間タブの境の後は例外。tabs_moved）。
     allowed = {"chains", "jankara", "bigecho", "maneki", "megabig", "joyjoy", "joysound", "cotedazur", "utahiro"}
     raw = os.environ.get("REFRESH_CONFIRMED_DATA", "")
     confirmed = {name for name in raw.split(",") if name}

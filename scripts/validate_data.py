@@ -378,22 +378,48 @@ def _jankara_periods(periods, key, issues):
             issues.append(f"{path}: 通常料金がすべて欠損")
 
 
+class _Undecided:
+    """どの期間の表か決められない記録の印（ほかのどの期間とも、同じ印どうしでも「同じ期間」としない）"""
+
+    def __repr__(self):
+        return "<期間を決められない>"
+
+
+JANKARA_PERIOD_UNDECIDED = _Undecided()
+
+
 def _jankara_period_of(item):
     """ジャンカラの記録の表が、どの期間タブのものか: 取った日（checked_at の日本時間の日）を含むタブの (from, to)。
     店のページの静的な HTML には、取った時点の「今の期間」の表が入る（2026-12-04 に実際の取得で確認。タブの見出しは同じまま、
-    12/4 から 3 つのタブとも 12/4〜12/17 の表に変わった）。期間タブが無い・取った日が分からない・どのタブにも入らなければ None。"""
+    12/4 から 3 つのタブとも 12/4〜12/17 の表に変わった）。期間タブが無い・取った日が分からない・どのタブにも入らなければ None。
+
+    取った日がタブの初日の記録は JANKARA_PERIOD_UNDECIDED（r8 の G2-01）: 初日の朝は、公式の静的な表がまだ前の期間のことがある
+    （12-04 は 05:10 の取得で前の表、10:50 で新しい表）ので、前の期間の表か新しい期間の表か決められない。取得（update_prices.py の
+    live_tab）と変換（scripts/v3/jankara.mjs の liveTabIndex）の「初日の決まり」と同じ。どのタブにも入らない日でも、どれかのタブの
+    終わりの翌日（次のタブがまだ無い境。例: 1/3 までのタブの 1/4）は同じ理由で決めない。
+    tests/test_validate_data.py が、同じ記録の組で取得の live_tab と答えを比べる"""
     periods = item.get("period_tables") if isinstance(item, dict) else None
     at = item.get("checked_at") if isinstance(item, dict) else None
     if not isinstance(periods, list) or type(at) is not int:
         return None
-    day = (datetime.fromtimestamp(at, timezone.utc) + timedelta(hours=9)).date().isoformat()
+    moment = datetime.fromtimestamp(at, timezone.utc) + timedelta(hours=9)
+    day = moment.date().isoformat()
     for period in periods:
         if not isinstance(period, dict):
             continue
         start, end = period.get("from"), period.get("to")
         if (start is None or (isinstance(start, str) and start <= day)) and (end is None or (isinstance(end, str) and day <= end)):
-            return (start, end)
+            return JANKARA_PERIOD_UNDECIDED if start == day else (start, end)
+    yesterday = (moment.date() - timedelta(days=1)).isoformat()
+    if any(isinstance(period, dict) and period.get("to") == yesterday for period in periods):
+        return JANKARA_PERIOD_UNDECIDED
     return None
+
+
+def _jankara_same_period(item, old) -> bool:
+    """2 つの記録の表が同じ期間のものと言えるか。どちらかの期間を決められない（初日の記録）なら、同じとは言えない"""
+    ours, theirs = _jankara_period_of(item), _jankara_period_of(old)
+    return ours is not JANKARA_PERIOD_UNDECIDED and theirs is not JANKARA_PERIOD_UNDECIDED and ours == theirs
 
 
 def _jankara(item, old, key, issues):
@@ -418,8 +444,10 @@ def _jankara(item, old, key, issues):
                 old_values[(kind,) + k] = v
         # 前回と今回で、表の期間（期間タブ）が違うときは、金額の急な変化・表の数の変化を誤りとしない。年末年始の期間の表は、
         # 学生会員のフリータイムなどが通常の 3 倍を超え、プランの数も変わる（2026-12-04 に、正しい表の 10 店が「料金が急騰」で
-        # 外されて v2 から消えた）。同じ期間どうし・期間タブの無い記録どうしは、今までどおり比べる。金額の上限などの検査は常に行う
-        if _jankara_period_of(item) == _jankara_period_of(old):
+        # 外されて v2 から消えた）。同じ期間どうし・期間タブの無い記録どうしは、今までどおり比べる。金額の上限などの検査は常に行う。
+        # 期間の初日に取った記録は、前の期間の表か新しい期間の表か決められないので、どの記録とも比べない（_jankara_period_of。
+        # 初日の朝の記録と翌日の正しい表を同じ期間として比べると、店を外して隔離し、その記録と比べ続けて期間のあいだ配られない）
+        if _jankara_same_period(item, old):
             if sum(v is not None for v in old_values.values()) >= 5 and count < sum(v is not None for v in old_values.values()) * 0.65:
                 issues.append(f"{key}: 料金セルが大量に欠落")
             _price_delta(old_values, values, key, issues)
