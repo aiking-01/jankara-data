@@ -243,7 +243,7 @@ PAGES_1202 = {
     68: "jankara_shop68_packs_20261202.html",          # パックの多い店
 }
 DAY_1202 = date(2026, 12, 2)
-V2_ONLY = {"period_tables", "unperiod_tables", "alert_texts", "soft_drink_included", "tables_at"}
+V2_ONLY = {"period_tables", "unperiod_tables", "alert_texts", "soft_drink_included"}
 
 
 def page_1202(number):
@@ -294,11 +294,12 @@ class Pages20261202Test(unittest.TestCase):
                 validate_data._jankara(shop, None, str(number), issues)
                 self.assertEqual(issues, [])
 
-    # FIXCONV-02: 取得が足した tables_at（表の変わった時刻。v3 の変換だけが読む）は、配信 v2 に出さない
-    def test_tables_at_is_not_published_in_v2(self):
+    # G1-conv-01: 取得は tables_at（表の変わった時刻）を付けない（v3 の変換は期間の初日の記録に表を置かないので、要らない）。
+    # 付けていれば v2 の公開に出てしまう（publish.py は外さない）ので、取得した記録にも公開にも無いことを確かめる
+    def test_crawl_does_not_add_tables_at(self):
         shop = u.parse_shop(253, page_1202(253), DAY_1202)
         u.stamp(shop, None, 1796185081)
-        self.assertIn("tables_at", shop)
+        self.assertNotIn("tables_at", shop)
         self.assertNotIn("tables_at", publish.compact_shop(shop, 0))
 
     def test_v3_fixture_is_what_the_parser_reads(self):

@@ -261,8 +261,9 @@ jobs:
       # partial（公開はした。知らせることがある）・failed（公開できず、前回の v3 が配られ続ける）・skipped（v2 を公開できず
       # v3 の段に進まなかった）はこの issue に書き、実行は失敗にしない（v3 を読むアプリはまだ配っていない。failed は
       # ::error:: の注記を出す）。ok の回に閉じる。結果が空（publish が動かなかった・途中で止まった）回は触れない。
-      # 書き足すのは、前回書いた印に比べて「結果が変わった」「理由の分類が増えた」「知らせの鍵（v3_alerts。検査と
-      # publish_v3 の ::error:: の文から数字を除いたものの鍵）が増えた」か、前回書いてから 7 日たったときだけ（FIXWF-01）。
+      # gh の失敗（一時的な失敗を含む）も ::warning:: にして段を成功で終える（隔離の知らせの段と同じ。G2-ops-05）。
+      # 書き足すのは、前回書いた印に比べて「結果が変わった」「理由の分類が増えた」「知らせの鍵（v3_alerts。v3 の検査・
+      # publish_v3・convert_v3 の ::error:: の文から数字を除いたものの鍵）が増えた」か、前回書いてから 7 日たったときだけ（FIXWF-01）。
       # 知らせが消えただけの回は書かない。本文には、新しく出た ::error:: の文（数字つき。最大 10 行）を載せる
       - name: Report v3 notices
         id: v3notice
@@ -276,8 +277,12 @@ jobs:
           V3_ALERTS: ${{ steps.publish.outputs.v3_alerts }}
           V3_ALERT_LINES: ${{ steps.publish.outputs.v3_alert_lines }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           title='[Data CI] v3 notice'
+          give_up() {
+            echo "::warning::issue「${title}」を更新できませんでした（$1）。この実行は v3 の知らせでは失敗にしません"
+            exit 0
+          }
           run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           today="$(date -u +%F)"
           case "${V3_RESULT:-}" in
@@ -289,11 +294,11 @@ jobs:
             *) note='v2 は公開できましたが、v3 の公開に失敗しました（v3 は前回のまま配られ続けます）' ;;
           esac
           current="$(gh issue list --state open --limit 100 --json number,title \
-            --jq '.[] | select(.title=="[Data CI] v3 notice") | .number' | head -n 1)"
+            --jq '.[] | select(.title=="[Data CI] v3 notice") | .number' | head -n 1)" || give_up 'issue の一覧'
           if [[ "$V3_RESULT" == ok ]]; then
             if [[ -n "$current" ]]; then
-              gh issue comment "$current" --body "v3 の知らせが無くなりました（v3=ok）: ${run_url}"
-              gh issue close "$current" --reason completed
+              gh issue comment "$current" --body "v3 の知らせが無くなりました（v3=ok）: ${run_url}" || give_up 'コメント'
+              gh issue close "$current" --reason completed || give_up '閉じる'
             fi
             exit 0
           fi
@@ -312,7 +317,7 @@ jobs:
             new_keys="$alerts"
           else
             last="$(gh issue view "$current" --json body,comments \
-              --jq '[.body] + [.comments[].body] | map(select(contains("<!-- v3-notice:"))) | last // ""')"
+              --jq '[.body] + [.comments[].body] | map(select(contains("<!-- v3-notice:"))) | last // ""')" || give_up 'issue の読み込み'
             last="${last//$'\r'/}"
             prev="$(printf '%s\n' "$last" | grep -o '<!-- v3-notice:.*-->' | tail -n 1 || true)"
             field() { printf '%s\n' "$prev" | sed -n "s/.*[ ;]$1=\([^;]*\);.*/\1/p" | head -n 1; }
@@ -352,10 +357,11 @@ jobs:
           body="$(printf 'v3 の公開の知らせです（v2 の公開とは別の issue です）。\n\n実行ログ: %s\n\nv3=%s\n%s\nv3 の理由: %s\n書き足した理由: %s\n知らせの種類: %s\n\n%s（最大 10 行。数字はこの回の値）:\n```\n%s\n```\n\n%s\n' \
             "$run_url" "$V3_RESULT" "$note" "${V3_REASONS:-なし}" "$reasons_text" "$count" "$label" "${shown:-（なし）}" "$marker")"
           if [[ -z "$current" ]]; then
-            gh issue create --title "$title" --body "$body"
+            gh issue create --title "$title" --body "$body" || give_up '作成'
           else
-            gh issue comment "$current" --body "$body"
+            gh issue comment "$current" --body "$body" || give_up 'コメント'
           fi
+          exit 0
 
       # 隔離した店（source/quarantine.json）の知らせは、v2 の失敗とは別の題の issue に書く（FIXOPS-06）。monitor_freshness.py
       # の出力（quarantine_count・quarantine_overdue・quarantine_oldest・quarantine_key・quarantine_note）を読み、7 日を超えた
@@ -422,11 +428,13 @@ jobs:
           fi
           exit 0
 
-      # v2 の公開・配信の確認・通知の段の失敗だけで実行を失敗にする（v3 の知らせでは失敗にしない。AUTO-03）
+      # v2 の公開（publish の段。v2 の検査・公開・push の失敗）・配信の確認（manifest の検査）・v2 の失敗の通知の段の失敗だけで
+      # 実行を失敗にする。v3 の知らせ・隔離の知らせの段は条件に入れない（どちらも gh の失敗は ::warning:: にして成功で終える。
+      # v3 の結果は issue と注記で知らせる。AUTO-03・G2-ops-05）
       - name: Fail run when a step failed
-        if: steps.publish.outcome == 'failure' || steps.freshness.outcome == 'failure' || steps.notification.outcome == 'failure' || steps.v3notice.outcome == 'failure'
+        if: steps.publish.outcome == 'failure' || steps.freshness.outcome == 'failure' || steps.notification.outcome == 'failure'
         env:
           V3_RESULT: ${{ steps.publish.outputs.v3 }}
         run: |
-          echo "::error::Publishing, manifest validation or the notification failed (v3=${V3_RESULT:-none}). Published data remains protected."
+          echo "::error::Publishing (v2), manifest validation or the v2 failure notification failed (v3=${V3_RESULT:-none}). Published data remains protected."
           exit 1

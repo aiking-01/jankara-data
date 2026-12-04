@@ -424,8 +424,24 @@ class NoExpressionInNotifyScriptsTests(unittest.TestCase):
             condition = next(line for line in step_block(workflow, name).splitlines() if line.strip().startswith("if:"))
             with self.subTest(workflow=workflow):
                 self.assertNotIn("outputs.v3", condition)
+                # 本当の失敗（v2 の公開・manifest の検査・v2 の失敗の通知）は実行を失敗にする
                 self.assertIn("steps.notification.outcome == 'failure'", condition)
-                self.assertIn("steps.v3notice.outcome == 'failure'", condition)
+                self.assertIn("steps.freshness.outcome == 'failure'", condition)
+                self.assertTrue("steps.publish.outcome == 'failure'" in condition
+                                or "needs.publish.result != 'success'" in condition, condition)
+                # G2-ops-05: v3 の知らせの段（gh の一時的な失敗）では失敗にしない。段は gh の失敗を ::warning:: にして成功で終える
+                self.assertNotIn("v3notice", condition)
+                block = step_block(workflow, "Report v3 notices")
+                self.assertIn("if: always()", block)
+                self.assertNotIn("continue-on-error", block)
+                script = step_script(workflow, "Report v3 notices")
+                self.assertIn("set -uo pipefail", script)
+                self.assertNotIn("set -e", script)
+                gh_lines = [line for line in script.splitlines() if line.strip().startswith("gh ")]
+                self.assertEqual(len(gh_lines), 4, gh_lines)  # コメント・閉じる・作成・コメント
+                self.assertTrue(all("|| give_up" in line for line in gh_lines), gh_lines)
+                self.assertIn("|| give_up 'issue の一覧'", script)
+                self.assertIn("|| give_up 'issue の読み込み'", script)
 
     def test_test_output_cannot_make_annotations(self):
         script = step_script("refresh.yml", "Test parsers")
@@ -613,6 +629,41 @@ class V3NoticeRunTests(unittest.TestCase):
         self.assertNotIn("issue c", sent)
         _, sent = self.v3("refresh.yml", "", open_issue="9")
         self.assertEqual(sent, "", "publish が途中で止まった回は v3 の issue に触れない")
+
+    def test_v3_notice_step_does_not_fail_the_run_when_gh_fails(self):
+        # G2-ops-05: gh の一時的な失敗（一覧・読み込み・コメント・作成・閉じる）で段を失敗にしない（::warning:: にして終える）
+        cases = (("partial", "", None, "issue list"),               # 一覧で失敗
+                 ("partial", "7", None, "issue list"),
+                 ("ok", "9", None, "issue list"))
+        for workflow, title in self.TITLES.items():
+            for result, open_issue, last, first in cases:
+                with self.subTest(workflow=workflow, result=result, open_issue=open_issue):
+                    self.issue(open_issue, last)
+                    proc, sent = self.run_script(step_script(workflow, "Report v3 notices"), V3_RESULT=result,
+                                                 V3_REASONS="検査の知らせ", V3_ALERTS=self.key(self.DROP),
+                                                 V3_ALERT_LINES=base64.b64encode(
+                                                     f"{self.key(self.DROP)}\t{self.DROP}".encode("utf-8")).decode("ascii"),
+                                                 FAKE_GH_FAIL="1")
+                    self.assertIn(first, sent)
+                    self.assertIn(f"::warning::issue「{title}」を更新できませんでした（issue の一覧）", proc.stdout)
+                    self.assertNotIn("issue create", sent)
+                    self.assertNotIn("issue comment", sent)
+        # 一覧は読めて、後の gh（読み込み・作成・コメント・閉じる）が失敗する場合
+        fake = Path(self.path.split(os.pathsep)[0]) / "gh"
+        script = fake.read_text(encoding="utf-8").replace(
+            'if [[ -n "${FAKE_GH_FAIL:-}" ]]', 'if [[ -n "${FAKE_GH_FAIL:-}" && "$1 $2" != "issue list" ]]')
+        fake.write_text(script, encoding="utf-8", newline="\n")
+        steps = (("partial", "", "作成"), ("partial", "7", "issue の読み込み"), ("ok", "9", "コメント"))
+        for workflow, title in self.TITLES.items():
+            for result, open_issue, where in steps:
+                with self.subTest(workflow=workflow, result=result, where=where):
+                    self.issue(open_issue, None)
+                    proc, _ = self.run_script(step_script(workflow, "Report v3 notices"), V3_RESULT=result,
+                                              V3_REASONS="検査の知らせ", V3_ALERTS=self.key(self.DROP),
+                                              V3_ALERT_LINES=base64.b64encode(
+                                                  f"{self.key(self.DROP)}\t{self.DROP}".encode("utf-8")).decode("ascii"),
+                                              FAKE_GH_FAIL="1")
+                    self.assertIn(f"::warning::issue「{title}」を更新できませんでした（{where}）", proc.stdout)
 
     def test_v2_failure_still_goes_to_the_v2_issue(self):
         _, sent = self.run_script(step_script("refresh.yml", "Notify maintainers about refresh failure or recovery"),

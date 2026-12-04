@@ -619,21 +619,19 @@ export function splitTabs(tabs, tables, runs) {
 // （静的な HTML には、取得した時点の期間の表しか入っていない）
 export const LAZY_TAB_NOTE = '（取得した日の期間の表しか読めない）';
 
-// 期間タブの記録で、静的な表が本物として当たるタブの番号（無ければ -1）。CJ-01・FIXCONV-02。
+// 期間タブの記録で、静的な表が本物として当たるタブの番号（無ければ -1）。CJ-01・FIXCONV-02・G1-conv-01。
 // 店のページの静的な HTML では、3 つのタブの入れ物すべてに「取得した時点の期間」の表が入っている（タブの中身は、ページを開いた後に
 // スクリプトが ?tab=N&date=… で差し替える。tests/fixtures/jankara_shop253_super_20261202.html の loadTab）。2026-12-04 の取得で、
-// 見出しは「12/3まで」「12/4〜12/17」「12/18〜1/3」のまま、3 つとも 12/4〜12/17 の表に変わった（05 時の取得ではまだ前の表）。
-// そこで、表を置くのは取得した日（readDate）を含むタブだけ。取得した日がタブの初日なら、表が前の期間のままのことがあるので、
-// 表がその日以降に変わった（tables_at の日 >= 初日）ときだけ置く。tables_at が無い・古いときはどのタブにも置かない。
+// 見出しは「12/3まで」「12/4〜12/17」「12/18〜1/3」のまま、3 つとも 12/4〜12/17 の表に変わった（05:10 の取得ではまだ前の表、
+// 10:50 の取得で新しい表）。そこで、表を置くのは取得した日（readDate）を含むタブだけ。取得した日がタブの初日の記録は、表が
+// 前の期間のままか決められないので、どのタブにも置かない（取得した時刻・前回の記録・見出しの変化からは決められない。直す前の
+// tables_at は見出しだけの変化や前回の記録の無い店でも進み、前の期間の表を新しい期間に確定で置いた。G1-conv-01）。
+// 取得（update_prices.py の live_tab）も同じ決まりで、取り直しの順を決める。
 // 返す値: { index: タブの番号か -1, why: -1 の理由（'out-of-range'・'first-day'）}
-export function liveTabIndex(tabs, readDate, tablesAt) {
+export function liveTabIndex(tabs, readDate) {
   const index = tabs.findIndex((tab) => (tab.from == null || tab.from <= readDate) && (tab.to == null || readDate <= tab.to));
   if (index < 0) return { index: -1, why: 'out-of-range' };
-  const from = tabs[index].from ?? null;
-  if (from !== null && from === readDate) {
-    const changed = Number.isInteger(tablesAt) && tablesAt > 0 ? jstDate(tablesAt) : null;
-    if (changed === null || changed < from) return { index: -1, why: 'first-day' };
-  }
+  if (tabs[index].from != null && tabs[index].from === readDate) return { index: -1, why: 'first-day' };
   return { index, why: null };
 }
 
@@ -704,9 +702,10 @@ function pricedRow(shop, readDate) {
     // （年末年始などの特別期間）に確定で置いてしまう（「特別料金が取得できない場合は、通常料金を特別期間の料金として表示しない」に反する）。
     // 将来、公式が静的な HTML に期間ごとの本物を入れるようになっても、取得した日の期間は正しく出て、ほかの期間は不明（安全側）。
     // そのときに改めて読み方を決める（SPEC 5.8・POLICIES 7 章）
-    const live = liveTabIndex(tabs, readDate, shop.tables_at);
+    const live = liveTabIndex(tabs, readDate);
     // どのタブにも置けない記録は、表が 1 つも無い（行は表を 1 つは持つ。SPEC 5.9）ので店を unknown（period_no_table）にする。
-    // 取り直すまで（update_prices.py の numbers_today が先に選ぶ）。取得した日の期間のタブが空のときも同じ
+    // 取り直すまで（初日の記録と前の期間の記録は、update_prices.py の numbers_today が初日の翌日から先に選ぶ）。
+    // 取得した日の期間のタブが空のとき・どのタブにも入らないときも同じ（取り直しの順はふつう）
     if (live.index < 0 || !regs[live.index]) {
       throw new Problem('period_no_table', `tab-${live.why ?? 'empty'} ${readDate}`);
     }

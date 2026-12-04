@@ -18,7 +18,7 @@
 # 失敗しても、止まって上限で切られても、ジョブごと殺されても、v2 の公開とその回の巡回の結果は push 済みで残る。
 # 失敗した回は dist/v3 を前回のまま戻し（前回の v3 が配られ続ける）、::error:: で知らせる。v3 の段の失敗では終了コードは 0。
 # 結果は GitHub Actions の出力 v3（ok・partial・failed・skipped）と v3_reasons（理由を「、」でつないだもの）に書く
-# （refresh.yml と ocr.yml が通知に使う。SPEC 2.4）。あわせて、検査と publish_v3 が出した ::error:: の一覧を
+# （refresh.yml と ocr.yml が通知に使う。SPEC 2.4）。あわせて、v3 の検査・publish_v3・convert_v3 が出した ::error:: の一覧を
 # v3_alerts（知らせごとの鍵を空白でつないだ 1 行）と v3_alert_lines（「鍵<TAB>元の文」の行を base64 にした 1 行）に
 # 書く。通知は、前回書いた鍵に無い知らせが出たときだけ issue に書き足す（FIXWF-01）。
 # - 試験は 2 つに分ける（SPEC 2.4 の P1）。固定データの試験は関門: 実データ（source/・build/・dist/・chains.json）を
@@ -51,7 +51,7 @@ V3_TIME_LIMIT=${V3_TIME_LIMIT:-900}
 v3_state=skipped
 V3_REASONS_FILE=$(mktemp)
 export V3_REASONS_FILE
-# 検査と publish_v3 が出した ::error:: の行（v3_step が足す。出力 v3_alerts・v3_alert_lines）
+# v3 の検査・publish_v3・convert_v3 が出した ::error:: の行（v3_step が足す。出力 v3_alerts・v3_alert_lines）
 V3_ALERTS_FILE=$(mktemp)
 export V3_ALERTS_FILE
 # 運用の環境変数（手で動かした refresh の入力 V3_ACCEPT_DROP、GitHub Actions の出力、この段の理由と知らせのファイル）。

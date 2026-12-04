@@ -19,17 +19,18 @@
 //       日付の並びは「M/D」「D」を「・ , 、」でつなぐ形。空白だけの区切りのあとは M/D だけ。月をまたぐ D は 7 日以内（IMUTATE-01・BE-03）。
 //       並びに 1 つでも読めない項目があれば、その表の日付は全部使わない。
 //       年は並びごとに 1 回だけ決める: 最初の日が基準の日の 60 日前〜90 日後にちょうど 1 回入る年（無ければ使わない）。後の日はその次の日。
-//       基準の日は、その表（見出しと日付の欄）を最初に見た日（取得が記録する dated_since。datedSectionBase）。無ければ
+//       基準の日は、その表（見出し・日付の欄・行のセル）を最初に見た日（取得が記録する dated_since。datedSectionBase）。無ければ
 //       料金の表が最後に変わった日（content_at。datedBaseDay）。どちらも無い記録（各店の次の取得まで）は取った日。
 //       並び全体が 120 日を超える・曜日の括弧（「(土)」「(祝)」）が合わない・見出しと行の列数が違う表は使わない（BE-02・IMUTATE-06・03）。
 //       ある日の表に無い時間帯（開店から表の最初の帯まで・帯の間・最後の帯から閉店まで）は "?"（ISAMPLE-02・IMUTATE-04）。
 //       学生の列は、注記が学割・学生と会員を同じ文で言う店では決められないので "?"（studentRule。ISAMPLE-01）。
+//       表全体が会員の料金だと書いた店は、学生・シニアの列を "?"（memberOnlyClasses。FIXCONV-01・G2-conv-02）。
 //     読めなかった日付つきの表の日は、読める範囲で期間（表は "?"）にする。日付も読めなければ店ごと period_undatable（BE-01）。
 //     通常の表（base）が使える店では、日付つきの表の日も期間の表になる（その日は base ではなくなる）。通常の表が無い店は base "?" のまま。
 //     表が変わらないまま取った日だけ進んだ記録は、基準の日（dated_since・content_at）が古いままなので、表の日付は過去になり使われない
-//     （翌年の同じ月日に去年の表を当てない）。お知らせ・営業時間・ほかの表・金額だけが変わっても、その表の基準の日は進まない（IMUTATE2-03）。
-//     限界: dated_since も content_at も無い記録（各店の次の取得まで）は取った日に近い年と読む。見出しか日付の欄が 1 字でも変わった表は
-//     新しい表として、変わった日を基準にする。止めるときは DATED_TABLES を false にする。
+//     （翌年の同じ月日に去年の表を当てない）。お知らせ・営業時間・ほかの表だけが変わっても、その表の基準の日は進まない（IMUTATE2-03）。
+//     限界: dated_since も content_at も無い記録（各店の次の取得まで）は取った日に近い年と読む。見出し・日付の欄・金額（行のセル）が
+//     1 字でも変わった表は新しい表として、変わった日を基準にする（G1-conv-03）。止めるときは DATED_TABLES を false にする。
 //
 // 使い方: node scripts/v3/bigecho.mjs [--today YYYY-MM-DD] [--source <chain_prices.json>] [--out <本体.jsonl>] [--policies <policies.json>]
 //   書き出しの検査の日の優先は、policies の chain/bigecho の day_precedence（common と同じ。unknown は lib の既定）。
@@ -898,26 +899,54 @@ const MEMBERS_ONLY = [
   /会員登録(?:を)?(?:され|して)(?:てい|い)?ない/,
   /(?:非会員|会員様?以外|一般様?)(?:の方)?(?:の)?(?:料金|価格)?(?:(?!ひとり|一人)[^。※]){0,30}(?:お問い?合わせ|お問合せ|ご連絡|異な)/,
 ];
+// 注記（表の注記と料金欄の見出し）を文に分けたもの（小学生と「会員:1,940円」の並びは除く）
+const noteParts = (shop) => [...(shop.sections ?? []).map((section) => section.note), ...(shop.price_notes ?? [])]
+  .flatMap((text) => B.norm(text ?? '').replace(/小学生/g, '').replace(/会員[:：]?[\d,]+円/g, '').split(STUDENT_PART));
+// 表全体が会員の料金だと書いた店か（MEMBERS_ONLY）。文の頭の形（「上記は会員料金…」）は、読点の後に続く節も見る
+// （be-0613「学割・シニア・ひとり料金には一般料金と会員料金があり、上記は会員料金となります」。G2-conv-02）
+export function membersOnlyTable(shop) {
+  return noteParts(shop).some((part) => [part, ...part.split(/[、,]/)].some((piece) => MEMBERS_ONLY.some((pattern) => pattern.test(piece.trim()))));
+}
 export function studentRule(shop) {
   const sections = shop.sections ?? [];
   const noteText = sections.map((section) => B.norm(section.note)).join(' ');
   if (B.STUDENT_IS_MEMBER.test(noteText)) return 'member';
-  const texts = [...sections.map((section) => section.note), ...(shop.price_notes ?? [])];
-  const parts = texts.flatMap((text) => B.norm(text ?? '').replace(/小学生/g, '').replace(/会員[:：]?[\d,]+円/g, '').split(STUDENT_PART));
-  if (parts.some((part) => /学割|学生/.test(part) && /会員/.test(part))) return 'unknown';
-  return parts.some((part) => MEMBERS_ONLY.some((pattern) => pattern.test(part.trim()))) ? 'unknown' : 'all';
+  if (noteParts(shop).some((part) => /学割|学生/.test(part) && /会員/.test(part))) return 'unknown';
+  return membersOnlyTable(shop) ? 'unknown' : 'all';
+}
+// G2-conv-02: 表全体が会員の料金だと書いた店（membersOnlyTable）は、会員が条件の区分のうち、名前に会員の付かない区分（学生・シニア）の
+// 列の金額も会員の金額なので "?" にする（会員でない学生・シニアに会員の金額を確定で出さない）。会員・学生会員は名前どおり、一般の列は今までどおり
+// （一般の行がある店だけ。POLICIES の FIXCONV-01）。「シニア料金は会員、非会員同一料金」のように、シニアは同じと書いた店はシニアを残す（be-0984）。
+// 表全体のことでない店は、学生の列を studentRule で決める（ISAMPLE-01）。シニアの列は、注記の 1 つの文がシニアの料金を会員の料金・
+// 会員登録が要る料金だと書いた店（「学割・シニア料金は会員様料金です」「学生・シニア料金をご利用の際は会員登録…が必要」）で "?" にする
+// （SENIOR_IS_MEMBER。v2 は学割の文を学生にだけ当て、シニアの列には会員の金額をそのまま入れている。v2 の出力は変えない）。
+// 金額の並び（「学生・シニア 2,200円 会員 2,500円」）と、シニアは同じと書いた文は数えない。返す値: "?" にする区分の配列
+const SENIOR_SAME = /シニア[^。]*?(?:同一|同じ)/;
+const SENIOR_IS_MEMBER = /シニア[^。]*?(?:料金|価格|割)[^。]*?(?:は|を|には|の際|について)[^。]*?会員/;
+const seniorIsMember = (part) => SENIOR_IS_MEMBER.test(part) && !/\d\s*円/.test(part) && !SENIOR_SAME.test(part);
+export function memberOnlyClasses(shop) {
+  const parts = noteParts(shop);
+  const seniorSame = parts.some((part) => SENIOR_SAME.test(part));
+  if (membersOnlyTable(shop)) return seniorSame ? ['学生'] : ['学生', 'シニア'];
+  const classes = studentRule(shop) === 'unknown' ? ['学生'] : [];
+  if (!seniorSame && parts.some(seniorIsMember)) classes.push('シニア');
+  return classes;
 }
 
-// v2 の表（regular・solo の形）の学生の金額を "?" にする（studentRule が unknown の店）
-export function studentUnknown(v2tables) {
+// v2 の表（regular・solo の形）の、決めた区分の金額を "?" にする（memberOnlyClasses）
+export function classesUnknown(v2tables, classes) {
+  if (!classes.length) return v2tables;
+  const blank = (prices) => Object.fromEntries(Object.entries(prices).map(([who, price]) => [who, classes.includes(who) ? '?' : price]));
   return v2tables.map((table) => ({
     ...table,
     plans: table.plans.map((plan) => ({
       ...plan,
-      days: plan.days.map((row) => (Object.hasOwn(row.prices ?? {}, '学生') ? { ...row, prices: { ...row.prices, 学生: '?' } } : row)),
+      days: plan.days.map((row) => (classes.some((who) => Object.hasOwn(row.prices ?? {}, who)) ? { ...row, prices: blank(row.prices) } : row)),
     })),
   }));
 }
+// v2 の表の学生の金額を "?" にする（studentRule が unknown の店）
+export const studentUnknown = (v2tables) => classesUnknown(v2tables, ['学生']);
 
 // 日付つきの表の年を決める基準の日（日本時間の日の番号）。取得（update_chain_prices.py）が記録する content_at
 // （料金の内容が最後に変わった日時）の日。checked_at は内容が同じでも取るたびに進む（select_changes.py は 1 店でも
@@ -931,15 +960,17 @@ export function datedBaseDay(shop, refDay) {
   return dayNumber(jstDate(content));
 }
 
-// 表の見出しと日付の欄（heading・time・title・header）の sha256 の先頭 16 文字。取得（update_chain_prices.py の section_key）と同じ値
+// 表の見出しと日付の欄（heading・time・title・header）と行のセルの文字（rows）の sha256 の先頭 16 文字。取得（update_chain_prices.py の
+// section_key）と同じ値。表のどこかが変われば新しい表として、変わった日を基準にする（G1-conv-03）。注記（note）だけの変化では変わらない
 export function datedSectionKey(section) {
   const text = (value) => (typeof value === 'string' ? value : null);
   const header = Array.isArray(section.header) ? section.header.map(text) : [];
-  return createHash('sha256').update(JSON.stringify([text(section.heading), text(section.time), text(section.title), header])).digest('hex').slice(0, 16);
+  const rows = Array.isArray(section.rows) ? section.rows.map((row) => (Array.isArray(row) ? row.map(text) : [])) : [];
+  return createHash('sha256').update(JSON.stringify([text(section.heading), text(section.time), text(section.title), header, rows])).digest('hex').slice(0, 16);
 }
 
-// 日付つきの表 1 つの年を決める基準の日（IMUTATE2-03）。取得が記録する dated_since（表ごとの、その見出しと日付を最初に見た日時）の
-// その表の値の日。ほかの表・金額・お知らせが変わっても進まないので、1 年残った年の無い表を翌年の日付と読まない。
+// 日付つきの表 1 つの年を決める基準の日（IMUTATE2-03）。取得が記録する dated_since（表ごとの、その表を最初に見た日時）の
+// その表の値の日。ほかの表・お知らせが変わっても進まないので、1 年残った年の無い表を翌年の日付と読まない。
 // 値が無い・整数でない・checked_at より後・checked_at が無いときは shopBase（datedBaseDay。content_at か取った日）
 export function datedSectionBase(shop, section, shopBase) {
   const since = shop.dated_since;
@@ -956,6 +987,7 @@ export function datedSectionBase(shop, section, shopBase) {
 export function readDatedTables(shop, refDay, week) {
   const sections = shop.sections ?? [];
   const rule = studentRule(shop);
+  const unknownClasses = memberOnlyClasses(shop);
   const ctx = {
     refDay,
     allStudents: rule !== 'member',
@@ -993,7 +1025,7 @@ export function readDatedTables(shop, refDay, week) {
       if (problem) return { reason: `${problem}:${fromDayNumber(day)}` };
       const v2table = (plans) => {
         const list = [{ band: '30分', customers: B.CUSTOMERS, plans, note: '' }];
-        return rule === 'unknown' ? studentUnknown(list) : list;
+        return classesUnknown(list, unknownClasses);
       };
       tables.set(key, { regular: v2table(built.plans), solo: built.solos.length ? v2table(built.solos) : [] });
     }
@@ -1153,8 +1185,10 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   } catch (error) {
     return unknownRow(id, 'conversion_error', error.message, noticeField);
   }
-  // 学割が会員でない学生にも効くか注記から決められない店は、学生の列を "?"（ISAMPLE-01。日付つきの表も同じ）
-  if (!base.reason && studentRule(shop) === 'unknown') base = { ...base, regular: studentUnknown(base.regular), solo: studentUnknown(base.solo ?? []) };
+  // 学割が会員でない学生にも効くか注記から決められない店は、学生の列を "?"（ISAMPLE-01。日付つきの表も同じ）。
+  // 表全体が会員の料金だと書いた店は、シニアの列も "?"（G2-conv-02）
+  const unknownClasses = memberOnlyClasses(shop);
+  if (!base.reason && unknownClasses.length) base = { ...base, regular: classesUnknown(base.regular, unknownClasses), solo: classesUnknown(base.solo ?? [], unknownClasses) };
   const week = B.parseWeekHours(shop.hours);
   const hours = week ? { hours: hoursOf(week) } : {};
   const inPeriod = periods.some((period) => period.from <= refDay && refDay <= period.to);

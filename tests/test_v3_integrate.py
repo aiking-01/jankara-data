@@ -750,23 +750,27 @@ class ValidateV3Tests(unittest.TestCase):
             state["before"] = SimpleNamespace(rows=read_rows(self.build / "bigecho.jsonl")[1])
         return reports
 
-    def bigecho_steps(self, steps) -> list:
+    def bigecho_steps(self, steps, steady: dict | None = None) -> list:
         """ビッグエコー（金額あり 40・period_no_table 20）を、健全な日 → steps の各日の「金額の無い店と理由」に変えて流す。
-        前回の本体は前の日の本体。各日の report を返す（最初は健全な日）。"""
+        steady は、健全な日からずっと金額の無い店と理由（ふだんからある unreadable など。最後に正常だった公開の good.unknown に入る）。
+        前回の本体は前の日の本体。各日の report を返す（最初は健全な日）。各日の後の状態は self.states に残す"""
+        steady = steady or {}
         priced = [f"be-{i:03d}" for i in range(40)]
         no_table = {f"be-{i:03d}": "period_no_table" for i in range(100, 120)}
-        self.write_body("bigecho", "be-example", priced, no_table)
+        self.write_body("bigecho", "be-example", priced, {**no_table, **steady})
         (self.root / "dist").mkdir(exist_ok=True)
         (self.root / "dist" / "manifest.json").write_text(json.dumps(
             {"schema_version": 2, "files": {"bigecho": {"count": 40}}}), encoding="utf-8")
         state = {"before": None}
-        previous = {"manifest": {"files": {"bigecho": {"count": 60}}},
+        previous = {"manifest": {"files": {"bigecho": {"count": 60 + len(steady)}}},
                     "body": lambda name: state["before"] if name == "bigecho" else None}
         reports = [self.watch(previous)]
+        self.states = [self.watch_state()["names"]["bigecho"]]
         for number, lost in enumerate(steps, start=1):
             state["before"] = SimpleNamespace(rows=read_rows(self.build / "bigecho.jsonl")[1])
-            self.write_body("bigecho", "be-example", [i for i in priced if i not in lost], {**lost, **no_table})
+            self.write_body("bigecho", "be-example", [i for i in priced if i not in lost], {**lost, **no_table, **steady})
             reports.append(self.watch(previous, date(2026, 12, number)))
+            self.states.append(self.watch_state()["names"]["bigecho"])
         return reports
 
     def test_broken_rows_during_a_period_collapse_are_an_error_again(self):
@@ -795,6 +799,59 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertEqual(mine(reports[7], "alerts"), [], reports[7].alerts)  # 壊れた 16 店が金額ありに戻った日
         self.assertTrue(mine(reports[7], "warnings"))
         self.assertEqual(self.watch_state()["names"]["bigecho"]["collapse"]["cause"], "period")
+
+    def test_steady_unreadable_shops_do_not_hold_the_broken_alert_after_repair(self):
+        # G1-ops-01: ふだんから unreadable の店（最後に正常だった公開の good.unknown に 18 店。今のビッグエコーと同じ）は、
+        # 壊れの数に入れない。期間の崩れの間に壊れた 16 店が直った日に ::warning:: に戻る（前は 18*2 >= 34 で ::error:: が続いた）
+        steady = {f"be-{i:03d}": "unreadable" for i in range(200, 218)}
+        period = {f"be-{i:03d}": "period_undatable" for i in range(24)}
+        broken = {**period, **{f"be-{i:03d}": "unreadable" for i in range(24, 40)}}
+        reports = self.bigecho_steps([period, period, broken, broken, period, period], steady)
+        mine = lambda report, kind: [m for m in getattr(report, kind) if m.startswith("v3/bigecho:")]
+        for day in (3, 4):
+            self.assertTrue(any("壊れ" in m for m in mine(reports[day], "alerts")), (day, reports[day].alerts))
+            self.assertEqual(self.states[day]["collapse"]["broken"], 16, "ふだんからある 18 店を引いた数")
+        self.assertIn("16 店", " ".join(mine(reports[4], "alerts")))
+        for day in (5, 6):
+            self.assertEqual(mine(reports[day], "alerts"), [], (day, reports[day].alerts))
+            self.assertTrue(mine(reports[day], "warnings"), day)
+            self.assertEqual(self.states[day]["collapse"]["cause"], "period")
+
+    def test_many_steady_unknown_shops_do_not_hold_the_broken_alert_after_repair(self):
+        # G1-ops-01（まねきねこ型）: ふだんから unreadable が金額のある店より多い名前。告知で 24 店が notice_unclear の間に
+        # 1 日だけ 16 店が not_collected になり、翌日戻ったら ::warning:: に戻る
+        steady = {f"be-{i:03d}": "unreadable" for i in range(200, 260)}
+        period = {f"be-{i:03d}": "notice_unclear" for i in range(24)}
+        broken = {**period, **{f"be-{i:03d}": "not_collected" for i in range(24, 40)}}
+        reports = self.bigecho_steps([period, period, broken, period, period], steady)
+        mine = lambda report, kind: [m for m in getattr(report, kind) if m.startswith("v3/bigecho:")]
+        self.assertTrue(any("壊れ" in m for m in mine(reports[3], "alerts")), reports[3].alerts)
+        self.assertEqual(self.states[3]["collapse"]["broken"], 16)
+        for day in (4, 5):
+            self.assertEqual(mine(reports[day], "alerts"), [], (day, reports[day].alerts))
+            self.assertEqual(self.states[day]["collapse"]["cause"], "period")
+
+    def test_broken_rows_left_when_the_period_collapse_ends_keep_alerting(self):
+        # G2-ops-01: 期間の崩れが終わった日（期間で不明だった 24 店が戻り、金額のある店が good の半分以上）に、壊れた 16 店が
+        # 残っていれば、崩れの状態を閉じず kind=broken のまま ::error:: を出し続ける（good を壊れた店を含む数に置き直さない）。
+        # 壊れた店が直った日に閉じる
+        steady = {f"be-{i:03d}": "unreadable" for i in range(200, 218)}
+        period = {f"be-{i:03d}": "period_undatable" for i in range(24)}
+        left = {f"be-{i:03d}": "unreadable" for i in range(24, 40)}
+        reports = self.bigecho_steps([period, period, {**period, **left}, left, left, {}], steady)
+        mine = lambda report, kind: [m for m in getattr(report, kind) if m.startswith("v3/bigecho:")]
+        self.assertTrue(any("壊れ" in m for m in mine(reports[3], "alerts")), reports[3].alerts)
+        for day in (4, 5):
+            alerts = mine(reports[day], "alerts")
+            self.assertTrue(any("壊れ" in m and "16 店" in m for m in alerts), (day, reports[day].alerts, reports[day].warnings))
+            self.assertEqual(self.states[day]["collapse"]["cause"], "broken")
+            self.assertEqual(self.states[day]["collapse"]["broken"], 16)
+            self.assertEqual(self.states[day]["good"]["priced"], 40, "good を壊れた店を含む数に置き直さない")
+            self.assertEqual(self.states[day]["collapse"]["since"], "2026-12-01")
+        self.assertEqual(mine(reports[6], "alerts"), [], reports[6].alerts)  # 壊れた 16 店が直った日に閉じる
+        self.assertTrue(any("戻りました" in m for m in mine(reports[6], "warnings")), reports[6].warnings)
+        self.assertNotIn("collapse", self.states[6])
+        self.assertEqual(self.states[6]["good"]["day"], "2026-12-06")
 
     def test_priced_shops_lost_in_several_steps_are_noticed(self):
         # OPS-02: 金額のある店が、毎回「前回の半分以上は残る」速さで減る（40 → 26 → 17 → 11。店ごとに 3 日に 1 回取るチェーンでは、
@@ -1169,7 +1226,9 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertIn("V3_REASONS: ${{ steps.publish.outputs.v3_reasons }}", v3notice)
         fail = text.split("name: Fail run when a step failed", 1)[1]
         self.assertNotIn("steps.publish.outputs.v3 != 'ok'", fail)
-        self.assertIn("steps.v3notice.outcome == 'failure'", fail)
+        # G2-ops-05: v3 の知らせの段（gh の一時的な失敗）では実行を失敗にしない（段は gh の失敗を ::warning:: にして終える）
+        self.assertNotIn("steps.v3notice.outcome", fail)
+        self.assertIn("steps.publish.outcome == 'failure'", fail)
         # PIPE2-02: 正しい減少の受け入れは、手で動かすときの入力からその回だけ渡す
         self.assertIn("v3_accept_drop:", text.split("schedule:", 1)[0])
         publish = text.split("name: Publish data", 1)[1].split("- name:", 1)[0]

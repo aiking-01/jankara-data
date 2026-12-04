@@ -299,9 +299,11 @@ class Update(unittest.TestCase):
                  "rows": [["会員", "100円", "200円"]]}
         plain = {"heading": "30分料金(税込)", "time": "OPEN~18:00", "header": ["", "月～金", "土・日・祝"], "rows": [["会員", "90円", "190円"]]}
         key = u.section_key(dated)
-        self.assertEqual(key, "d9143a647482759f")  # tests/v3_bigecho.test.mjs の datedSectionKey と同じ値
-        self.assertEqual(u.section_key({}), "f242219eee46f18e")
-        self.assertEqual(u.section_key({"heading": 3, "header": "x"}), u.section_key({}))
+        # tests/v3_bigecho.test.mjs の datedSectionKey と同じ値（鍵は見出し・日付の欄と行のセルの文字。G1-conv-03）
+        self.assertEqual(key, "d2397bddcb77b86a")
+        self.assertEqual(u.section_key({}), "a5d5a700cd167c2c")
+        self.assertEqual(u.section_key({**dated, "title": None, "rows": [["会員", "100円", None, 3], "x"]}), "87415684963c4935")
+        self.assertEqual(u.section_key({"heading": 3, "header": "x", "rows": "x"}), u.section_key({}))
         # 新しく出た表 → 今回の時刻。日付の無い表には付けない
         first = u.with_content_at({"sections": [dated, plain], "checked_at": 5000}, None)
         self.assertEqual(first["dated_since"], {key: 5000})
@@ -313,9 +315,16 @@ class Update(unittest.TestCase):
         again = u.with_content_at({"sections": [dated, other], "checked_at": 9000}, {**old, "dated_since": {key: 800}})
         self.assertEqual(again["content_at"], 9000)
         self.assertEqual(again["dated_since"], {key: 800})
-        # 日付つきの表の金額だけが変わっても、見出しと日付が同じなら同じ表
+        # 期待を変えた（G1-conv-03）: 同じ見出しと日付の表でも、金額（行のセル）が変われば新しい表として今回の時刻。
+        # 1 年残った「12/29～1/3」の表の金額だけを今年の分に直したとき、基準の日が去年のままだと今年の日付を去年と読んで捨てる
         cheaper = {**dated, "rows": [["会員", "80円", "200円"]]}
-        self.assertEqual(u.with_content_at({"sections": [cheaper], "checked_at": 9000}, {**old, "dated_since": {key: 800}})["dated_since"], {key: 800})
+        self.assertNotEqual(u.section_key(cheaper), key)
+        self.assertEqual(u.with_content_at({"sections": [cheaper], "checked_at": 9000}, {**old, "dated_since": {key: 800}})["dated_since"],
+                         {u.section_key(cheaper): 9000})
+        # 行が同じなら、注記（note）だけが変わっても同じ表
+        noted = {**dated, "note": "※お知らせが変わった"}
+        self.assertEqual(u.section_key(noted), key)
+        self.assertEqual(u.with_content_at({"sections": [noted], "checked_at": 9000}, {**old, "dated_since": {key: 800}})["dated_since"], {key: 800})
         # 日付が変わった表は新しい表（今回の時刻）。前回にあって今回無い表の鍵は残さない
         moved = {**dated, "heading": "30分料金(税込)(11/26~12/2)"}
         new = u.with_content_at({"sections": [moved], "checked_at": 9000}, {**old, "dated_since": {key: 800}})

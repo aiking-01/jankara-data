@@ -59,8 +59,7 @@ PREFIX = {
 }
 # verified_at はカラオケ館の画像を確かめた日時（料金の中身ではない）
 # content_at: ビッグエコーの「料金の内容が最後に変わった日」。内容が変われば、ほかの欄も変わるので、これだけの違いは変更に数えない
-# tables_at: ジャンカラの「料金の表が最後に変わった日」（同じ考え）
-CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since", "tables_at"}
+CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since"}
 JAPANESE_REGION = re.compile(r"^(?:北海道|東京都|大阪府|京都府|.{2,3}県)")
 NO_HTML = re.compile(r"<(?:html|body|title|script|div|h[1-6]|!doctype)\b|(?:502 Bad Gateway|Access Denied|404 Not Found)", re.I)
 PRICE_TEXT = re.compile(r"^(?:[¥￥]?\s*)?(\d{1,3}(?:,\d{3})*|\d+)(?:\s*円)?$")
@@ -1303,9 +1302,13 @@ REVERTED: dict[str, str] = {}
 # 知らせたことを覚えておく記録（以前の notice）は書かない（refresh と OCR が別々に書くと git rebase がぶつかる。FIXOPS-05）
 QUARANTINE_SINCE: dict[str, dict[str, int]] = {}
 SEEN_PATH = "source/seen.json"
-# 店の一覧（chains.json）の ID の元データ。一覧から消えた店（閉店）は取りに行かないので、隔離から外す（FIXOPS-09）。
-# ジャンカラ（prices）の番号と OCR（ocr）は一覧の ID ではない
+# 店の一覧（chains.json）の ID の元データでないもの。ジャンカラ（prices）の番号と OCR（ocr）は一覧の ID ではない
 NOT_LISTED = ("chains", "prices", "ocr")
+# 隔離した店のうち、店の一覧（chains.json）から消えた店（元データの名前 → ID の組。quarantine.json の unlisted に記録を置く）。
+# 記録は消さない（一時的に一覧から抜けた店が戻ったとき、比べる記録の無い新しい店として壊れた表を受け入れないため。
+# G1-ops-04・G2-ops-04）。隔離の数・古さ（monitor_freshness.py は sources だけを数える）には数えない（閉店した店で
+# 知らせが続かないように。FIXOPS-09）。一覧に戻ったら sources に戻す。検査は QUARANTINE（両方）と比べる
+QUARANTINE_UNLISTED: dict[str, set] = {}
 
 
 def _now() -> int:
@@ -1413,14 +1416,25 @@ def repair(reference: str, issues: list[str]) -> list[str]:
 
 
 def load_quarantine() -> None:
-    """quarantine.json の sources と since を読む（以前の版が書いた notice は読まず、次に書くときに消える）"""
+    """quarantine.json の sources・unlisted・since を読む（以前の版が書いた notice は読まず、次に書くときに消える）。
+    unlisted の記録も QUARANTINE に入れる（一覧に戻って取り直した店を、この記録と比べる）"""
     QUARANTINE.clear()
     QUARANTINE_SINCE.clear()
+    QUARANTINE_UNLISTED.clear()
     path = ROOT / QUARANTINE_FILE
     if path.exists():
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-            QUARANTINE.update({k: v for k, v in doc.get("sources", {}).items() if isinstance(v, dict)})
+            QUARANTINE.update({k: dict(v) for k, v in doc.get("sources", {}).items() if isinstance(v, dict)})
+            for source, block in (doc.get("unlisted") or {}).items():
+                if isinstance(block, dict):
+                    held = QUARANTINE.setdefault(source, {})
+                    keys = {key for key in block if key not in held}
+                    held.update({key: block[key] for key in keys})
+                    if keys:
+                        QUARANTINE_UNLISTED[source] = keys
+                    elif not held:
+                        QUARANTINE.pop(source)
             for source, block in (doc.get("since") or {}).items():
                 if isinstance(block, dict):
                     QUARANTINE_SINCE[source] = {k: t for k, t in block.items() if type(t) is int and t > 0}
@@ -1435,40 +1449,64 @@ def _quarantined_since(source: str, key: str, now: int) -> int:
     return seen_state.quarantine_start(QUARANTINE.get(source, {}).get(key), QUARANTINE_SINCE.get(source, {}).get(key), now)
 
 
+def _quarantine_listed() -> dict:
+    """隔離のうち、店の一覧から消えた店（QUARANTINE_UNLISTED）を除いたもの（quarantine.json の sources。数・古さを数える）"""
+    parts = {source: {key: record for key, record in block.items() if key not in QUARANTINE_UNLISTED.get(source, ())}
+             for source, block in QUARANTINE.items()}
+    return {source: block for source, block in parts.items() if block}
+
+
 def quarantine_summary(now: int) -> str:
-    """隔離の数・いちばん古い隔離の起点・7 日を超えた店の数の 1 行（毎回出す。知らせにはしない）"""
+    """隔離の数・いちばん古い隔離の起点・7 日を超えた店の数の 1 行（毎回出す。知らせにはしない）。店の一覧から消えた店は
+    数えず、数だけ添える"""
     import seen as seen_state
 
-    return seen_state.quarantine_summary(seen_state.quarantine_overview(QUARANTINE, QUARANTINE_SINCE, now))
+    text = seen_state.quarantine_summary(seen_state.quarantine_overview(_quarantine_listed(), QUARANTINE_SINCE, now))
+    unlisted = sum(len(keys) for keys in QUARANTINE_UNLISTED.values())
+    if unlisted:
+        text += f"。店の一覧に無い店の記録: {unlisted} 店（数えない。一覧に戻ったら比べる）"
+    return text
 
 
 def prune_quarantine() -> list[str]:
-    """検査を通って配られた店（元データに戻った店）と、店の一覧（chains.json）から消えた店（閉店。取りに行かないので戻らない）を
-    隔離から外す。一覧から消えて外した店を「名前/ID」で返す。一覧が空か読めないときは、一覧では外さない"""
+    """検査を通って配られた店（元データに戻った店）を隔離から外す。店の一覧（chains.json）から消えた店は、記録を残したまま
+    QUARANTINE_UNLISTED に分け（隔離の数・古さに数えない）、一覧に戻った店は分けるのをやめる。今回新しく一覧から消えた店を
+    「名前/ID」で返す。一覧が空か読めないときは、前回の分け方のまま"""
     try:
         listed = set(_records(_json_bytes((ROOT / RAW["chains"]).read_bytes(), RAW["chains"]), "chains", allow_empty=True))
     except (DataRejected, OSError, ValueError, KeyError, TypeError, AttributeError):
         listed = set()
-    closed = []
+    moved = []
     for source in list(QUARANTINE):
         if source not in RAW:
             QUARANTINE.pop(source)
+            QUARANTINE_UNLISTED.pop(source, None)
             continue
         current = _records(_json_bytes((ROOT / RAW[source]).read_bytes(), RAW[source]), source, allow_empty=True)
         for key in [key for key in QUARANTINE[source] if key in current]:
             QUARANTINE[source].pop(key)
-        if listed and source not in NOT_LISTED:
-            for key in [key for key in QUARANTINE[source] if key not in listed]:
-                QUARANTINE[source].pop(key)
-                closed.append(f"{source}/{key}")
+        before = QUARANTINE_UNLISTED.get(source, set()) & set(QUARANTINE[source])
+        if source in NOT_LISTED:
+            gone = set()
+        elif listed:
+            gone = {key for key in QUARANTINE[source] if key not in listed}
+            moved.extend(f"{source}/{key}" for key in sorted(gone - before))
+        else:
+            gone = before
+        if gone:
+            QUARANTINE_UNLISTED[source] = gone
+        else:
+            QUARANTINE_UNLISTED.pop(source, None)
         if not QUARANTINE[source]:
             QUARANTINE.pop(source)
-    return closed
+    for source in [source for source in QUARANTINE_UNLISTED if source not in QUARANTINE]:
+        QUARANTINE_UNLISTED.pop(source)
+    return moved
 
 
 def save_quarantine(now: int | None = None) -> None:
-    """配られた店・閉店した店を隔離から外し（prune_quarantine）、sources と since を書く。since の無い古い隔離は、
-    起点（最後に検査を通った記録の確認日時）を since に書いて、次からはその値を使う"""
+    """配られた店を隔離から外し、一覧から消えた店を分けて（prune_quarantine）、sources・unlisted・since を書く。
+    since の無い古い隔離は、起点（最後に検査を通った記録の確認日時）を since に書いて、次からはその値を使う"""
     now = _now() if now is None else now
     prune_quarantine()
     since = {source: {key: _quarantined_since(source, key, now) for key in sorted(block)}
@@ -1477,7 +1515,11 @@ def save_quarantine(now: int | None = None) -> None:
     QUARANTINE_SINCE.update(since)
     path = ROOT / QUARANTINE_FILE
     if QUARANTINE or path.exists():
-        doc = {"schema_version": 1, "sources": QUARANTINE}
+        doc = {"schema_version": 1, "sources": _quarantine_listed()}
+        unlisted = {source: {key: QUARANTINE[source][key] for key in sorted(keys)}
+                    for source, keys in sorted(QUARANTINE_UNLISTED.items()) if keys}
+        if unlisted:
+            doc["unlisted"] = unlisted
         if since:
             doc["since"] = since
         payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -1540,7 +1582,8 @@ def record_list_acceptance(reference: str) -> None:
 #   知らせの文の「主な理由」は、前回金額のあった店の今の理由（崩れが続く回は最後に正常だった公開より増えた理由、どちらも
 #   無ければ決まった理由でない金額の無い店）で書く（V3_PERIOD_UNKNOWN・_v3_collapse_by_period。前回を残すかの判断には
 #   使わない）。崩れの知らせは ::error::（partial）。主な理由が期間・告知で、前回も同じ原因で崩れていた回だけ ::warning::
-#   （ok）に下げる（方針どおり公開した意図した不明。data-4）。壊れが主な理由なら直るまで毎回 ::error::。
+#   （ok）に下げる（方針どおり公開した意図した不明。data-4）。壊れが主な理由なら直るまで毎回 ::error::（壊れと決めた回に
+#   増えた壊れの理由の店が半分を下回るまで。期間の崩れが終わった後も続ける。_v3_watch_name の「壊れのまま」）。
 #   最初の公開（前回の項目が無い）で必須の名前に金額のある店が 0 なら、v3 を公開しない（原因を問わない）。
 # - 変換の一覧（convert_v3.mjs の CONVERTERS）から外した名前は build/v3 に無く、変換の失敗にも無い。意図して配信をやめた
 #   ものとして、上の関門に掛けず manifest から外れる（端末から消える。P3）。
@@ -1874,6 +1917,29 @@ def _v3_watch_collapse(entry) -> dict | None:
     return collapse
 
 
+def _v3_broken_reason(reason) -> bool:
+    """壊れの理由か（期間・告知の理由 V3_PERIOD_UNKNOWN でも、決まった理由 V3_EXPECTED_UNKNOWN でもない）"""
+    return reason not in V3_PERIOD_UNKNOWN and reason not in V3_EXPECTED_UNKNOWN
+
+
+def _v3_broken_excess(rows: list, good: dict | None) -> int:
+    """壊れの理由で金額の無い店のうち、最後に正常だった公開（good）より増えた分（G1-ops-01）。
+
+    ふだんから壊れの理由で不明の店（ビッグエコーの unreadable 18 店、まねきねこの 353 店など。good.unknown に入っている）を
+    数えると、新しく壊れた店が直っても「壊れのまま」が解けない。good の無い名前は全部を数える。"""
+    now = sum(1 for row in rows if row.get("status") != "priced" and _v3_broken_reason(row.get("reason")))
+    if not good:
+        return now
+    base = sum(_v3_int(count) for reason, count in good["unknown"].items() if _v3_broken_reason(reason))
+    return max(0, now - base)
+
+
+def _v3_broken_phrase(excess: int, held: int, good: dict | None) -> str:
+    """「壊れのまま」の知らせの文の中身（数は excess と、壊れと決めた回の数 held）"""
+    where = f"最後に正常だった公開（{good['day']}）より {excess} 店多いままです" if good else f"{excess} 店残っています"
+    return f"壊れの理由の店が{where}。壊れと決めた回は {held} 店"
+
+
 def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | None, messages: list[str],
                    swing: tuple[str, bool] | None, old, today: date) -> dict:
     """前回の項目を残さない料金の名前の、金額なしへの崩れの知らせ（P2。data-3・data-4）と、この名前の新しい状態。
@@ -1882,11 +1948,19 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     からの大きな減り（前回の公開がすでに崩れた 2 回目以降も知らせ続けるため）のどれか。崩れの無い回を「正常」として
     good を書き直し、崩れが続く間は good を変えない。知らせは ::error::（alerts。partial）。ただし主な理由が期間・告知で、
     前回も同じ原因で崩れていた（状態の collapse）回は ::warning::（warnings。ok）に下げる（方針どおり公開した意図した
-    不明で、特別期間の間ずっと続く）。壊れが主な理由なら、直るまで毎回 ::error::。文には何日続いているかを書く。"""
+    不明で、特別期間の間ずっと続く）。壊れが主な理由なら、直るまで毎回 ::error::。文には何日続いているかを書く。
+
+    「壊れのまま」（FIXOPS-01・G1-ops-01・G2-ops-01）: 壊れが主な理由と決めた回に、壊れの理由の店のうち good より増えた分
+    （_v3_broken_excess）を collapse.broken に残す。その後は、増えた分が collapse.broken の半分以上ある間は、累積の内訳が
+    期間・告知に戻っても、期間の崩れが終わって金額のある店が戻っても、kind=broken のまま ::error:: を出す（期間の崩れが
+    終わった回も collapse を閉じず、good を置き直さない）。半分を下回ったら、崩れが続いていれば ::warning::（period）に、
+    終わっていれば閉じて good を置き直す。日数では解かない（直すか、正しい変化なら状態のファイルを人が直す）。"""
     priced = sum(1 for row in rows if row.get("status") == "priced")
     good = _v3_watch_good(old)
     active = _v3_watch_collapse(old)
     peak = _v3_watch_peak(old, today)
+    held_broken = _v3_int(active.get("broken")) if active and active.get("cause") == "broken" else 0
+    excess = _v3_broken_excess(rows, good)
     collapse = list(messages)
     rise = None
     if swing is not None:
@@ -1902,6 +1976,22 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
             and priced < peak["priced"] * V3_PRICED_SWING[0]):
         collapse.append(f"v3/{name}: 金額のある店が、直近 {V3_WATCH_PEAK_DAYS} 日でいちばん多かった公開（{peak['day']}）から"
                         f"何回かに分けて大きく減りました（{peak['priced']} → {priced}）")
+    if not collapse and held_broken and excess * 2 >= held_broken:
+        # G2-ops-01: 金額のある店は戻った（期間の崩れが終わった）が、壊れと決めた回に壊れた店がまだ半分以上残っている。
+        # 閉じて good を置き直すと、壊れた店を含む数が正常になり、二度と知らせない。閉じずに壊れのまま知らせ続ける
+        since, runs = active["since"], active["runs"] + 1
+        days = max(1, (today - date.fromisoformat(since)).days + 1)
+        report.alerts.append(
+            f"v3/{name}: 金額のある店は戻りましたが（金額あり {priced} 店）、{_v3_broken_phrase(excess, held_broken, good)}。"
+            f"変換か元データの崩れを疑ってください。金額の無い状態は {days} 日目（{since} から。{runs} 回目の検査）。"
+            "壊れた店が半分を下回るまで、この知らせを続けます")
+        state = {"collapse": {"cause": "broken", "since": since, "runs": runs, "last": today.isoformat(),
+                              "broken": max(excess, held_broken)}}
+        if good:
+            state["good"] = good
+        if peak:
+            state["peak"] = peak
+        return state
     if not collapse:
         if rise and active:
             report.warnings.append(f"{rise}。{active['since']} から続いた金額の無い状態から戻りました")
@@ -1934,20 +2024,18 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     kind = "period" if by_period else "broken"
     # 壊れが主な理由と決めた回のあとは、壊れの理由（期間・告知・決まった理由でない不明）の店が減るまで、壊れのままにする。
     # 壊れた翌日は、前回の公開がもう崩れていて新しい大きな減り（swing）が出ないので、累積の内訳（期間・告知が多数）に戻って
-    # ::warning:: に下がり、壊れた店が残ったまま知らせが閉じていた（FIXOPS-01）。壊れの店の数が、決めた回の半分を下回ったら戻す
-    broken_now = sum(1 for row in rows if row.get("status") != "priced"
-                     and row.get("reason") not in V3_PERIOD_UNKNOWN and row.get("reason") not in V3_EXPECTED_UNKNOWN)
-    held_broken = _v3_int(active.get("broken")) if active and active.get("cause") == "broken" else 0
-    if kind == "period" and held_broken and broken_now * 2 >= held_broken:
+    # ::warning:: に下がり、壊れた店が残ったまま知らせが閉じていた（FIXOPS-01）。数えるのは、最後に正常だった公開より増えた
+    # 壊れの理由の店（excess。ふだんからある unreadable などを数えると、直っても解けない。G1-ops-01）。
+    # 決めた回の数（collapse.broken）の半分を下回ったら戻す
+    if kind == "period" and held_broken and excess * 2 >= held_broken:
         kind = "broken"
-        cause = (f"主な理由は壊れによる不明（壊れの理由の店が {broken_now} 店残っています。壊れと決めた回は {held_broken} 店）。"
-                 "変換か元データの崩れを疑ってください")
+        cause = f"主な理由は壊れによる不明（{_v3_broken_phrase(excess, held_broken, good)}）。変換か元データの崩れを疑ってください"
     since = active["since"] if active else today.isoformat()
     runs = active["runs"] + 1 if active else 1
     days = max(1, (today - date.fromisoformat(since)).days + 1)
     span = f"金額の無い状態は {days} 日目（{since} から。{runs} 回目の検査）"
     # 壊れが直って期間・告知の崩れだけが残った回（repaired）も、同じ崩れの続きとして ::warning:: にする
-    repaired = bool(held_broken) and broken_now * 2 < held_broken
+    repaired = bool(held_broken) and excess * 2 < held_broken
     repeat = active is not None and kind == "period" and (active["cause"] == "period" or repaired)
     for message in collapse:
         text = f"{message}。{cause}。{span}。前回の項目は残さず、新しい本体（不明の店は不明のまま）をそのまま公開します"
@@ -1957,8 +2045,8 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
             report.alerts.append(text)
     state = {"collapse": {"cause": kind, "since": since, "runs": runs, "last": today.isoformat()}}
     if kind == "broken":
-        # 壊れと決めた回の壊れの店の数（続く回は、多いほうを持ち続ける）
-        state["collapse"]["broken"] = max(broken_now, held_broken)
+        # 壊れと決めた回の、good より増えた壊れの理由の店の数（続く回は、多いほうを持ち続ける）
+        state["collapse"]["broken"] = max(excess, held_broken)
     if good:
         state["good"] = good
     if peak:
@@ -2375,10 +2463,12 @@ def main() -> int:
             issues, summary = run_validation(args.baseline, args.stage)
         saving = args.repair and not issues
         if saving:
-            # 数える前に、今回配られた店と閉店した店を外す（配られた店を「7 日を超えた店」に数えない。FIXOPS-04）
-            closed = prune_quarantine()
-            if closed:
-                print(f"[data-check] 店の一覧から消えた店を隔離から外しました: {', '.join(closed)}", flush=True)
+            # 数える前に、今回配られた店を外し、一覧から消えた店を分ける（配られた店・閉店した店を「7 日を超えた店」に
+            # 数えない。FIXOPS-04・FIXOPS-09。一覧から消えた店の記録は残す。G1-ops-04）
+            moved = prune_quarantine()
+            if moved:
+                print(f"[data-check] 店の一覧から消えた店を隔離の数から外しました（記録は残し、一覧に戻ったら比べます）: "
+                      f"{', '.join(moved)}", flush=True)
         # 隔離の状態は毎回 1 行で出すだけ（v2 の失敗の ::error:: にしない。知らせは monitor_freshness.py の出力。FIXOPS-06）
         print(f"[data-check] {quarantine_summary(_now())}", flush=True)
         if saving:

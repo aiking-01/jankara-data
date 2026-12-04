@@ -355,6 +355,8 @@ test('v2 の読みで金額がある行は、祝日・祝前日でない日は v
             if (plan.drink === 'ドリンクバー付' && !plan.days.some((r) => Object.hasOwn(r.prices, customer))) return;
             // 学割が会員でない学生にも効くか注記から決められない店は、v3 は学生の列を "?" にする（ISAMPLE-01。別の試験）
             if (customer === '学生' && b === '?' && V.studentRule(shop) === 'unknown') return;
+            // 表全体が会員の料金だと書いた店は、会員が条件の区分（学生・シニア）を "?" にする（G2-conv-02。別の試験）
+            if (b === '?' && V.memberOnlyClasses(shop).includes(customer)) return;
             compared += 1;
             if (holiday) {
               if (typeof b === 'number' && !plan.days.some((r) => r.prices[customer] === b)) differing.add(`${id}:${plan.name}:${plan.hours}:${attrs}:new`);
@@ -1051,6 +1053,100 @@ test('実データ FIXCONV-01: 「上記料金は会員価格」などの店（b
   if (shops['be-0408']) assert.equal(V.studentRule(shops['be-0408']), 'all');
 });
 
+test('G2-conv-02: 表全体が会員の料金だと書いた店は、会員が条件の区分（学生・シニア）を "?"。一般の列は今までどおり。シニアは同じと書いた店はシニアを残す', () => {
+  const classes = (note, priceNotes = []) => V.memberOnlyClasses({ sections: [{ note }], price_notes: priceNotes });
+  for (const note of [
+    '※上記料金は会員価格です',
+    '□上記はすべて会員様料金となります□会員登録されていないお客様の料金は店舗へ直接お問い合わせください',
+    '※上記料金は会員様価格になります',
+    // be-0613: 学割の文（v2 の「学割は会員料金」）の中の「、上記は会員料金となります」
+    '※学割・シニア・ひとり料金には一般料金と会員料金があり、上記は会員料金となります。',
+    '※非会員料金は店舗までお問い合わせ下さい',
+  ]) assert.deepEqual(classes(note), ['学生', 'シニア'], note);
+  // シニアは会員・非会員で同じと書いた店は、シニアを残す
+  assert.deepEqual(classes('□上記はすべて会員様料金となります・シニア料金は会員、非会員同一料金です'), ['学生']);
+  // 表全体のことでない文は今までどおり（学生だけを決める studentRule）
+  assert.deepEqual(classes('・上記の学割・ひとり料金は会員価格です・シニア料金は会員、非会員同一料金です'), []);
+  assert.deepEqual(classes('※学割は会員料金となります'), []);
+  assert.deepEqual(classes('学割ご利用時は学生証と会員証の提示が必要です'), ['学生']);
+  assert.deepEqual(classes('「ひとりカラオケ」料金の表示価格は会員料金です'), []);
+  assert.deepEqual(classes('ひとりカラオケ料金は、会員様料金となります'), []);
+  // v2 の表の形で、決めた区分だけを "?" にする（一般・会員・学生会員は残す）
+  const v2 = [{ band: '30分', customers: ['学生会員', '学生', '会員', 'シニア', '一般'], note: '', plans: [{ name: '30分', hours: '', days: [{ day: '平日', prices: { 学生会員: 100, 学生: 100, 会員: 120, シニア: 110, 一般: 150 } }] }] }];
+  assert.deepEqual(V.classesUnknown(v2, ['学生', 'シニア'])[0].plans[0].days[0].prices, { 学生会員: 100, 学生: '?', 会員: 120, シニア: '?', 一般: 150 });
+});
+
+test('実データ G2-conv-02: be-0613・be-0701・be-0994 はシニアの金額を出さない。be-0984（シニアは会員・非会員同一）はシニアを残す', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {
+  const shops = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8')).shops;
+  const numeric = (row, who) => row.status === 'priced' && row.tables.some((t) => t !== '?' && t.plans.some((p) => {
+    const c = (p.customers ?? t.customers).indexOf(who);
+    return c >= 0 && (p.rows ?? []).some((r) => typeof r.prices[c] === 'number');
+  }));
+  let checked = 0;
+  for (const id of ['be-0613', 'be-0701', 'be-0994']) {
+    if (!shops[id]) continue;
+    assert.ok(V.memberOnlyClasses(shops[id]).includes('シニア'), id);
+    const row = V.convertShop(id, shops[id], { today: TODAY, precedence: PREC });
+    assert.equal(numeric(row, 'シニア'), false, id);
+    assert.equal(numeric(row, '学生'), false, id);
+    if (row.status === 'priced') checked += 1;
+  }
+  assert.ok(checked >= 2, `金額のある対象の店 ${checked}`);
+  if (shops['be-0984']) {
+    assert.ok(!V.memberOnlyClasses(shops['be-0984']).includes('シニア'));
+    const row = V.convertShop('be-0984', shops['be-0984'], { today: TODAY, precedence: PREC });
+    if (row.status === 'priced' && (shops['be-0984'].sections ?? []).some((s) => (s.rows ?? []).some((r) => /シニア/.test(r[0] ?? '')))) assert.ok(numeric(row, 'シニア'));
+  }
+});
+
+test('シニアの料金が会員の料金だと書いた店は、表全体のことでなくてもシニアを "?"（会員でないシニアに会員の金額を確定で出さない）', () => {
+  const classes = (note, priceNotes = []) => V.memberOnlyClasses({ sections: [{ note }], price_notes: priceNotes });
+  // v2 の「学割は会員料金」に当たる店（学生の列は作らない）: シニアだけ "?"
+  for (const note of [
+    '※学割・シニア料金は会員様料金です',
+    '※学割・シニア料金・ひとりカラオケ料金は会員様料金です',
+    '上記の学割・シニア・一人カラオケ料金は会員価格となります',
+    '上記「学生料金・シニア料金」・「ひとりカラオケ料金」は、会員様料金となります',
+    '学生、シニア、ひとりカラオケの料金は会員様料金の表記です',
+    '※学割・シニア料金は会員ソフトドリンクバー付き料金です',
+  ]) assert.ok(classes(note).includes('シニア'), note);
+  // 学割が会員でない学生にも効くか決められない店（学生も "?"）
+  for (const note of [
+    '学生・シニア料金は学生・シニア会員様の料金です',
+    '学生・シニア料金をご利用の際は会員登録・提示が必要となります',
+    '学生・シニア様料金をご利用するには会員登録が必要となります',
+    '学割、シニアの料金は会員様向け料金です',
+  ]) assert.deepEqual(classes(note), ['学生', 'シニア'], note);
+  // シニアの料金のことでない文・金額の並び・シニアは同じと書いた店は、今までどおり
+  for (const note of [
+    '・シニア料金は会員、非会員同一料金です',
+    '・上記の学割・ひとり料金は会員価格です・シニア料金は会員、非会員同一料金です',
+    '日・祝日 18:00~フリータイム 学生・シニア 2,200円 会員 2,500円 一般 3,100円',
+    '金曜・祝前日はシニア様、会員様共に税込880円となります',
+    '・朝カラはアプリ会員様・LINE会員様・シニア様が対象となります ・朝カラ実施時間に各種フリータイムをご利用の場合は、 朝カラ料金+各種フリータイム料金でのご案内となります',
+    'ひとりカラオケ料金は、会員様料金となります',
+    'シニア料金は60歳以上の方が対象です。会員登録は無料です',
+  ]) assert.ok(!classes(note).includes('シニア'), note);
+  assert.deepEqual(classes('・学生会員様、シニア会員様はワンドリンク不要'), ['学生']);   // 学生は今までどおり（studentRule）。シニアは料金の文でない
+});
+
+test('実データ: 「学割・シニア料金は会員様料金です」の店（be-0845・be-1001・be-0696）はシニアの金額を出さない。会員・一般は残る', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {
+  const shops = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8')).shops;
+  const numeric = (row, who) => row.status === 'priced' && row.tables.some((t) => t !== '?' && t.plans.some((p) => {
+    const c = (p.customers ?? t.customers).indexOf(who);
+    return c >= 0 && (p.rows ?? []).some((r) => typeof r.prices[c] === 'number');
+  }));
+  let checked = 0;
+  for (const id of ['be-0845', 'be-1001', 'be-0696']) {
+    if (!shops[id]) continue;
+    assert.ok(V.memberOnlyClasses(shops[id]).includes('シニア'), id);
+    const row = V.convertShop(id, shops[id], { today: TODAY, precedence: PREC });
+    assert.equal(numeric(row, 'シニア'), false, id);
+    if (row.status === 'priced') { checked += 1; assert.ok(numeric(row, '会員'), id); }
+  }
+  assert.ok(checked >= 1, `金額のある対象の店 ${checked}`);
+});
+
 test('切り替えの口: datedTables false（DATED_TABLES を切ったとき）は日付つきの表を使わず、その日付は期間 "?"（770a8c6 より前の動き）', () => {
   assert.equal(V.DATED_TABLES, true);
   const off = (id, shop = DATED[id]) => V.convertShop(id, shop, { today: TODAY, precedence: PREC, datedTables: false });
@@ -1253,10 +1349,16 @@ test('dated_since: 取った日と同じ値は今までどおり。おかしい�
 });
 
 test('dated_since の鍵: update_chain_prices.py の section_key と同じ値（tests/test_update_chain_prices.py も同じ値を確かめる）', () => {
-  assert.equal(V.datedSectionKey({ heading: '30分料金(税込)(11/27~12/3)', time: 'OPEN~18:00', title: null, header: ['', '月～金', '土・日・祝'] }), 'd9143a647482759f');
-  assert.equal(V.datedSectionKey({}), 'f242219eee46f18e');
+  // 鍵は見出し・日付の欄と行のセルの文字（G1-conv-03: 同じ見出しの表の金額だけを今年の分に直したら、新しい表として基準の日を進める）
+  const dated = { heading: '30分料金(税込)(11/27~12/3)', time: 'OPEN~18:00', title: null, header: ['', '月～金', '土・日・祝'], rows: [['会員', '100円', '200円']] };
+  assert.equal(V.datedSectionKey(dated), 'd2397bddcb77b86a');
+  assert.equal(V.datedSectionKey({}), 'a5d5a700cd167c2c');
+  assert.equal(V.datedSectionKey({ ...dated, rows: [['会員', '100円', null, 3], 'x'] }), '87415684963c4935');
   // 文字列でない値は null と同じ
-  assert.equal(V.datedSectionKey({ heading: 3, header: 'x' }), V.datedSectionKey({}));
+  assert.equal(V.datedSectionKey({ heading: 3, header: 'x', rows: 'x' }), V.datedSectionKey({}));
+  // 金額が変われば別の鍵。注記（note）だけの変化では変わらない
+  assert.notEqual(V.datedSectionKey({ ...dated, rows: [['会員', '80円', '200円']] }), V.datedSectionKey(dated));
+  assert.equal(V.datedSectionKey({ ...dated, note: '※お知らせ' }), V.datedSectionKey(dated));
 });
 
 test('実データ: 取得が dated_since を付ける表（update_chain_prices.py の DATED_HINT）は、変換が日付つきの表と読むものを全部含む', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {

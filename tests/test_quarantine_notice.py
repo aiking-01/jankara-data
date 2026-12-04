@@ -2,7 +2,8 @@
 
 - 隔離した店も取得の日時（seen.json）を残し、各取得スクリプトの force を通しても 3 日に 1 回の周期で取る
 - 隔離の数・いちばん古い隔離・7 日を超えた店（毎週月曜 0 時の時点）を出す。v2 の失敗（::error::）にはしない
-- 配られた店と、店の一覧から消えた店は隔離から外す。知らせを覚えておく記録（notice）は書かない
+- 配られた店は隔離から外す。店の一覧から消えた店は、記録を残したまま隔離の数・古さに数えない（unlisted。一覧に戻ったら
+  その記録と比べる。G1-ops-04）。知らせを覚えておく記録（notice）は書かない
 - 自動では受け入れない（壊れた取得を正しい変化として受け入れない）
 """
 from __future__ import annotations
@@ -240,11 +241,11 @@ class OverviewTests(unittest.TestCase):
 
 
 class SaveTests(unittest.TestCase):
-    """quarantine.json: 配られた店・店の一覧から消えた（閉店した）店を外し、知らせの記録（notice）は書かない"""
+    """quarantine.json: 配られた店を外し、店の一覧から消えた店は記録を残して数えない。知らせの記録（notice）は書かない"""
 
     def setUp(self):
-        for cleanup in (v.QUARANTINE.clear, v.QUARANTINE_SINCE.clear, v.REVERTED.clear, v.REPAIRED.clear,
-                        v.ISSUE_SOURCES.clear):
+        for cleanup in (v.QUARANTINE.clear, v.QUARANTINE_SINCE.clear, v.QUARANTINE_UNLISTED.clear, v.REVERTED.clear,
+                        v.REPAIRED.clear, v.ISSUE_SOURCES.clear):
             cleanup()
             self.addCleanup(cleanup)
         self.directory = tempfile.TemporaryDirectory()
@@ -277,21 +278,61 @@ class SaveTests(unittest.TestCase):
         v.load_quarantine()
         self.assertEqual(v.QUARANTINE_SINCE, {"chain_prices": {"be-2": NOW - 10 * DAY}})
 
-    def test_shops_gone_from_the_list_leave_the_quarantine(self):
-        # FIXOPS-09: 閉店して chains.json から消えた be-9 は取りに行かないので、外さないと知らせが続く。
-        # ジャンカラ（prices）の番号は chains.json に無いので、一覧では外さない
+    def test_shops_gone_from_the_list_keep_their_record_but_are_not_counted(self):
+        # G1-ops-04: chains.json から消えた be-9 の記録は消さない（一時的に一覧から抜けただけなら、戻ったときにこの記録と
+        # 比べる）。ただし隔離の数・古さには数えない（閉店した店で知らせが続かない。FIXOPS-09）。
+        # ジャンカラ（prices）の番号は chains.json に無いので、一覧では分けない
         v.QUARANTINE.update({"chain_prices": {"be-2": table(9), "be-9": table(9)}, "prices": {"251": table(9)}})
-        removed = v.prune_quarantine()
-        self.assertEqual(removed, ["chain_prices/be-9"])
-        self.assertEqual(v.QUARANTINE, {"chain_prices": {"be-2": table(9)}, "prices": {"251": table(9)}})
+        self.assertEqual(v.prune_quarantine(), ["chain_prices/be-9"])
+        self.assertEqual(v.QUARANTINE, {"chain_prices": {"be-2": table(9), "be-9": table(9)}, "prices": {"251": table(9)}})
+        self.assertEqual(v.QUARANTINE_UNLISTED, {"chain_prices": {"be-9"}})
+        self.assertEqual(v.prune_quarantine(), [], "2 回目は新しく消えた店ではない")
+        v.save_quarantine(NOW)
+        saved = self.saved()
+        self.assertEqual(saved["sources"], {"chain_prices": {"be-2": table(9)}, "prices": {"251": table(9)}})
+        self.assertEqual(saved["unlisted"], {"chain_prices": {"be-9": table(9)}})
+        self.assertIn("be-9", saved["since"]["chain_prices"])
+        # monitor_freshness.py の出力（隔離の知らせ）は sources だけを数える
+        import monitor_freshness
+        self.assertEqual(monitor_freshness.quarantine_outputs(self.root / "source", NOW)["quarantine_count"], "2")
+        self.assertIn("店の一覧に無い店の記録: 1 店", v.quarantine_summary(NOW))
+        self.assertIn("chain_prices 1 店", v.quarantine_summary(NOW))
 
-    def test_an_empty_or_unreadable_list_removes_nothing(self):
+    def test_a_shop_back_on_the_list_is_compared_with_its_record(self):
+        # G1-ops-04: 一覧に戻った be-9 は、読み戻した記録（unlisted）と比べる（新しい店として壊れた表を受け入れない）。
+        # 一覧に戻ったら sources に戻し、また数える
+        write(self.root / v.QUARANTINE_FILE, {
+            "schema_version": 1, "sources": {"chain_prices": {"be-2": table(9)}},
+            "unlisted": {"chain_prices": {"be-9": table(9)}},
+            "since": {"chain_prices": {"be-2": NOW - DAY, "be-9": NOW - 2 * DAY}}})
+        v.load_quarantine()
+        self.assertEqual(v.QUARANTINE, {"chain_prices": {"be-2": table(9), "be-9": table(9)}})
+        self.assertEqual(v.QUARANTINE_UNLISTED, {"chain_prices": {"be-9"}})
+        # 一覧に戻って取り直した be-9 の表が大きく欠けていたら、記録と比べて異常にする（記録が無ければ新しい店として通る）
+        issues = []
+        v._validate_doc("chain_prices", {"updated_at": 1, "shops": {"be-1": table(1), "be-9": table(1)}},
+                        {"updated_at": 1, "shops": {"be-1": table(1)}}, issues)
+        self.assertIn("be-9: ビッグエコーの料金表が大量欠落", issues)
+        write(self.root / "chains.json", {"schema_version": 1, "updated_at": 1,
+                                         "shops": [{"id": key, "chain": "ビッグエコー"} for key in ("be-1", "be-2", "be-9")]})
+        v.save_quarantine(NOW)
+        saved = self.saved()
+        self.assertEqual(saved["sources"], {"chain_prices": {"be-2": table(9), "be-9": table(9)}})
+        self.assertNotIn("unlisted", saved)
+        self.assertEqual(saved["since"]["chain_prices"]["be-9"], NOW - 2 * DAY)
+
+    def test_an_empty_or_unreadable_list_changes_nothing(self):
         v.QUARANTINE.update({"chain_prices": {"be-9": table(9)}})
         write(self.root / "chains.json", {"schema_version": 1, "updated_at": 1, "shops": []})
         self.assertEqual(v.prune_quarantine(), [])
         (self.root / "chains.json").write_text("{", encoding="utf-8")
         self.assertEqual(v.prune_quarantine(), [])
         self.assertEqual(v.QUARANTINE, {"chain_prices": {"be-9": table(9)}})
+        self.assertEqual(v.QUARANTINE_UNLISTED, {})
+        # 前回一覧に無いと分けた店は、一覧が読めない回もそのまま分けておく
+        v.QUARANTINE_UNLISTED["chain_prices"] = {"be-9"}
+        self.assertEqual(v.prune_quarantine(), [])
+        self.assertEqual(v.QUARANTINE_UNLISTED, {"chain_prices": {"be-9"}})
 
     def run_main(self) -> list[str]:
         output = io.StringIO()
@@ -304,17 +345,19 @@ class SaveTests(unittest.TestCase):
         return output.getvalue().splitlines()
 
     def test_main_counts_after_removing_delivered_and_closed_shops_and_does_not_raise_an_error(self):
-        # FIXOPS-04: 今回配られるようになった be-1 と、閉店した be-9 を、7 日を超えた店に数えない
+        # FIXOPS-04: 今回配られるようになった be-1 と、一覧から消えた be-9 を、7 日を超えた店に数えない（be-9 の記録は残す）
         write(self.root / v.QUARANTINE_FILE, {
             "schema_version": 1, "sources": {"chain_prices": {"be-1": table(9), "be-2": table(9), "be-9": table(9)}},
             "since": {"chain_prices": {"be-1": NOW - 30 * DAY, "be-2": NOW - DAY, "be-9": NOW - 30 * DAY}}})
         lines = self.run_main()
-        self.assertIn("[data-check] 店の一覧から消えた店を隔離から外しました: chain_prices/be-9", lines)
+        self.assertIn("[data-check] 店の一覧から消えた店を隔離の数から外しました（記録は残し、一覧に戻ったら比べます）: "
+                      "chain_prices/be-9", lines)
         self.assertTrue(any(line.startswith("[data-check] 隔離（検査で外して配っていない店）: chain_prices 1 店。")
                             and "7 日を超えた店: 0 店" in line for line in lines), lines)
         # 隔離の知らせは v2 の失敗と混ぜない（::error:: にしない。monitor_freshness.py が出力に出す。FIXOPS-06）
         self.assertFalse([line for line in lines if line.startswith("::error::")], lines)
-        self.assertEqual(self.saved()["since"], {"chain_prices": {"be-2": NOW - DAY}})
+        self.assertEqual(self.saved()["since"], {"chain_prices": {"be-2": NOW - DAY, "be-9": NOW - 30 * DAY}})
+        self.assertEqual(list(self.saved()["unlisted"]["chain_prices"]), ["be-9"])
 
 
 if __name__ == "__main__":

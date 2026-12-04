@@ -1,4 +1,6 @@
 """実行: python -m unittest discover tests"""
+import os
+import shutil
 import sys
 import unittest
 from datetime import date, datetime
@@ -111,79 +113,90 @@ class Changed(unittest.TestCase):
         self.assertEqual(new["changed_at"], 3)
 
 
-class TablesAt(unittest.TestCase):
-    """tables_at: 料金の表（regular・solo・period_tables・unperiod_tables）が前回の記録から変わった時刻（FIXCONV-02）"""
+class NoTablesAt(unittest.TestCase):
+    """G1-conv-01: 取得は tables_at（表の変わった時刻）を付けない。見出しの変化・前回の記録が無い店・取得の形の変更でも進み、
+    期間の初日に前の期間の表を新しい期間の表として置かせていたので、欄ごと無くした（v3 の変換は初日の記録に表を置かない）"""
 
-    def test_new_shop_gets_this_time(self):
-        new = shop()
-        u.stamp(new, None, 5000)
-        self.assertEqual(new["tables_at"], 5000)
-
-    def test_same_tables_keep_the_previous_value(self):
-        new = shop(alerts=["GW"])  # 表以外が変わっても引き継ぐ
-        u.stamp(new, shop(tables_at=3000, checked_at=4000), 5000)
-        self.assertEqual(new["tables_at"], 3000)
-
-    def test_previous_without_tables_at_uses_its_checked_at(self):
-        new = shop()
-        u.stamp(new, shop(checked_at=4000), 5000)
-        self.assertEqual(new["tables_at"], 4000)
-
-    def test_changed_tables_get_this_time(self):
-        for key, value in (("regular", []), ("solo", [{"band": "昼"}]), ("period_tables", [{"from": None}]),
-                           ("unperiod_tables", {"regular": [], "solo": [{"band": "昼"}]})):
-            with self.subTest(key=key):
-                new = shop(**{key: value})
-                u.stamp(new, shop(tables_at=3000, checked_at=4000), 5000)
-                self.assertEqual(new["tables_at"], 5000)
-
-    def test_same_tables_do_not_move_the_value_between_runs(self):
-        # 表が変わらなければ値は動かない（select_changes.py が確認日時だけの変化として前回に戻せる）
-        first = shop()
-        u.stamp(first, None, 5000)
-        second = shop()
-        u.stamp(second, first, 9000)
-        self.assertEqual((second["tables_at"], second["checked_at"]), (5000, 9000))
+    def test_stamp_never_adds_tables_at(self):
+        for previous in (None, shop(checked_at=4000), shop(tables_at=3000, checked_at=4000), shop(price=150, checked_at=4000)):
+            with self.subTest(previous=previous):
+                new = shop()
+                u.stamp(new, previous, 5000)
+                self.assertNotIn("tables_at", new)
+        self.assertFalse(hasattr(u, "TABLE_KEYS") or hasattr(u, "tables_at"))
 
 
-def _jst(day: str, hour: int = 12) -> int:
-    return int(datetime.fromisoformat(f"{day}T{hour:02d}:00:00+09:00").timestamp())
+def _jst(day: str, hour: int = 12, minute: int = 0) -> int:
+    return int(datetime.fromisoformat(f"{day}T{hour:02d}:{minute:02d}:00+09:00").timestamp())
 
 
-def _tabbed(checked_day: str, *, hour: int = 12, tables_at: int | None = None, differ: bool = False, number: int = 1) -> dict:
-    """期間タブ 3 つ（12/3まで・12/4〜12/17・12/18〜1/3）の記録。differ なら 3 つ目のタブだけ違う表"""
+TABS_1204 = [(None, "2026-12-03"), ("2026-12-04", "2026-12-17"), ("2026-12-18", "2027-01-03")]
+
+
+def _tabbed(checked_day: str, *, hour: int = 12, tables_at: int | None = None, differ: bool = False, number: int = 1,
+            empty: int | None = None) -> dict:
+    """期間タブ 3 つ（12/3まで・12/4〜12/17・12/18〜1/3）の記録。differ なら 3 つ目のタブだけ違う表。empty のタブは表が空"""
     record = shop(number, checked_at=_jst(checked_day, hour))
-    tabs = [(None, "2026-12-03"), ("2026-12-04", "2026-12-17"), ("2026-12-18", "2027-01-03")]
-    record["period_tables"] = [{"from": a, "to": b, "label": "", "regular": shop(price=200 if differ and i == 2 else 100)["regular"],
-                                "solo": []} for i, (a, b) in enumerate(tabs)]
+    record["period_tables"] = [{"from": a, "to": b, "label": "", "regular": [] if i == empty else shop(price=200 if differ and i == 2 else 100)["regular"],
+                                "solo": []} for i, (a, b) in enumerate(TABS_1204)]
     if tables_at is not None:
-        record["tables_at"] = tables_at
+        record["tables_at"] = tables_at  # 直す前の取得が付けていた欄（今は読まない）
     return record
 
 
 class TablesStale(unittest.TestCase):
-    """記録の本物の表が当たる期間（v3 の liveTabIndex と同じ決まり）の次の日"""
+    """記録の本物の表が当たる期間（v3 の liveTabIndex・pricedRow と同じ決まり）の次の日"""
 
     def test_the_tab_with_the_read_day(self):
         self.assertEqual(u.tables_stale_from(_tabbed("2026-12-02")), date(2026, 12, 4))
         self.assertEqual(u.tables_stale_from(_tabbed("2026-12-05")), date(2026, 12, 18))
 
-    def test_first_day_needs_tables_changed_on_that_day(self):
-        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-04")), date(2026, 12, 4))
-        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-04", tables_at=_jst("2026-12-02"))), date(2026, 12, 4))
-        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-04", tables_at=_jst("2026-12-04", 10))), date(2026, 12, 18))
+    def test_first_day_is_never_covered(self):
+        # G1-conv-01: 取得した日がタブの初日の記録は、表がその日に変わったように見えても、どのタブにも当たらない
+        for tables_at in (None, _jst("2026-12-02"), _jst("2026-12-04", 4), _jst("2026-12-04", 10)):
+            with self.subTest(tables_at=tables_at):
+                self.assertEqual(u.tables_stale_from(_tabbed("2026-12-04", hour=4, tables_at=tables_at)), date(2026, 12, 4))
+        # 翌日に取れば、そのタブの終わりまで当たる
+        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-05", hour=4)), date(2026, 12, 18))
 
-    def test_tabs_with_different_tables_cover_to_the_last_tab(self):
-        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-02", differ=True)), date(2027, 1, 4))
+    def test_first_day_records_from_the_crawl_are_not_covered(self):
+        # 見出しだけ変わった記録・前回の記録が無い店・表が本当に変わった記録を、初日（12/4 04:10）に取った形を stamp で作る
+        previous = _tabbed("2026-12-02")
+        headings = _tabbed("2026-12-02")
+        for tab in headings["period_tables"]:
+            tab["label"] = "見出しだけ変わった"
+        changed = _tabbed("2026-12-02", differ=True)
+        for tab in changed["period_tables"]:
+            tab["regular"] = shop(price=300)["regular"]
+        for name, new, prev in (("headings", headings, previous), ("new-shop", _tabbed("2026-12-02"), None), ("changed", changed, previous)):
+            with self.subTest(name=name):
+                u.stamp(new, prev, _jst("2026-12-04", 4, 10))
+                self.assertEqual(u.tables_stale_from(new), date(2026, 12, 4))
+                self.assertEqual(u.live_tab(new), (-1, "first-day"))
+                # 翌日（12/5）に取り直せば当たる
+                again = {**new, "period_tables": new["period_tables"]}
+                u.stamp(again, new, _jst("2026-12-05", 4, 10))
+                self.assertEqual(u.tables_stale_from(again), date(2026, 12, 18))
 
-    def test_out_of_range_and_no_tabs(self):
+    def test_tabs_with_different_tables_follow_the_same_rule(self):
+        # G1-conv-04・G2-conv-03（期待を変えた）: 前は「タブの表が互いに違えば最後のタブの終わりまで当たる」としていたが、
+        # v3 の変換は表が違っても取得した日のタブだけに表を置くので、同じ決まりにした
+        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-02", differ=True)), date(2026, 12, 4))
+        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-05", differ=True)), date(2026, 12, 18))
+        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-04", differ=True, tables_at=_jst("2026-12-04", 10))), date(2026, 12, 4))
+
+    def test_out_of_range_empty_and_no_tabs(self):
         self.assertEqual(u.tables_stale_from(_tabbed("2027-01-05")), date(2027, 1, 5))
+        self.assertEqual(u.live_tab(_tabbed("2027-01-05")), (-1, "out-of-range"))
+        self.assertEqual(u.tables_stale_from(_tabbed("2026-12-08", empty=1)), date(2026, 12, 8))
+        self.assertEqual(u.live_tab(_tabbed("2026-12-08", empty=1)), (1, "empty"))
         self.assertIsNone(u.tables_stale_from(shop()))
+        self.assertIsNone(u.tables_stale_from(_tabbed("2026-12-08", empty=0) | {"period_tables": [{"from": None, "to": None, "regular": []}]}))
 
 
 class PreferStaleTables(unittest.TestCase):
-    """numbers_today: 記録の表が今日の期間に当たらない店を、1 日の割り当ての中で先に選ぶ（FIXCONV-02）"""
-    NOW = _jst("2026-12-04", 4)  # 2026-12-03 19:00 UTC（木曜。番号を全部読む日曜ではない）
+    """numbers_today: 記録の表が今日の期間に当たらない店を、1 日の割り当ての中で先に選ぶ（FIXCONV-02）。期間の初日は先にしない"""
+    NOW = _jst("2026-12-05", 4)  # 2026-12-04 19:00 UTC（金曜。番号を全部読む日曜ではない）。期間 12/4〜 の翌日
 
     def plan(self, previous, last_seen, now):
         state = {"files": {"source/prices.json": {str(k): v for k, v in last_seen.items()}}}
@@ -230,11 +243,109 @@ class PreferStaleTables(unittest.TestCase):
         # 当たらない店も、先に取るのは境の後の 2 回まで（その後は古い順の 3 日に 1 回）
         self.assertTrue(all(now - last[n] < 4 * 86400 for n in range(8, 13)))
 
-    def test_prefer_before_ends_the_day_after_the_tables_stop_covering(self):
+    def test_prefer_before_starts_the_day_after_the_first_day(self):
         stale = _tabbed("2026-12-02")
+        # 期間の初日（12/4）は先にしない: 初日の取得は、表がまだ前の期間のことがあるので必ず不明（G1-conv-01）
+        self.assertIsNone(u.prefer_before(stale, _jst("2026-12-04", 4)))
+        # 翌日からは、初日より前の 0 時を過ぎてから確かめていない店を先にする（初日に取った店も）
         self.assertEqual(u.prefer_before(stale, self.NOW), _jst("2026-12-05", 0))
-        self.assertIsNone(u.prefer_before(_tabbed("2026-12-05"), _jst("2026-12-05", 4)))
+        self.assertEqual(u.prefer_before(stale, _jst("2026-12-09", 4)), _jst("2026-12-05", 0))
+        self.assertEqual(u.prefer_before(_tabbed("2026-12-04", hour=4), self.NOW), _jst("2026-12-05", 0))
+        self.assertEqual(u.prefer_before(_tabbed("2026-12-04", hour=4, tables_at=_jst("2026-12-04", 4)), self.NOW), _jst("2026-12-05", 0))
+        self.assertIsNone(u.prefer_before(_tabbed("2026-12-05"), _jst("2026-12-06", 4)))
         self.assertIsNone(u.prefer_before(shop(), self.NOW))
+
+    def test_records_that_a_refetch_does_not_fix_are_not_preferred(self):
+        # G1-conv-05・G2-conv-04: 取得した日がどのタブにも入らない記録・その日のタブが空の記録は、取り直しても直らないことが多い。
+        # 毎日先に選ぶと割り当てを使い続けるので、ふつうの順（古い順）に任せる
+        self.assertIsNone(u.prefer_before(_tabbed("2027-01-05"), _jst("2027-01-06", 4)))
+        self.assertIsNone(u.prefer_before(_tabbed("2026-12-08", empty=1), _jst("2026-12-09", 4)))
+        self.assertIsNone(u.prefer_before(_tabbed("2026-12-08", empty=1), _jst("2026-12-20", 4)))
+
+    def test_first_day_is_not_preferred_in_the_plan(self):
+        # 期間タブの無い店 6 つ（古い順では先）と、12/2 に取った期間タブの店 3 つ。初日（12/4）は古い順のまま
+        previous = {n: shop(n, checked_at=_jst("2026-11-29")) for n in range(1, 7)}
+        previous.update({n: _tabbed("2026-12-02", number=n) for n in range(7, 10)})
+        self.assertEqual(sorted(self.plan(previous, {}, _jst("2026-12-04", 4))), [1, 2, 3])
+
+
+@unittest.skipUnless(shutil.which("node"), "jankara.mjs の変換に node が要ります")
+class SameRuleAsTheConverter(unittest.TestCase):
+    """tables_stale_from・live_tab（取り直しの順）と、v3 の変換（scripts/v3/jankara.mjs の convertShop）の決まりが同じこと。
+    同じ記録の組で、変換が表を置く最後の日の翌日が tables_stale_from になり、置けない記録は理由と日が合う"""
+
+    SCRIPT = r"""
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const J = await import(pathToFileURL(process.env.JANKARA_MJS).href); // argv で渡すと jankara.mjs の main が動く
+const cases = JSON.parse(readFileSync(0, 'utf8'));
+const days = [];
+for (let t = Date.UTC(2026, 10, 20); t <= Date.UTC(2027, 1, 28); t += 86400000) days.push(new Date(t).toISOString().slice(0, 10));
+const out = cases.map((shop) => {
+  const row = J.convertShop(shop, { today: '2026-12-04' });
+  if (row.status !== 'priced') return { status: row.status, reason: row.reason, detail: row.detail };
+  const part = row.schedule.regular;
+  const tableOn = (date) => { const p = part.periods.find((q) => (q.from === null || q.from <= date) && (q.to === null || date <= q.to)); return p ? p.table : part.base; };
+  return { status: row.status, covered: days.filter((date) => tableOn(date) !== '?') };
+});
+process.stdout.write(JSON.stringify(out));
+"""
+
+    def convert(self, records):
+        import json
+        import subprocess
+        root = Path(__file__).resolve().parent.parent
+        env = {**os.environ, "JANKARA_MJS": str(root / "scripts" / "v3" / "jankara.mjs")}
+        proc = subprocess.run([shutil.which("node"), "--input-type=module", "-e", self.SCRIPT], env=env,
+                              input=json.dumps(records, ensure_ascii=False), capture_output=True, text=True, encoding="utf-8", check=True)
+        return json.loads(proc.stdout)
+
+    def test_same_answers_for_the_same_records(self):
+        import json
+        root = Path(__file__).resolve().parent.parent
+        fixture = json.loads((root / "tests" / "fixtures" / "v3" / "jankara" / "period_tabs_shop8_20261202_20261204.json").read_text(encoding="utf-8"))
+        moments = [("2026-12-02", 13, 0), ("2026-12-03", 23, 0), ("2026-12-04", 4, 10), ("2026-12-04", 10, 56), ("2026-12-05", 4, 10),
+                   ("2026-12-08", 4, 10), ("2026-12-17", 12, 0), ("2026-12-18", 4, 10), ("2026-12-19", 4, 10), ("2027-01-03", 12, 0),
+                   ("2027-01-04", 4, 10), ("2027-01-05", 4, 10)]
+        records, labels = [], []
+        for base in ("20261202", "20261204"):
+            for day, hour, minute in moments:
+                for variant in ("plain", "legacy-tables-at", "differ", "empty-live"):
+                    record = json.loads(json.dumps(fixture[base]))
+                    record["alert_texts"] = []  # 告知（変換だけが読む）を外して、タブの決まりだけを比べる
+                    record["alerts"] = []
+                    record["checked_at"] = _jst(day, hour, minute)
+                    if variant == "legacy-tables-at":
+                        record["tables_at"] = record["checked_at"]
+                    elif variant == "differ":
+                        record["period_tables"][2]["regular"] = record["period_tables"][2]["regular"][:-1]
+                    elif variant == "empty-live":
+                        index, _ = u.live_tab(record)
+                        if index < 0:
+                            continue
+                        record["period_tables"][index]["regular"] = []
+                    records.append(record)
+                    labels.append(f"{base} {day} {hour}:{minute:02d} {variant}")
+        results = self.convert(records)
+        self.assertEqual(len(results), len(records))
+        whys = set()
+        for label, record, result in zip(labels, records, results):
+            with self.subTest(label):
+                index, why = u.live_tab(record)
+                stale = u.tables_stale_from(record)
+                read_day = datetime.fromtimestamp(record["checked_at"], u.JST).date()
+                whys.add(why)
+                if why is None:
+                    self.assertEqual(result["status"], "priced", result)
+                    end = record["period_tables"][index]["to"]
+                    self.assertEqual(stale, date.fromisoformat(end) + u.timedelta(days=1))
+                    self.assertEqual(max(result["covered"]), end)
+                    self.assertTrue(all(day < stale.isoformat() for day in result["covered"]))
+                else:
+                    self.assertEqual((result["status"], result.get("reason"), result.get("detail")),
+                                     ("unknown", "period_no_table", f"tab-{why} {read_day.isoformat()}"))
+                    self.assertEqual(stale, read_day)
+        self.assertEqual(whys, {None, "first-day", "out-of-range", "empty"})
 
 
 class NoticeTexts(unittest.TestCase):

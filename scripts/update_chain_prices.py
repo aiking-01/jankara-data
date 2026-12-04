@@ -341,16 +341,20 @@ def _clock(value) -> int | None:
 
 
 def section_key(section: dict) -> str:
-    """表の見出しと日付の欄（heading・time・title・header）の sha256 の先頭 16 文字。dated_since の鍵。
+    """表の見出しと日付の欄（heading・time・title・header）と行のセルの文字（rows）の sha256 の先頭 16 文字。dated_since の鍵。
 
-    bigecho.mjs の datedSectionKey と同じ値になる（JSON の並べ方をそろえる。文字列でない値は null）。
+    表のどこかが変われば新しい表として、その日を基準にする（G1-conv-03: 1 年残った同じ見出しの表の金額だけを今年の分に直したとき、
+    基準の日が去年のままだと、今年の日付を去年と読んで捨てる）。注記（note）だけの変化では変わらない。
+    bigecho.mjs の datedSectionKey と同じ値になる（JSON の並べ方をそろえる。文字列でない値は null、リストでない行は []）。
     """
     def text(value):
         return value if isinstance(value, str) else None
 
     header = section.get("header")
+    rows = section.get("rows")
     payload = [text(section.get("heading")), text(section.get("time")), text(section.get("title")),
-               [text(value) for value in header] if isinstance(header, list) else []]
+               [text(value) for value in header] if isinstance(header, list) else [],
+               [[text(cell) for cell in row] if isinstance(row, list) else [] for row in rows] if isinstance(rows, list) else []]
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -371,9 +375,9 @@ def with_content_at(record: dict, previous: dict | None) -> dict:
     毎回進むので、ページが 1 年そのままだと、去年の「11/27~12/3」の表を今年の日付と読んでしまう）。
     content_at: 表（sections）が前回と同じなら前回の content_at、前回に無ければ前回の checked_at（少なくともその時からこの表だった）。
     表が変わった・前回の記録が無いなら今回の時刻。
-    dated_since: 鍵は section_key。前回の dated_since に同じ鍵があればその値。前回の記録に同じ鍵の表があれば（dated_since が
-    入る前の記録）前回の content_at か checked_at。どちらも無い（新しく出た表）なら今回の時刻。ほかの表や金額が変わっても、
-    同じ見出しと日付の表の値は変わらない。前回の記録にあって今回無い表の鍵は残さない
+    dated_since: 鍵は section_key（見出し・日付の欄・行のセル）。前回の dated_since に同じ鍵があればその値。前回の記録に同じ鍵の表が
+    あれば（dated_since が入る前の記録）前回の content_at か checked_at。どちらも無い（新しく出た表・金額の変わった表）なら今回の時刻。
+    ほかの表やお知らせが変わっても、同じ表の値は変わらない。前回の記録にあって今回無い表の鍵は残さない
     """
     now = _clock(record.get("checked_at")) or int(time.time())
     previous = previous if isinstance(previous, dict) else None

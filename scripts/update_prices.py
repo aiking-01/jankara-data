@@ -253,7 +253,8 @@ def parse_period_tabs(soup, today: date) -> list[dict] | None:
         # 今日の期間の 4 表に変わる（--repair で外されていた店も戻る）。v2 の出力を変えないのは「同じ元データなら」の約束で、
         # この変化は取得の直しによる意図したもの（CJ-05。tests/test_jankara_periods.py の test_super_jankara_tables_are_read_per_tab）。
         # なおタブの中身は、ページを開いた後にスクリプトが読み込む。静的な HTML では、どのタブの入れ物にも取得した時点の期間の表が
-        # 入っているので、v3 の変換は取得した日を含むタブの期間だけに表を置き、ほかは "?" にする（CJ-01・FIXCONV-02。tables_at）。
+        # 入っているので、v3 の変換は取得した日を含むタブの期間だけに表を置き、ほかは "?" にする（CJ-01・FIXCONV-02。live_tab）。
+        # 取得した日がタブの初日なら、表がまだ前の期間のことがあるので、どのタブにも置かない（G1-conv-01）。
         # v2 は今までどおり、その日の期間のタブの表を使う
         period["regular"] = _tab_tables(content)
         period["solo"] = []
@@ -543,37 +544,11 @@ def is_valid(shop: dict) -> bool:
     return bool(shop["name"] and shop["lat"] and shop["lng"] and has_regular_price)
 
 
-# 料金の表の中身。tables_at はこれらが前回の記録から変わった時刻
-TABLE_KEYS = ("regular", "solo", "period_tables", "unperiod_tables")
-
-
-def tables_at(shop: dict, previous: dict | None, checked_at: int) -> int | None:
-    """料金の表（TABLE_KEYS）が変わった時刻（UNIX 秒）。FIXCONV-02。
-
-    店のページの静的な HTML の表は、取得した時点の期間の表で（3 つのタブの入れ物すべてに同じものが入る）、期間の初日の朝の
-    どこかで切り替わる。v3 の変換（scripts/v3/jankara.mjs の liveTabIndex）は、期間の初日に取った記録の表を、その日に変わった
-    （この値の日 >= 初日）ときだけその期間の表とする。新しい店は今回の時刻、表が変わった店も今回の時刻、変わらない店は前回の値を
-    引き継ぐ（前回に無ければ前回の checked_at。表はそのときにはもうこの中身だった）。確認日時と違い、表が変わらなければ値も
-    変わらないので、select_changes.py の「確認日時だけの変化」を増やさない（CLOCK_KEYS には入れない）"""
-    if not previous:
-        return checked_at
-    if any(shop.get(key) != previous.get(key) for key in TABLE_KEYS):
-        return checked_at
-    for key in ("tables_at", "checked_at"):
-        value = previous.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
-    return None
-
-
 def stamp(shop: dict, previous: dict | None, checked_at: int) -> bool:
-    """確認日時・料金変更日時・表の変わった時刻を記録し、料金が変わったかを返す。"""
+    """確認日時と料金変更日時を記録し、料金が変わったかを返す。"""
     changed = bool(previous) and any(shop.get(k) != previous.get(k) for k in PRICE_KEYS)
     shop["checked_at"] = checked_at
     shop["changed_at"] = checked_at if changed else (previous or {}).get("changed_at", 0)
-    at = tables_at(shop, previous, checked_at)
-    if at is not None:
-        shop["tables_at"] = at
     shop["missing_strike"] = 0
     shop["closed"] = False
     return changed
@@ -646,42 +621,55 @@ def _iso_day(text) -> date | None:
         return None
 
 
+def live_tab(shop: dict) -> tuple[int, str | None]:
+    """記録の静的な表が本物として当たる期間タブの番号と、当たらない理由。v3 の変換（scripts/v3/jankara.mjs の liveTabIndex と
+    pricedRow）と同じ決まり（tests/test_update_prices.py の SameRuleAsTheConverter が、同じ記録の組で変換の結果と比べる）。
+
+    店のページの静的な HTML では、どのタブの入れ物にも「取得した時点の期間」の表が入っている（タブの表が互いに違う記録も同じ扱い）。
+    本物は取得した日（checked_at の日本時間の日）を含むタブ（無ければ -1 と "out-of-range"）。そのタブの初日に取った記録は、表がまだ
+    前の期間のままのことがある（2026-12-04 は 05:10 の取得で前の表、10:50 で新しい表）ので、どのタブにも当たらない（-1 と
+    "first-day"。G1-conv-01）。そのタブの表が空なら（番号と "empty"）。期間タブが無い・どのタブにも表が無い・checked_at が無い記録は (-1, "no-tabs")"""
+    tabs = shop.get("period_tables") or []
+    day = _jst_day(shop.get("checked_at"))
+    if not any(tab.get("regular") for tab in tabs) or day is None:
+        return -1, "no-tabs"
+    for index, tab in enumerate(tabs):
+        start, end = _iso_day(tab.get("from")), _iso_day(tab.get("to"))
+        if (start is None or start <= day) and (end is None or day <= end):
+            if start == day:
+                return -1, "first-day"
+            return index, (None if tab.get("regular") else "empty")
+    return -1, "out-of-range"
+
+
 def tables_stale_from(shop: dict) -> date | None:
     """記録の本物の表が当たる期間の、次の日（その日から今の記録では料金が "?" になる）。当たり続ける・期間タブが無い店は None。
 
-    v3 の変換（scripts/v3/jankara.mjs の pricedRow・liveTabIndex）と同じ決まりの要約: タブの表がすべて同じ（静的な HTML の写し）なら、
-    本物は取得した日（checked_at の日本時間の日）を含むタブの期間の表。取得した日がタブの初日で、表がその日に変わっていない
-    （tables_at の日が初日より前・無い）なら、どのタブにも当たらない（取得した日から "?"）。タブの表が互いに違えば各タブの表が本物で、
-    最後のタブの終わりまで当たる。取り直しの順を決めるだけに使う（v2 の公開・v3 の変換はこれを読まない）"""
-    tabs = shop.get("period_tables") or []
-    filled = [tab.get("regular") for tab in tabs if tab.get("regular")]
-    day = _jst_day(shop.get("checked_at"))
-    if not filled or day is None:
+    取得した日を含むタブ（live_tab）があれば、その終わりの翌日。どのタブにも当たらない記録（取得した日がタブの初日・どのタブにも
+    入らない・そのタブが空）は、取得した日。取り直しの順を決めるだけに使う（v2 の公開・v3 の変換はこれを読まない）"""
+    index, why = live_tab(shop)
+    if why == "no-tabs":
         return None
-    if any(table != filled[0] for table in filled):
-        ends = [_iso_day(tab.get("to")) for tab in tabs]
-        return None if None in ends else max(ends) + timedelta(days=1)
-    for tab in tabs:
-        start, end = _iso_day(tab.get("from")), _iso_day(tab.get("to"))
-        if (start is None or start <= day) and (end is None or day <= end):
-            if not tab.get("regular"):
-                return day
-            changed = _jst_day(shop.get("tables_at"))
-            if start == day and (changed is None or changed < start):
-                return day
-            return None if end is None else end + timedelta(days=1)
-    return day
+    if why is not None:
+        return _jst_day(shop.get("checked_at"))
+    end = _iso_day((shop.get("period_tables") or [])[index].get("to"))
+    return None if end is None else end + timedelta(days=1)
 
 
 def prefer_before(shop: dict | None, now: int) -> int | None:
-    """取り直しで先に選ぶ店なら、その印の期限（この時刻より前に確かめた店だけを先にする）。FIXCONV-02。
+    """取り直しで先に選ぶ店なら、その印の期限（この時刻より前に確かめた店だけを先にする）。FIXCONV-02・G1-conv-01。
 
-    記録の本物の表が今日を含まない（tables_stale_from が今日以前）店を、割り当ての中で先に取る。期限は、表が当たらなくなった日の
-    翌日の 0 時（日本時間）: 当たらなくなった日（期間の初日）に取っても公式の表がまだ切り替わっていないことがあるので、翌日にもう
-    一度だけ先に取る。それより後に確かめた店は、表が変わらなくても先にしない（割り当てを使い続けない）"""
-    stale = tables_stale_from(shop or {})
+    記録の本物の表が今日を含まない店を、割り当ての中で先に取る。ただし期間の初日（tables_stale_from が今日）は先にしない:
+    初日の朝の取得は、公式の静的な表がまだ前の期間のことがあるので、取っても必ず不明になる（変換は初日の記録に表を置かない）。
+    翌日からは、初日の翌日の 0 時（日本時間）より前に確かめた店（初日に取った店も）を先にする。それより後に一度確かめれば
+    初日ではない記録になって表が当たるので、同じ店が割り当てを使い続けない。取得した日がどのタブにも入らない記録・その日のタブが
+    空の記録は、取り直しても直らないことが多い（公式のタブがまだ無い・空）ので先にしない（ふつうの古い順に任せる。G1-conv-05）"""
+    shop = shop or {}
+    if live_tab(shop)[1] in ("out-of-range", "empty"):
+        return None
+    stale = tables_stale_from(shop)
     today = datetime.fromtimestamp(now, JST).date()
-    if stale is None or stale > today:
+    if stale is None or stale >= today:
         return None
     nextday = datetime.combine(stale + timedelta(days=1), datetime.min.time(), JST)
     return int(nextday.timestamp())
@@ -692,7 +680,8 @@ def numbers_today(previous: dict[int, dict], now: int) -> list[int] | None:
 
     ほかの日は、営業中の既知の店を 3 日に 1 回、古い順に読む（crawl_plan.py）。公式サイトへの
     リクエストを抑えるためで、料金はめったに変わらない。ただし、記録の表が今日の期間に当たらない店（期間タブの境を過ぎた店）は、
-    1 日の割り当ての中で先に読む（prefer_before。割り当ての数は変えない。FIXCONV-02）。"""
+    境の翌日から、1 日の割り当ての中で先に読む（prefer_before。割り当ての数は変えない。FIXCONV-02）。境では全店が同時に当たるので、
+    この順は境の後に全店がそろう日（境から 3 日目）を早めない。初日に取って不明になった店を、取っていない店より後に回すだけ。"""
     if not previous or os.environ.get("CRAWL_ALL") == "1" or time.gmtime(now).tm_wday == FULL_SWEEP_WEEKDAY:
         return None
     known = [number for number, shop in previous.items() if not shop.get("closed")]
