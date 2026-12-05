@@ -66,10 +66,10 @@
   },
   "kan": {
    "good": {
-    "day": "2026-12-03",
-    "priced": 173,
+    "day": "2026-12-05",
+    "priced": 172,
     "unknown": {
-     "unreadable": 22
+     "unreadable": 23
     }
    },
    "peak": {
@@ -98,7 +98,7 @@
     "broken": 2,
     "cause": "broken",
     "last": "2026-12-05",
-    "runs": 3,
+    "runs": 4,
     "since": "2026-12-04"
    },
    "good": {
