@@ -97,7 +97,7 @@
     "broken": 2,
     "cause": "broken",
     "last": "2026-12-08",
-    "runs": 7,
+    "runs": 8,
     "since": "2026-12-04"
    },
    "good": {
@@ -114,7 +114,7 @@
    "collapse": {
     "cause": "period",
     "last": "2026-12-08",
-    "runs": 1,
+    "runs": 2,
     "since": "2026-12-08"
    },
    "good": {
