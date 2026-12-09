@@ -280,7 +280,13 @@ def _price_values(tables, key, issues, *, min_price=0, allow_sparse=False):
                 issues.append(f"{rowpath}: プラン名が不正")
                 continue
             days = plan.get("days")
-            if not isinstance(days, list) or not days:
+            # 曜日の欄が空の行を読まなかったプラン（ジャンカラの取得の unread_days。行の数）は、残った行が 0 でもよい
+            # （配信 v2 はそのプランを外し、v3 の変換は店を不明にする）。印は 1〜20 の整数だけ
+            unread = plan.get("unread_days")
+            if unread is not None and (type(unread) is not int or not 1 <= unread <= 20):
+                issues.append(f"{rowpath}: unread_days が不正")
+                continue
+            if not isinstance(days, list) or (not days and not unread):
                 issues.append(f"{rowpath}: 曜日料金が空")
                 continue
             usable_in_plan = False

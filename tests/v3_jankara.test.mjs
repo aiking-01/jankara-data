@@ -690,6 +690,32 @@ test('CJ-04: 1 名様のタブを読めていない（solo_unread）期間は、
   assert.equal(tableFor(unread.schedule.solo, '2026-12-02'), '?');
 });
 
+test('曜日の欄が空の行があったプラン（unread_days）のある店は金額を出さない（unreadable）。残りの行だけで表を作らない', () => {
+  // 2026-12-05 のなんば本店・四条大宮駅前店: 1 名様の表の 1 行の曜日の欄が空だった。取得は行を読まずにプランに印を付ける
+  const mark = (tables) => { tables[0].plans[0].unread_days = 1; };
+  const cases = [
+    ['期間タブの通常の表', pages1202()['68'], (shop) => mark(shop.period_tables[0].regular)],
+    ['後の期間タブの通常の表', pages1202()['68'], (shop) => mark(shop.period_tables[2].regular)],
+    ['いちばん上の通常の表', pages1202()['68'], (shop) => mark(shop.regular)],
+    ['期間タブの無い店の通常の表', sourceShops.get(106), (shop) => mark(shop.regular)],
+    ['期間タブの無い店の 1 名様の表', sourceShops.get(106), (shop) => mark(shop.solo)],
+  ];
+  for (const [name, source, change] of cases) {
+    const shop = clone(source);
+    assert.equal(J.convertShop(clone(shop), { today: '2026-12-02' }).status, 'priced', name);
+    change(shop);
+    const row = J.convertShop(shop, { today: '2026-12-02' });
+    assert.equal(row.status, 'unknown', name);
+    assert.equal(row.reason, 'unreadable', name);
+    assert.match(row.detail, /曜日の欄が空/, name);
+  }
+  // 1 名様のタブの表に印があるときも同じ（表のあるタブを持つ記録を作る）
+  const tabbedSolo = clone(pages1202()['68']);
+  tabbedSolo.period_tables[0].solo = clone(tabbedSolo.period_tables[0].regular);
+  mark(tabbedSolo.period_tables[0].solo);
+  assert.equal(J.convertShop(tabbedSolo, { today: '2026-12-02' }).reason, 'unreadable');
+});
+
 test('v2 の null: 全区分が null の行は提供なし、一部だけ null の行は読めないセル "?"', () => {
   const short = priced(clone(sourceShops.get(106))).tables[0].plans.find((p) => p.name === 'ショートフリータイム');
   const rest = short.rows.find((row) => row.days.includes('rest'));

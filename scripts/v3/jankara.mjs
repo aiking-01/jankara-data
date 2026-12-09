@@ -666,7 +666,24 @@ export function unknownRow(shop, reason, detail) {
   return row;
 }
 
+// 曜日の欄が空の行があったプラン（取得の unread_days。どの曜日の金額か公式から決まらない）が、記録のどこかにあるか
+function unreadDayPlan(shop) {
+  const lists = [shop.regular, shop.solo, shop.unperiod_tables?.regular, shop.unperiod_tables?.solo,
+    ...(Array.isArray(shop.period_tables) ? shop.period_tables.flatMap((tab) => [tab?.regular, tab?.solo]) : [])];
+  for (const tables of lists) {
+    for (const table of Array.isArray(tables) ? tables : []) {
+      const plan = (table?.plans ?? []).find((item) => item?.unread_days);
+      if (plan) return plan;
+    }
+  }
+  return null;
+}
+
 function pricedRow(shop, readDate) {
+  // 曜日の欄が空の行を読まなかったプランのある店は、金額を出さない（残りの行だけで表を作ると、読めなかった曜日に
+  // ほかの行の金額・通常の金額を確定で出す。曜日を推測しない）
+  const unread = unreadDayPlan(shop);
+  if (unread) throw new Problem('unreadable', short(`曜日の欄が空の行があるプラン: ${unread.name} ${unread.hours ?? ''}`));
   const seasons = readSeasons(shop, readDate);
   const runs = seasons ? runsOf(seasons.days) : [];
   const built = []; // 作った表（番号は dedupeTables で付け替える）

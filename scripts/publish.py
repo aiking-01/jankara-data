@@ -43,6 +43,9 @@ MIN_RATIO = 0.9
 JST = timezone(timedelta(hours=9))
 # 配信 v2 を読むアプリ（v1.0.14 と今の main）が manifest に必ず要るもの。無いと manifest ごと拒む
 V2_REQUIRED = ("chains", "jankara", "bigecho", "megabig", "maneki", "kan")
+# そのうち、店の一覧を兼ねない金額だけのファイル（店は chains にある）。配れる店が 0 になったら、前回配った店を
+# 金額の表の無い記録にして配る（unpriced_shops）
+V2_PRICE_ONLY = ("bigecho", "megabig", "maneki", "kan")
 # この日数より長く公式の料金表を確かめられていない店は配らない。取得が止まっても古い金額を出し続けない
 STALE_DAYS = 14
 # ジャンカラの配信ファイルは店の一覧も兼ねる。外すと店ごと消え、料金だけ外すと「この時間は料金なし」と出て
@@ -117,25 +120,60 @@ def with_todays_periods(document: dict, now: int) -> dict:
     """ジャンカラの期間タブの店は、公開する日（日本時間）を含む期間の表を regular / solo に入れ直す。
 
     店は 3 日に 1 回しか取り直さないので、取得した日の表のままだと期間の切り替わりから最大 2 日、前の期間の表を配る。
+    その日の表に、曜日の欄が空の行があったプラン（取得の unread_days）があれば、そのプランを通常・1 名様の両方から外す
+    （jankara_periods.without_unread_plans。期間タブの無い店も同じ。印の無い店の記録は変えない）。
     """
     day = datetime.fromtimestamp(now, JST).date()
     shops = document["shops"]
+
+    def fix(shop: dict) -> dict:
+        return jankara_periods.without_unread_plans(jankara_periods.for_publish(shop, day))
+
     if isinstance(shops, dict):
-        fixed = {key: jankara_periods.for_publish(shop, day) for key, shop in shops.items()}
+        fixed = {key: fix(shop) for key, shop in shops.items()}
     else:
-        fixed = [jankara_periods.for_publish(shop, day) for shop in shops]
+        fixed = [fix(shop) for shop in shops]
     return {**document, "shops": fixed}
 
 
+def unpriced_shops(dist: Path, name: str) -> dict | None:
+    """前回配ったファイルの店を、金額の表を持たない記録にしたもの。読めない・店が無い・形が違うなら None。
+
+    2026-12: メガビッグは全店が期間料金の告知（「表示料金は11月30日までの料金」）で配れなくなったが、前回のファイルを
+    残していたので、11 月までの金額が 12 月も配布済みのアプリに出続けた。アプリは、金額の表の無い記録の店を
+    「金額を計算しない店」（公式の料金表への案内だけ）として扱う。店の数は 1 以上のままなので manifest は読まれる"""
+    try:
+        shops = json.loads(lzma.decompress((dist / f"{name}.json.xz").read_bytes()))["shops"]
+    except (OSError, lzma.LZMAError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(shops, dict) or not shops or not all(isinstance(key, str) and key for key in shops):
+        return None
+    return {key: {"regular": [], "solo": []} for key in sorted(shops)}
+
+
 def publish_file(name: str, document: dict, old: dict | None, dist: Path = DIST, *, confirmed_at: int = 0,
-                 trust_count: bool = False) -> tuple[dict | None, bool]:
-    """新しい manifest の項目と、公開できたかどうかを返す。配る店が 0 なら項目は None（manifest に載せない）。"""
+                 trust_count: bool = False, seen_at=None) -> tuple[dict | None, bool]:
+    """新しい manifest の項目と、公開できたかどうかを返す。配る店が 0 なら項目は None（manifest に載せない）。
+
+    seen_at: 店の ID から、その店の公式のページを最後に確かめた日時を返す関数（金額の無い記録で配るときの確認日時に使う）"""
     count = len(document["shops"])
     if count == 0 and old and name in V2_REQUIRED:
         # v1.0.14 と今のアプリは、この 6 つが manifest に無いと manifest 全体を読まず、全チェーンの更新が止まる。
-        # そのファイルだけ前回のものを残す（アプリは 21 日より古いチェーンの金額を使わない。v1.0.14 にはこの規則がない）
-        print(f"::error::{name}: 配れる店が 0 です。古いアプリの更新を止めないよう前回のファイルを残します", flush=True)
-        return old, True
+        # 金額だけのファイルは、元データの検査の後（trust_count）なら、前回配った店を金額の無い記録にして配る
+        # （前回の金額を残すと、期間限定の料金などで実際と違う金額を出し続ける。v1.0.14 には古いチェーンの金額を使わない規則が無い）
+        blank = unpriced_shops(dist, name) if trust_count and name in V2_PRICE_ONLY else None
+        if blank is None:
+            # 店の一覧を兼ねるファイル・検査の前・前回のファイルが読めないときは、前回のものを残す
+            print(f"::error::{name}: 配れる店が 0 です。古いアプリの更新を止めないよう前回のファイルを残します", flush=True)
+            return old, True
+        print(f"::warning::{name}: 配れる店が 0 です。前回配った {len(blank)} 店を金額の無い記録にして配ります"
+              "（古いアプリの更新を止めず、前回の金額も出さない）", flush=True)
+        document = {**document, "shops": blank}
+        count = len(blank)
+        if seen_at is not None:
+            # 「金額を配れない」と分かったのも公式のページを確かめた結果なので、その日時まで確認日時を進める
+            # （取得が止まれば進まず、鮮度の見張りが知らせる）
+            confirmed_at = max([confirmed_at, *(seen_at(key) for key in blank)])
     if count == 0 and (trust_count or not old):
         # アプリは manifest に count 0 の項目があると manifest 全体を読まない。そのチェーンだけ載せずに
         # ほかのチェーンを配る（アプリは manifest にないチェーンの金額を使わない）
@@ -199,9 +237,11 @@ def main() -> int:
         if name == "jankara":
             document = with_todays_periods(document, confirmed_at)
         # 確認日時は、料金が変わらなくても最後に公式の表を確かめた日時まで進める（アプリが古さの表示に使う）
+        seen_times = state["files"].get(seen_state.TRACKED.get(name), {})
         entry, ok = publish_file(name, document, old.get(name),
                                  confirmed_at=max(latest_seen, confirmed_at if name in confirmed else 0),
-                                 trust_count=trust_count)
+                                 trust_count=trust_count,
+                                 seen_at=lambda key, times=seen_times: min(times.get(key, 0), confirmed_at))
         if entry is not None:
             files[name] = entry
         elif name in ("chains", "jankara"):

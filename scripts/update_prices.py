@@ -25,7 +25,7 @@ from pathlib import Path
 import requests
 
 import crawl_plan
-from jankara_periods import current_period, tables_for_day  # noqa: F401  (for_publish は publish.py が使う)
+from jankara_periods import UNREAD_DAYS, current_period, tables_for_day  # noqa: F401  (for_publish は publish.py が使う)
 from bs4 import BeautifulSoup, NavigableString
 
 BASE_URL = "https://jankara.ne.jp/shop/{}/"
@@ -111,12 +111,13 @@ def parse_table(table) -> dict:
         if len(cells) != len(customers):
             raise PageError(f"料金表の列数が不一致: {len(customers)} 区分 / {len(cells)} 金額")
         day = row.find("td", class_=["wd", "hd"])
-        plan["days"].append(
-            {
-                "day": clean(day.get_text()) if day else "全日",
-                "prices": dict(zip(customers, map(parse_price, cells))),
-            }
-        )
+        label = clean(day.get_text()) if day else "全日"
+        if not label:
+            # 曜日の欄が空の行（2026-12 のなんば本店・四条大宮駅前店の 1 名様の表「夕方フリータイム」の 2 行目）。
+            # どの曜日の金額か公式のページから決まらないので、行を読まずにプランに印を付ける（UNREAD_DAYS。曜日を推測で埋めない）
+            plan[UNREAD_DAYS] = plan.get(UNREAD_DAYS, 0) + 1
+            continue
+        plan["days"].append({"day": label, "prices": dict(zip(customers, map(parse_price, cells)))})
 
     area = table.find_parent(class_="price_table_area")
     note = area.find("p", class_="price_note") if area else None
@@ -146,7 +147,7 @@ def parse_sjk_table(section) -> dict:
         prices = list(map(parse_price, price_row.select(".sjkprice__cell--price")))
         if len(prices) != len(days) * len(customers):
             raise PageError(f"スーパージャンカラの列数が不一致: 予想 {len(days) * len(customers)} / 実際 {len(prices)}")
-        plans.append({
+        plan = {
             "name": own_text(cell),
             "hours": hours.strip(),
             "last_entry": last_entry.strip(),
@@ -155,9 +156,12 @@ def parse_sjk_table(section) -> dict:
                     "day": day,
                     "prices": dict(zip(customers, prices[i * len(customers):])),
                 }
-                for i, day in enumerate(days)
+                for i, day in enumerate(days) if day
             ],
-        })
+        }
+        if "" in days:  # 曜日の欄が空の列は読まずに印を付ける（parse_table と同じ）
+            plan[UNREAD_DAYS] = days.count("")
+        plans.append(plan)
 
     note = section.find("p", class_="price_note")
     return {

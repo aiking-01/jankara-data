@@ -72,6 +72,72 @@ class PublishFileTest(unittest.TestCase):
         self.assertIs(entry, old)
         self.assertEqual((self.dist / "megabig.json.xz").read_bytes(), b"old")
 
+    def write_previous(self, name, shops):
+        data = publish.encode({"schema_version": 1, "shops": shops})
+        (self.dist / f"{name}.json.xz").write_bytes(data)
+        return {"sha256": __import__("hashlib").sha256(data).hexdigest(), "size": len(data), "count": len(shops), "checked_at": 5}
+
+    def test_price_only_required_chain_at_zero_publishes_the_previous_shops_without_prices(self):
+        # 2026-12 のメガビッグ: 全店が期間料金の告知で配れなくなったのに、前回の金額（11 月まで）を残して配り続けた
+        priced = {"regular": [{"band": "30分", "customers": ["会員"], "plans": [
+            {"name": "30分", "hours": "開店～18:00", "last_entry": "", "days": [{"day": "平日", "prices": {"会員": 250}}]}]}],
+            "solo": [], "alerts": [], "week": {"月": [540, 1740]}, "checked_at": 3}
+        for name in ("megabig", "bigecho", "maneki", "kan"):
+            with self.subTest(name=name):
+                old = self.write_previous(name, {"mb-0937": priced, "mb-0001": priced})
+                entry, ok = publish.publish_file(name, {"updated_at": 7, "shops": {}}, old, self.dist,
+                                                 confirmed_at=9000, trust_count=True)
+                self.assertTrue(ok)
+                data = (self.dist / f"{name}.json.xz").read_bytes()
+                self.assertEqual(json.loads(lzma.decompress(data)), {"schema_version": 1, "shops": {
+                    "mb-0001": {"regular": [], "solo": []}, "mb-0937": {"regular": [], "solo": []}}})
+                self.assertNotIn(b"250", lzma.decompress(data))
+                self.assertEqual(entry["count"], 2)
+                self.assertEqual(entry["size"], len(data))
+                self.assertEqual(entry["sha256"], __import__("hashlib").sha256(data).hexdigest())
+                self.assertEqual(entry["checked_at"], 9000)  # 公式を確かめた回は、確認日時を進める
+                # 次の回も 0 店なら、同じ中身のまま（確認日時だけ進む）
+                again, ok = publish.publish_file(name, {"updated_at": 8, "shops": {}}, entry, self.dist,
+                                                 confirmed_at=9999, trust_count=True)
+                self.assertTrue(ok)
+                self.assertEqual((again["sha256"], again["count"], again["checked_at"]), (entry["sha256"], 2, 9999))
+                # 確かめられなかった回（confirmed_at 0）は、確認日時を進めない
+                stale, _ = publish.publish_file(name, {"updated_at": 8, "shops": {}}, again, self.dist, trust_count=True)
+                self.assertEqual(stale["checked_at"], 9999)
+                # その店の公式のページを最後に確かめた日時（seen）まで進める。確かめた記録の無い店は数えない
+                seen, _ = publish.publish_file(name, {"updated_at": 8, "shops": {}}, stale, self.dist, trust_count=True,
+                                               seen_at=lambda key: {"mb-0937": 12345}.get(key, 0))
+                self.assertEqual((seen["checked_at"], seen["sha256"]), (12345, entry["sha256"]))
+
+    def test_zero_keeps_the_previous_file_when_it_must(self):
+        priced = {"regular": [{"band": "30分"}], "solo": []}
+        # 元データの検査の前（trust_count なし）は、金額だけのファイルも前回のものを残す
+        old = self.write_previous("megabig", {"mb-0937": priced})
+        before = (self.dist / "megabig.json.xz").read_bytes()
+        entry, ok = publish.publish_file("megabig", {"updated_at": 7, "shops": {}}, old, self.dist)
+        self.assertTrue(ok)
+        self.assertIs(entry, old)
+        self.assertEqual((self.dist / "megabig.json.xz").read_bytes(), before)
+        # 店の一覧を兼ねるファイル（chains・jankara）は、検査の後でも前回のものを残す
+        for name, empty in (("jankara", []), ("chains", [])):
+            with self.subTest(name=name):
+                data = publish.encode({"schema_version": 1, "shops": [{"id": 4}]})
+                (self.dist / f"{name}.json.xz").write_bytes(data)
+                old = {"sha256": "x", "size": len(data), "count": 1, "checked_at": 5}
+                entry, ok = publish.publish_file(name, {"updated_at": 7, "shops": empty}, old, self.dist, trust_count=True)
+                self.assertTrue(ok)
+                self.assertIs(entry, old)
+                self.assertEqual((self.dist / f"{name}.json.xz").read_bytes(), data)
+        # 前回のファイルの形が違う（店が配列・店が無い）ときも残す
+        for shops in ([{"id": "mb-0937"}], {}):
+            with self.subTest(shops=shops):
+                data = publish.encode({"schema_version": 1, "shops": shops})
+                (self.dist / "kan.json.xz").write_bytes(data)
+                old = {"sha256": "x", "size": len(data), "count": 1, "checked_at": 5}
+                entry, ok = publish.publish_file("kan", {"updated_at": 7, "shops": {}}, old, self.dist, trust_count=True)
+                self.assertIs(entry, old)
+                self.assertEqual((self.dist / "kan.json.xz").read_bytes(), data)
+
     def test_optional_chain_at_zero_is_dropped(self):
         old = {"sha256": "x", "size": 1, "count": 5, "checked_at": 5}
         (self.dist / "joyjoy.json.xz").write_bytes(b"old")
