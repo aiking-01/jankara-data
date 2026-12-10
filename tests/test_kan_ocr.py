@@ -379,16 +379,21 @@ class PlanTests(unittest.TestCase):
             self.assertNotIn("page", checks.get(f"kan-{n}", {}))
         self.assertIn("2 店に確かめていない印", self.output)
 
-    def test_a_network_failure_between_shape_failures_restarts_the_count(self):
-        # 前回は読めた店 8 店。1〜3 が形の失敗、4 が通信の失敗、5・6 が形の失敗: 通信の失敗が無ければ 5 店続いて止まるが、数え直すので止まらない
+    def test_a_network_failure_between_shape_failures_neither_counts_nor_restarts(self):
+        # 前回は読めた店 8 店。1〜3 が形の失敗、4 が通信の失敗、5・6 が形の失敗: 通信の失敗は数えも戻しもしないので、5 店目の形の失敗（kan-6）で止まる
+        # （作りが変わった回に通信の失敗が混ざっても止まり、残りの店の前回の成功の記録を残さない）
         stored = {f"kan-{n}": self.success() for n in range(1, 9)}
         timeout = requests.ReadTimeout("slow")
         page = lambda number: timeout if number == "4" else shop_page(number, panes=[] if int(number) <= 6 else None)  # noqa: E731
         _, checks = self.run_main([response(jpeg())] * 8, stored=stored, page=page, shops=8)
+        self.assertEqual(len(self.page_urls), 6)
+        self.assertEqual([checks[f"kan-{n}"]["page"]["error"] for n in (7, 8)], [plan.SHAPE_STOPPED] * 2)
+        self.assertNotIn("page", checks["kan-4"])  # 通信の失敗は書かない（前回の記録が残る）
+        # 読めた店があれば数え直す: 1〜3 が形の失敗、4 は読める、5〜7 が形の失敗 → 止まらない
+        page = lambda number: shop_page(number, panes=None if number in ("4", "8") else [])  # noqa: E731
+        _, checks = self.run_main([response(jpeg())] * 8, stored=stored, page=page, shops=8)
         self.assertEqual(len(self.page_urls), 8)
-        self.assertEqual([checks[f"kan-{n}"]["page"]["tabs"] for n in (7, 8)], [[0, 3, 6]] * 2)
         self.assertNotIn(plan.SHAPE_STOPPED, json.dumps(checks, ensure_ascii=False))
-        self.assertNotIn("page", checks["kan-4"])  # 通信の失敗は書かない
         # 記録の無い店（kan-4）の失敗は、数えない（5 店目の kan-6 で止まる）・数えを戻さない
         stored = {f"kan-{n}": self.success() for n in (1, 2, 3, 5, 6, 7)}
         _, checks = self.run_main([response(jpeg())] * 8, stored=stored, page=lambda number: shop_page(number, panes=[]), shops=8)
@@ -680,6 +685,12 @@ class PageReadTests(unittest.TestCase):
         self.assertEqual(self.read(page_html(9, (1, 4), labels={2: "年末年始料金"})), [1, 4])
         self.assertEqual(self.read(page_html(9, (1, 4, 7, 8), labels={3: "A", 4: "B"})), [1, 4, 7, 8])
         sentence = "<p>12/4〜1/3 の料金は店舗へお問い合わせください</p>"
+        boxed = '<div class="alert alert-warning">12/4〜1/3 の料金は店舗へお問い合わせください</div>'
+        plain_page = page_html(9)
+        tabs_list = plain_page[plain_page.index('<ul class="nav nav-tabs"'):plain_page.index("</ul>") + len("</ul>")]
+        campaign = '</div></div><div class="shop-card-item-block shop-card-campaign">'
+        moved = plain_page.replace(tabs_list, "", 1).replace(campaign, "</div>" + tabs_list + campaign[len("</div>"):])
+        self.assertEqual((moved.count(tabs_list), len(moved)), (1, len(plain_page)))
         cases = {
             "2 つめの見出しが年末年始料金": page_html(9, labels={2: "年末年始料金"}),
             "3 つめの見出しが違う": page_html(9, labels={3: "期間限定"}),
@@ -693,6 +704,21 @@ class PageReadTests(unittest.TestCase):
             "最後のタブの後ろ（入れ物の中）に文": page_html(9, trail=sentence),
             "最後のタブの後ろ（区画の中）に文": page_html(9, trail2=sentence),
             "最後のタブの後ろに画像": page_html(9, trail='<img src="/img/notice.png">'),
+            "最後のタブの後ろ（入れ物の中）に div の告知": page_html(9, trail=boxed),
+            "タブの入れ物の後ろ（区画の中）に div の告知": page_html(9, trail2=boxed),
+            "タブの前に div の告知": page_html(9, mid=boxed),
+            "タブとタブの間に div の告知": page_html(9, panes=[pane(1, 9, 0), boxed, pane(2, 9, 3), pane(3, 9, 6)]),
+            "最後のタブの後ろに div で包んだ画像": page_html(9, trail='<div class="alert"><img src="/img/notice.png"></div>'),
+            "section で包んだ空の div の後ろに文": page_html(9, trail2="<section><div></div>年末年始は店舗へ</section>"),
+            "区画の中にもう 1 つ区画があり、外側に文": page_html(9).replace(
+                '<div class="shop-card-item-block shop-card-tab-container">',
+                '<div class="shop-card-tab-container"><p>年末年始は店舗へ</p><div class="shop-card-item-block shop-card-tab-container">').replace(
+                '<div class="shop-card-item-block shop-card-campaign">', '</div><div class="shop-card-item-block shop-card-campaign">'),
+            "見出しのボタンがタブの入れ物の後ろ": moved,
+            "区画が div でない": page_html(9).replace('<div class="shop-card-item-block shop-card-tab-container">', '<section class="shop-card-tab-container">'),
+            "タブの入れ物が入れ子": page_html(9, panes=[pane(1, 9, 0)[:-len("</div>")], pane(2, 9, 3), "</div>", pane(3, 9, 6)]),
+            "区画の直後（次の div の前）に文": page_html(9).replace(
+                '<div class="shop-card-item-block shop-card-campaign">', '年末年始は店舗へ<div class="shop-card-item-block shop-card-campaign">'),
             "区画の class が無い": page_html(9, section="shop-card-item-block"),
             "区画の class が別の語": page_html(9, section="shop-card-item-block shop-card-tab-container-x"),
             "タブが 4 つで 4 つめの見出しが無い": page_html(9, panes=[pane(n, 9, n) for n in range(1, 5)]).replace(
@@ -705,7 +731,16 @@ class PageReadTests(unittest.TestCase):
         for name, text in cases.items():
             with self.subTest(name), self.assertRaises(plan.PageShape):
                 self.read(text)
-        # 区画の外のキャンペーンなどの文字は見ない（実物の店にある）
+        # 区画の中に、もう 1 つ同じ class の区画が入れ子でも、外側に文字が無ければ読める。区画より前の別の区画は見ない
+        nested = page_html(9, (0, 4, 7)).replace(
+            '<div class="shop-card-item-block shop-card-tab-container">',
+            '<div class="shop-card-tab-container"><div class="shop-card-item-block shop-card-tab-container">').replace(
+            '<div class="shop-card-item-block shop-card-campaign">', '</div><div class="shop-card-item-block shop-card-campaign">')
+        self.assertEqual(self.read(nested), [0, 4, 7])
+        earlier = page_html(9, (0, 4, 7)).replace(
+            '<div class="shop-card-item-block"><p>店の情報</p></div>', '<div class="shop-card-tab-container"><p>店の情報</p></div>')
+        self.assertEqual(self.read(earlier), [0, 4, 7])
+        # 区画の外のキャンペーンなどの文字は見ない（実物の店にある。区画の外の div の中の告知は見つけられない＝限界）
         self.assertEqual(self.read(page_html(9, (1, 4, 7), extra="<p>12/4〜1/3 の料金は店舗へ</p>")), [1, 4, 7])
 
     def test_things_hidden_in_comments_scripts_and_noscript_are_not_read(self):

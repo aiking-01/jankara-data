@@ -19,8 +19,9 @@ verified_at に移す（画像が読んだものと同じなら verified_at を�
 - ページは、HTML のコメント・script・style・noscript を除いてから読む。次を全部満たすときだけ tabs を書く: 入れ物 id="tabPriceCont1"〜n が
   順に 1 つずつ（2 ≦ n ≦ 8）／各タブの見出しのボタン（data-bs-target="#tabPriceContN"、N は 1〜n）が 1 つずつで、タブがちょうど 3 つなら見出しが
   順に「30分料金」「フリータイム料金」「店舗限定」、3 つでないなら、タブ 1 の見出しが「30分料金」／料金表の区画（class に shop-card-tab-container を
-  持つ最後の開始タグから、入れ物 1 の手前まで）の、タブの入れ物の外の文字が「料金表」と見出しだけ／最後の入れ物が閉じてから次の <div までに文字が無い
-  （タブの外に期間の告知を出した店を配らないため）／各タブに <img> がちょうど 1 つで、その src が
+  持つ div のうち、全部の入れ物を含むいちばん外側。div の深さで閉じるまで）から、各入れ物（これも div の深さで閉じるまで）を除いた残りの文字が
+  「料金表」と見出しだけで、画像の部品も無い（div で包んだ告知も、タブとタブの間の告知も、ここで見つかる）／区画が閉じてから次の <div までに文字が無い
+  （タブの外に期間の告知を出した店を配らないため。区画の外の div の中＝キャンペーンなど＝は見ない）／各タブに <img> がちょうど 1 つで、その src が
   https://karaokekan.net/shop2price/image/<その店の番号>/<番号> と全体で一致／ページ全体でもこの形の URL が n 回／
   タブ 1 に srcset・source・picture・iframe・object・embed・video・canvas・svg・style=・data-src・input・hidden・d-none・invisible・
   visually-hidden・collapse が無い／タブ 1 に文字が無い（文字で期間の告知を出した店を配らないため）。タブが 3 つでない店は読めたことにして
@@ -30,7 +31,8 @@ verified_at に移す（画像が読んだものと同じなら verified_at を�
 - ページの取得の通信の失敗（タイムアウトなど）は書かない。前回の記録が残り、14 日で配られなくなる
 - 「サイトの作りが変わった」の印は、保存してある page が成功の記録（tabs がある）の店が、今回は形の失敗（読めない・404・410）になったときだけ数える
   （保存してある記録が無い店・error の店の失敗は、数えもせず、数えを 0 に戻しもしない。持続して読めない店が並ぶだけで止まらないため）。
-  読めた店・通信の失敗があれば 0 に戻す。続けて MASS_GONE 店になったら取るのをやめ、この回に確かめる予定だった残りの店のうち、
+  読めた店があれば 0 に戻す（通信の失敗は、数えもせず、戻しもしない。作りが変わった回に通信の失敗が混ざっても止まるように）。
+  MASS_GONE 店になったら取るのをやめ、この回に確かめる予定だった残りの店のうち、
   保存してある page が成功の記録の店にだけ、通信せずに error を書く（前回の成功の記録を残さない＝その日から配らない）。
   記録の無い店・error の店には書かない（守るべき前回の成功が無い。次の回に普通に取りに行く）。
   通信の失敗が続けて MASS_GONE 店あれば、取るのをやめるが、何も書かない（前回の記録が残り、14 日で配られなくなる）
@@ -227,14 +229,25 @@ def _plain(fragment: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+def _div_close(text: str, start: int) -> tuple[int, int] | None:
+    """start にある <div の開始タグに対応する閉じタグの（始まり, 終わりの次）。div の深さで数える。閉じていなければ None"""
+    depth = 0
+    for tag in re.compile(r"<(/?)div\b", re.I).finditer(text, start):
+        depth += -1 if tag.group(1) else 1
+        if depth == 0:
+            end = text.find(">", tag.end())
+            return (tag.start(), end + 1) if end >= 0 else None
+    return None
+
+
 def read_kan_page(text: str, number: str) -> list[int]:
     """店ページの料金のタブの画像の番号を、タブの順に返す（2〜8 個。3 個でない店の扱いは変換の側）。形が想定と違えば PageShape。
 
     HTML のコメント・script・style・noscript を除いてから読む。入れ物 id="tabPriceCont1"〜n が 1 つずつこの順にあり、
     各タブの見出しのボタン（data-bs-target="#tabPriceContN"）が 1 つずつで、タブがちょうど 3 つなら見出しが順に
     「30分料金」「フリータイム料金」「店舗限定」、3 つでないならタブ 1 の見出しが「30分料金」であること、
-    料金表の区画の、タブの入れ物の外の文字が「料金表」と見出しだけで、最後の入れ物が閉じた後も次の <div までに文字が無いこと
-    （タブの外の文字で期間の告知を出した店を配らないため）、各タブの中に <img> が 1 つだけあってその src が店番号 number の画像の URL と
+    料金表の区画（div の深さで閉じるまで）から各入れ物（同じく閉じるまで）を除いた残りの文字が「料金表」と見出しだけで、画像の部品も無く、
+    区画が閉じた後も次の <div までに文字が無いこと（タブの外の文字で期間の告知を出した店を配らないため）、各タブの中に <img> が 1 つだけあってその src が店番号 number の画像の URL と
     全体で一致し、ページ全体でもこの形の URL が n 回のときだけ読む。タブ 1 に、画像以外の見せ方（srcset・iframe・背景の画像・input・
     隠す class など）や文字があれば読まない（文字で期間の告知を出した店を配らないため）。"""
     text = PAGE_HIDDEN.sub("", text)
@@ -269,40 +282,45 @@ def read_kan_page(text: str, number: str) -> list[int]:
             raise PageShape(f"3 つのタブの見出しが「{'・'.join(THREE_TAB_LABELS)}」ではありません（{'・'.join(labels)[:60]}）")
     elif labels[0] != _plain(FIRST_TAB_LABEL):
         raise PageShape(f"タブ 1 の見出しが「{FIRST_TAB_LABEL}」ではありません（{labels[0][:30]}）")
-    # 料金表の区画の、タブの入れ物の外の文字は「料金表」と見出しだけ。区画は、最初の見出しのボタンより前で最後に現れる、
-    # class に shop-card-tab-container を持つ開始タグから、入れ物 1 の開始タグの手前まで
-    section_end = None
+    # 各タブの範囲: 入れ物の div が、div の深さで閉じるまで。入れ物どうしは重ならない
+    spans = []  # (開始タグの始まり, 開始タグの終わり, 閉じタグの始まり, 閉じタグの終わりの次)
+    for position, (_, start, begin) in enumerate(containers, 1):
+        closed = _div_close(text, start)
+        if closed is None:
+            raise PageShape(f"タブ {position} の入れ物が閉じていません" if position < count else "最後のタブの入れ物が閉じていません")
+        if spans and spans[-1][3] > start:
+            raise PageShape(f"タブ {position} の入れ物が、前のタブの入れ物の中にあります")
+        spans.append((start, begin, closed[0], closed[1]))
+    ranges = [text[begin:end] for _, begin, end, _ in spans]
+    # 料金表の区画: 最初の見出しのボタンより前にある、class に shop-card-tab-container を持つ div のうち、全部の入れ物を含む
+    # いちばん外側（最初に現れるもの）。区画から各入れ物を除いた残りの文字は「料金表」と見出しだけで、画像の部品も無い
+    # （div で包んだ告知、タブとタブの間・最後のタブの後ろ・タブの入れ物の後ろの告知を、ここで見つける）
+    section = None  # (開始タグの終わり, 閉じタグの始まり, 閉じタグの終わりの次)
     for tag in PAGE_OPEN_TAG.finditer(text, 0, first_button):
         found = ATTR_CLASS.search(tag.group(0))
         classes = ((found.group(1) if found.group(1) is not None else found.group(2)) if found else "").split()
-        if SECTION_CLASS in classes:
-            section_end = tag.end()
-    if section_end is None:
-        raise PageShape(f"料金表の区画（class に {SECTION_CLASS} を持つタグ）がありません")
-    outside = _plain(text[section_end:containers[0][1]]) if section_end <= containers[0][1] else None
-    if outside != _plain(SECTION_HEADING) + "".join(labels) or PAGE_OUTSIDE_MEDIA.search(text[section_end:containers[0][1]]):
-        raise PageShape(f"料金表の区画に、見出し以外の文字か画像の部品があります（{(outside or '')[:60]}）")
-    # 各タブの範囲: 入れ物の開始タグの終わりから、次の入れ物の開始タグの手前まで。最後のタブは、入れ物の div が閉じるまで
-    ranges, after = [], 0
-    for index, (_, _, begin) in enumerate(containers):
-        if index + 1 < count:
-            end = containers[index + 1][1]
-        else:
-            depth, end = 1, None
-            for tag in re.finditer(r"<(/?)div\b", text[begin:], re.I):
-                depth += -1 if tag.group(1) else 1
-                if depth == 0:
-                    end = begin + tag.start()
-                    after = text.find(">", begin + tag.end()) + 1
-                    break
-            if end is None or after <= 0:
-                raise PageShape("最後のタブの入れ物が閉じていません")
-        ranges.append(text[begin:end])
-    # 最後の入れ物が閉じてから、次の <div の開始タグ（閉じタグは飛ばす）までに文字があれば、タブの外の告知かもしれない
-    following = re.compile(r"<div\b", re.I).search(text, after)
-    trailing = _plain(text[after:following.start() if following else len(text)])
-    if trailing or PAGE_OUTSIDE_MEDIA.search(text[after:following.start() if following else len(text)]):
-        raise PageShape(f"最後のタブの後ろに文字か画像の部品があります: {trailing[:60]}")
+        if SECTION_CLASS in classes and re.match(r"<div\b", tag.group(0), re.I):
+            closed = _div_close(text, tag.start())
+            if closed is not None and tag.end() <= spans[0][0] and closed[0] >= spans[-1][3]:
+                section = (tag.end(), closed[0], closed[1])
+                break
+    if section is None:
+        raise PageShape(f"料金表の区画（class に {SECTION_CLASS} を持ち、全部のタブを含む div）がありません")
+    pieces, cursor = [], section[0]
+    for start, _, _, after in spans:
+        pieces.append(text[cursor:start])
+        cursor = after
+    pieces.append(text[cursor:section[1]])
+    # 「料金表」と見出しは入れ物 1 より前にあり、入れ物と入れ物の間・最後の入れ物の後ろには文字が無い
+    outside = [_plain(piece) for piece in pieces]
+    if (outside[0] != _plain(SECTION_HEADING) + "".join(labels) or any(outside[1:])
+            or any(PAGE_OUTSIDE_MEDIA.search(piece) for piece in pieces)):
+        raise PageShape(f"料金表の区画に、見出し以外の文字か画像の部品があります（{''.join(outside)[:60]}）")
+    # 区画が閉じてから、次の <div の開始タグ（閉じタグは飛ばす）までに文字があれば、区画の外の告知かもしれない
+    following = re.compile(r"<div\b", re.I).search(text, section[2])
+    tail = text[section[2]:following.start() if following else len(text)]
+    if _plain(tail) or PAGE_OUTSIDE_MEDIA.search(tail):
+        raise PageShape(f"料金表の区画の後ろに文字か画像の部品があります: {_plain(tail)[:60]}")
     first = ranges[0]
     forbidden = PAGE_FIRST_TAB_FORBIDDEN.search(text[containers[0][1]:containers[0][2]] + first)
     if forbidden:
@@ -453,10 +471,9 @@ def main() -> None:
                         page_net_streak = 0
                         if had_success:  # 前回は読めた店が読めなくなった＝作りが変わった印。記録の無い店・前回も読めなかった店は数えない
                             page_streak += 1
-                except FetchFailed as error:  # 通信の失敗。前回の記録を残す。「続けて」の形の失敗の数えは戻す
+                except FetchFailed as error:  # 通信の失敗。前回の記録を残す。形の失敗の数えは、増やしも戻しもしない
                     failed += 1
                     page_net_streak += 1
-                    page_streak = 0
                     print(f"::warning::{target['id']}: 店のページ: {error}", flush=True)
                 except Refused as error:  # 前回の記録は残る。残りのページも画像も取らない
                     failed += 1
