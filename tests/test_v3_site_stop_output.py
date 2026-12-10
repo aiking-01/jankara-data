@@ -3,6 +3,8 @@
 実データ（source・chains.json）の写しで v2 の build（convert.mjs）・公開（publish.py）・v3 の変換を 2 回流す重い試験なので、
 巡回の関門（refresh.yml の Test parsers。test_v3_ で始まらない tests/test_*.py）には入れず、v3 の試験として別に置く。
 publish.py は時刻を固定して流す（14 日の決まりが、2 回のあいだに日をまたいで変わらないように）。
+実データの無い写し（毎日の v3 の関門 push_data.sh・data-safety.yml の「without real data」・future_tests.sh）では飛ばす。
+実データのある所（data-safety.yml の全部の試験・手元）で流れる。
 """
 from __future__ import annotations
 
@@ -29,6 +31,8 @@ RUN_PUBLISH = ("import runpy, sys, time; fixed = float(sys.argv[1]); time.time =
 
 
 @unittest.skipUnless(shutil.which("node"), "node が無い")
+@unittest.skipUnless((ROOT / "source").is_dir() and (ROOT / "chains.json").is_file(),
+                     "実データ（source・chains.json）が要ります（毎日の関門の写しには無い）")
 class OutputUnchangedTests(unittest.TestCase):
     """stopped があっても無くても、配信（v2 の build・publish、v3 の変換）の出力は 1 バイトも変わらない。"""
 
