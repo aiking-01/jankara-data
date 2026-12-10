@@ -378,11 +378,18 @@ test('パック・エンドレス・ナイトパック: 欄にプラン名、プ
   assert.deepEqual([morning.name, morning.kind, morning.window], ['朝フリータイム', 'free', { from: '05:00', to: '10:00' }]);
 });
 
-test('窓の読めないプラン（※土日祝は10時～22時）は黙って落とさず、店を unknown にする', () => {
-  const row = convert(clone(sourceShops.get(160)));
-  assert.equal(row.status, 'unknown');
-  assert.equal(row.reason, 'unreadable');
-  assert.match(row.detail, /土日祝は10時～22時/);
+test('窓の読めないプラン（※土日祝は10時～22時）は黙って金額を出さず、そのプランだけ全セル "?"（店は priced のまま）。ほかの型の読めないプランは店ごと unknown', () => {
+  const row = priced(clone(sourceShops.get(160)));
+  const pack = (table) => table.plans.filter((p) => p.name === '昼3時間パック');
+  for (const part of ['regular', 'solo']) {
+    const [plan, ...more] = pack(row.tables[row.schedule[part].periods.find((p) => typeof p.table === 'number')?.table ?? row.schedule[part].base]);
+    assert.equal(more.length, 0);
+    assert.deepEqual(plan.rows.map((r) => [r.days, r.prices]), [[['rest'], ['?', '?', '?', '?', '?']]]);
+    assert.match(plan.rows[0].label, /窓が曜日で変わる/);
+    assert.equal(plan.kind, 'pack');
+    assert.equal(plan.minutes, 180);
+    assert.deepEqual(plan.window, { from: '10:00', to: '22:00' }); // 11〜22 時と 10〜22 時の和（日ごとの窓は表せない）
+  }
   // 1 名様の欄に無いのに通常の欄と重なるプラン（欄の名前の違う 2 つの通常の欄に同じプラン）は不明のまま
   const shop = clone(sourceShops.get(106));
   shop.regular.push({ ...clone(shop.regular[0]), band: '昼2' });
@@ -690,30 +697,50 @@ test('CJ-04: 1 名様のタブを読めていない（solo_unread）期間は、
   assert.equal(tableFor(unread.schedule.solo, '2026-12-02'), '?');
 });
 
-test('曜日の欄が空の行があったプラン（unread_days）のある店は金額を出さない（unreadable）。残りの行だけで表を作らない', () => {
+test('曜日の欄が空の行があったプラン（unread_days）は、そのプランの全セルを "?"（店は priced）。残りの行だけで表を作らず、ほかのプランは今のまま', () => {
   // 2026-12-05 のなんば本店・四条大宮駅前店: 1 名様の表の 1 行の曜日の欄が空だった。取得は行を読まずにプランに印を付ける
   const mark = (tables) => { tables[0].plans[0].unread_days = 1; };
   const cases = [
     ['期間タブの通常の表', pages1202()['68'], (shop) => mark(shop.period_tables[0].regular)],
-    ['後の期間タブの通常の表', pages1202()['68'], (shop) => mark(shop.period_tables[2].regular)],
-    ['いちばん上の通常の表', pages1202()['68'], (shop) => mark(shop.regular)],
     ['期間タブの無い店の通常の表', sourceShops.get(106), (shop) => mark(shop.regular)],
     ['期間タブの無い店の 1 名様の表', sourceShops.get(106), (shop) => mark(shop.solo)],
   ];
   for (const [name, source, change] of cases) {
     const shop = clone(source);
-    assert.equal(J.convertShop(clone(shop), { today: '2026-12-02' }).status, 'priced', name);
+    const before = priced(clone(shop), '2026-12-02');
     change(shop);
-    const row = J.convertShop(shop, { today: '2026-12-02' });
-    assert.equal(row.status, 'unknown', name);
-    assert.equal(row.reason, 'unreadable', name);
-    assert.match(row.detail, /曜日の欄が空/, name);
+    const row = priced(shop, '2026-12-02');
+    // 印のあるプラン（表の最初のプラン）だけが違う。全セルが "?" の 1 行（曜日は推測しない）で、理由が label に残る
+    const diffs = [];
+    row.tables.forEach((table, ti) => table.plans.forEach((plan, pi) => {
+      const was = before.tables[ti]?.plans[pi];
+      if (JSON.stringify(plan) !== JSON.stringify(was)) diffs.push([ti, pi, plan]);
+    }));
+    assert.ok(diffs.length >= 1, name);
+    for (const [, , plan] of diffs) {
+      assert.equal(plan.rows.length, 1, name);
+      assert.deepEqual(plan.rows[0].days, ['rest'], name);
+      assert.ok(plan.rows[0].prices.every((cell) => cell === '?'), name);
+      assert.match(plan.rows[0].label, /曜日の欄が空/, name);
+    }
+    assert.deepEqual(row.schedule.regular, before.schedule.regular, name);
+  }
+  // 期間タブのある店のいちばん上の表と、取得した日でないタブ（表を置かないタブ）の表は、表を作るのに使わないので、印があっても出力は同じ
+  const baseline = priced(clone(pages1202()['68']), '2026-12-02');
+  const topOnly = clone(pages1202()['68']);
+  mark(topOnly.regular);
+  assert.deepEqual(priced(topOnly, '2026-12-02'), baseline, 'いちばん上の表');
+  for (const index of [1, 2]) {
+    const later = clone(pages1202()['68']);
+    assert.ok(later.period_tables[index].regular.length > 0, `タブ ${index} に表がある`);
+    mark(later.period_tables[index].regular);
+    assert.deepEqual(priced(later, '2026-12-02'), baseline, `取得した日でないタブ ${index}`);
   }
   // 1 名様のタブの表に印があるときも同じ（表のあるタブを持つ記録を作る）
   const tabbedSolo = clone(pages1202()['68']);
   tabbedSolo.period_tables[0].solo = clone(tabbedSolo.period_tables[0].regular);
   mark(tabbedSolo.period_tables[0].solo);
-  assert.equal(J.convertShop(tabbedSolo, { today: '2026-12-02' }).reason, 'unreadable');
+  assert.equal(J.convertShop(tabbedSolo, { today: '2026-12-02' }).status, 'priced');
 });
 
 test('v2 の null: 全区分が null の行は提供なし、一部だけ null の行は読めないセル "?"', () => {
@@ -788,9 +815,9 @@ test('営業時間（画面で見つけた件）: 「11:00〜5:00（土日祝10:
   for (const day of ['sat', 'sun', 'hol']) assert.deepEqual(hours.week[day], ['10:00', '29:00'], day);
   assert.equal(hours.week.pre_hol, undefined);
   assert.deepEqual(J.parseHours('11:00〜5:00（土日祝8:00〜）').week.sun, ['08:00', '29:00']);
-  // 実データの 160 番（窓の読めないプランがあって unknown の店。unknown の行にも営業時間を写す）
+  // 実データの 160 番（窓の読めないプランがあって、そのプランだけ "?" の店）
   const row = convert(clone(sourceShops.get(160)));
-  assert.equal(row.status, 'unknown');
+  assert.equal(row.status, 'priced');
   assert.deepEqual(row.hours.week.sat, ['10:00', '29:00']);
   assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
 });
@@ -856,6 +883,145 @@ test('最終受付が読めないプランは "?"（そのプランはどの入�
   assert.deepEqual(table.plans[1].last_entry, [{ days: ['rest'], at: '27:00' }, { days: ['fri', 'sat', 'pre_hol'], at: '26:30' }]);
 });
 
+// ---- 読めないプランだけ不明にする（曜日の欄が空の行・窓が曜日で変わるプラン） ----
+
+const Q5 = ['?', '?', '?', '?', '?'];
+// 表の中のプランを名前で探す
+const findPlans = (row, part, name, date = '2026-12-02') => {
+  const index = tableFor(row.schedule[part], date);
+  assert.equal(typeof index, 'number', `${part} ${date}`);
+  return row.tables[index].plans.filter((p) => p.name === name);
+};
+const v2plan = (name, hours, lastEntry, days) => ({ name, hours, last_entry: lastEntry, days: days.map(([day, n]) => ({ day, prices: price(n) })) });
+const dayTable = (plans, extra = {}) => ({ band: '昼', customers: ['学生会員', '学生', '会員', 'シニア', '一般'], note: '', plans, ...extra });
+
+test('96・187 の型: 1 名様の表の夕方フリータイムの曜日の欄が空の行 → そのプラン・その表だけ全セル "?"。通常の表の同じプランとほかのプランは金額のまま', () => {
+  const regular = dayTable([
+    v2plan('30分', '開店～19時', '', [['平日', 280], ['金土日祝祝前', 310]]),
+    v2plan('夕方フリータイム', '16時～21時', '19時', [['平日', 1710], ['金日祝祝前', 3080]]),
+  ], { note: '※土曜日の夕方フリータイムは実施しておりません。' });
+  const soloPlan = v2plan('夕方フリータイム', '16時～21時', '19時', [['平日', 1960]]);
+  soloPlan.unread_days = 1; // 2 行目の曜日の欄が空
+  const solo = dayTable([v2plan('30分', '開店～19時', '', [['平日', 400], ['金土日祝祝前', 500]]), soloPlan], { note: regular.note });
+  const row = priced(baseShop({ regular: [regular], solo: [solo] }), '2026-12-02');
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+  const [soloEvening] = findPlans(row, 'solo', '夕方フリータイム');
+  assert.deepEqual(soloEvening.rows.map((r) => [r.days, r.prices]), [[['rest'], Q5]]); // 曜日を推測しない。注記の土曜の行も足さない
+  assert.match(soloEvening.rows[0].label, /曜日の欄が空/);
+  assert.deepEqual(soloEvening.window, { from: '16:00', to: '21:00' });
+  assert.equal(soloEvening.last_entry, '19:00');
+  // 1 名様の表のほかのプランは金額のまま
+  const [soloUnit] = findPlans(row, 'solo', '30分');
+  assert.deepEqual(soloUnit.rows.map((r) => r.prices[4]), [440, 540]);
+  // 通常の表の夕方フリータイムは今までどおり（平日 1710、金日祝祝前 3080、土曜は提供なし）
+  const [regEvening] = findPlans(row, 'regular', '夕方フリータイム');
+  assert.deepEqual(regEvening.rows.map((r) => [r.days.join(), r.prices[4]]), [['rest', 1750], ['fri,sun,pre_hol', 3120], ['sat', null], ['hol', '?']]);
+  // 印をつけない同じデータは、1 名様の夕方フリータイムも金額（印の効果だけを見る）
+  soloPlan.unread_days = undefined;
+  soloPlan.days.push({ day: '金日祝祝前', prices: price(3300) });
+  const same = priced(baseShop({ regular: [regular], solo: [solo] }), '2026-12-02');
+  assert.ok(findPlans(same, 'solo', '夕方フリータイム')[0].rows.some((r) => typeof r.prices[4] === 'number'));
+});
+
+test('105 の型: hours が「15時～22時【金土日祝祝前】15時～21時」→ 窓は 2 つの和（15〜22 時）、全セル "?"。1 名様の表の同じ名前のプランも全セル "?"。ほかのプランは金額のまま', () => {
+  const variant = '15時～22時【金土日祝祝前】15時～21時';
+  const regular = dayTable([
+    v2plan('30分', '開店～19時', '', [['平日', 210], ['金土日祝祝前', 490]]),
+    v2plan('夕方フリータイム', variant, '19時', [['平日', 1300], ['金土日祝祝前', 2480]]),
+  ]);
+  const solo = dayTable([
+    v2plan('30分', '開店～19時', '', [['平日', 280], ['金土日祝祝前', 590]]),
+    v2plan('夕方フリータイム', '15時～22時', '19時', [['平日', 1700], ['金土日祝祝前', 2880]]),
+  ]);
+  const row = priced(baseShop({ regular: [regular], solo: [solo] }), '2026-12-02');
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+  for (const part of ['regular', 'solo']) {
+    const plans = findPlans(row, part, '夕方フリータイム');
+    assert.equal(plans.length, 1, part);
+    assert.deepEqual(plans[0].rows.map((r) => [r.days, r.prices]), [[['rest'], Q5]], part);
+    assert.deepEqual(plans[0].window, { from: '15:00', to: '22:00' }, part);
+    assert.equal(plans[0].last_entry, '19:00', part);
+    assert.match(plans[0].rows[0].label, /窓が曜日で変わる/, part);
+    assert.ok(findPlans(row, part, '30分')[0].rows.every((r) => r.prices.every((c) => typeof c === 'number')), part);
+  }
+  // 窓の和: 週末の窓のほうが広い・始まりが違う並びも、いちばん外側
+  for (const [hours, from, to] of [['15時～21時【金土日祝祝前】15時～22時', '15:00', '22:00'], ['11時～22時【土日】10時～21時', '10:00', '22:00'], ['10時～5時【金土】12時～6時', '10:00', '30:00']]) {
+    const shop = baseShop({ regular: [dayTable([v2plan('夕方フリータイム', hours, '', [['平日', 1300], ['土日祝', 2480]])])], solo: [] });
+    const plan = findPlans(priced(shop, '2026-12-02'), 'regular', '夕方フリータイム')[0];
+    assert.deepEqual(plan.window, { from, to }, hours);
+    assert.deepEqual(plan.rows[0].prices, Q5, hours);
+  }
+});
+
+test('160 の型: プラン名が窓「11時～22時」、hours が「※金土日祝祝前は10時～22時」→ パック（欄の名前）の窓は和（10〜22 時）、全セル "?"。1 名様の表の同じ欄のパックも全セル "?"', () => {
+  const regular = dayTable([v2plan('11時～22時', '※金土日祝祝前は10時～22時', '19時', [['平日', 880], ['金土日祝祝前', 1980]])], { band: '昼3時間パック' });
+  const solo = dayTable([v2plan('10時～22時', '', '19時', [['平日', 1080], ['金土日祝祝前', 2460]])], { band: '昼3時間パック' });
+  const other = dayTable([v2plan('昼フリータイム', '11時～19時', '16時', [['平日', 1080], ['金土日祝祝前', 1880]])]);
+  const row = priced(baseShop({ regular: [other, regular], solo: [solo] }), '2026-12-02');
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+  for (const part of ['regular', 'solo']) {
+    const plans = findPlans(row, part, '昼3時間パック');
+    assert.equal(plans.length, 1, part);
+    assert.equal(plans[0].kind, 'pack');
+    assert.equal(plans[0].minutes, 180);
+    assert.deepEqual(plans[0].window, { from: '10:00', to: '22:00' }, part);
+    assert.deepEqual(plans[0].rows.map((r) => [r.days, r.prices]), [[['rest'], Q5]], part);
+    assert.ok(findPlans(row, part, '昼フリータイム')[0].rows.every((r) => r.prices.every((c) => typeof c === 'number')), part);
+  }
+});
+
+test('窓が曜日で変わる型でも、曜日か窓のどちらかを読めない文・窓が 1 つだけの文・単位料金の窓は、今までどおり店ごと unreadable', () => {
+  // 2 つの窓が離れている・和が 24 時間を超える・開店／閉店の端を持つ文も、窓を和にせず店ごと unreadable（conversion_error にしない）
+  const hoursList = ['15時～22時【金土日祝祝前】', 'いつでも【金土日祝祝前】15時～21時', '15時～22時【あいう】15時～21時', '15時～22時 ※土日祝は',
+    '15時～17時【金土日祝祝前】19時～21時', '11時～22時【土】5時～8時', '5時～20時【金土日祝祝前】18時～6時', '開店～19時【金土日祝祝前】開店～18時'];
+  for (const hours of hoursList) {
+    const row = convert(baseShop({ regular: [dayTable([v2plan('夕方フリータイム', hours, '', [['平日', 1300], ['土日祝', 2480]])])] }));
+    assert.equal(row.status, 'unknown', hours);
+    assert.equal(row.reason, 'unreadable', hours);
+    assert.match(row.detail, /プランの窓を読めない/, hours);
+  }
+  // 名前が窓の型（160 の型）の離れた窓
+  const farNamed = convert(baseShop({ regular: [dayTable([v2plan('11時～13時', '※金土日祝祝前は20時～22時', '', [['平日', 880], ['金土日祝祝前', 1980]])], { band: '昼3時間パック' })] }));
+  assert.equal(farNamed.reason, 'unreadable');
+  assert.match(farNamed.detail, /プランの窓を読めない/);
+  // 接している窓（18 時で終わる窓と 18 時から始まる窓）と重なる窓は和にする
+  for (const [hours, from, to] of [['11時～18時【金】18時～22時', '11:00', '22:00'], ['11時～19時【金】17時～22時', '11:00', '22:00'], ['11時～22時【金土】13時～20時', '11:00', '22:00']]) {
+    const shop = baseShop({ regular: [dayTable([v2plan('夕方フリータイム', hours, '', [['平日', 1300], ['土日祝', 2480]])])], solo: [] });
+    assert.deepEqual(findPlans(priced(shop, '2026-12-02'), 'regular', '夕方フリータイム')[0].window, { from, to }, hours);
+  }
+  // 同じ名前のプランの窓が、文の窓の和と離れている（1 名様の表の窓が文と重ならない）ときも、店ごと unreadable
+  const apart = convert(baseShop({
+    regular: [dayTable([v2plan('夕方フリータイム', '15時～22時【金土日祝祝前】15時～21時', '', [['平日', 1300], ['土日祝', 2480]])])],
+    solo: [dayTable([v2plan('夕方フリータイム', '5時～8時', '', [['平日', 1700], ['土日祝', 2880]])])],
+  }));
+  assert.equal(apart.reason, 'unreadable');
+  // 窓の文が 1 名様の表だけにあるとき（通常の表は読める）: 両方の表のそのプランが全セル "?"。label は文のある表を事実どおりに言う
+  const soloOnly = priced(baseShop({
+    regular: [dayTable([v2plan('夕方フリータイム', '15時～22時', '', [['平日', 1000], ['土日祝', 2000]])])],
+    solo: [dayTable([v2plan('夕方フリータイム', '15時～22時【金土日祝祝前】15時～21時', '', [['平日', 1300], ['土日祝', 2480]])])],
+  }), '2026-12-02');
+  const [regOfSolo] = findPlans(soloOnly, 'regular', '夕方フリータイム');
+  const [soloOfSolo] = findPlans(soloOnly, 'solo', '夕方フリータイム');
+  assert.deepEqual(regOfSolo.rows.map((r) => [r.days, r.prices]), [[['rest'], Q5]]);
+  assert.deepEqual(soloOfSolo.rows.map((r) => [r.days, r.prices]), [[['rest'], Q5]]);
+  assert.match(regOfSolo.rows[0].label, /^不明: ほかの表（1 名様の表）で窓が曜日で変わる（夕方フリータイム 15時～22時【金土日祝祝前】15時～21時）$/);
+  assert.match(soloOfSolo.rows[0].label, /^不明: 窓が曜日で変わる（/);
+  // 逆（通常の表だけに文がある）
+  const regOnly = priced(baseShop({
+    regular: [dayTable([v2plan('夕方フリータイム', '15時～22時【金土日祝祝前】15時～21時', '', [['平日', 1300], ['土日祝', 2480]])])],
+    solo: [dayTable([v2plan('夕方フリータイム', '15時～22時', '', [['平日', 1000], ['土日祝', 2000]])])],
+  }), '2026-12-02');
+  assert.match(findPlans(regOnly, 'solo', '夕方フリータイム')[0].rows[0].label, /^不明: ほかの表（通常の表）で窓が曜日で変わる（/);
+  assert.match(findPlans(regOnly, 'regular', '夕方フリータイム')[0].rows[0].label, /^不明: 窓が曜日で変わる（/);
+  // 名前の違うプランは巻き込まない
+  const mixed = priced(baseShop({
+    regular: [dayTable([v2plan('夕方フリータイム', '15時～22時【金土日祝祝前】15時～21時', '', [['平日', 1300], ['土日祝', 2480]]), v2plan('昼フリータイム', '11時～19時', '', [['平日', 1000], ['土日祝', 2000]])])],
+    solo: [dayTable([v2plan('夜フリータイム', '19時～5時', '', [['平日', 1500], ['土日祝', 2500]])])],
+  }), '2026-12-02');
+  assert.ok(findPlans(mixed, 'solo', '夜フリータイム')[0].rows.every((r) => r.prices.every((c) => typeof c === 'number')));
+  assert.ok(findPlans(mixed, 'regular', '昼フリータイム')[0].rows.every((r) => r.prices.every((c) => typeof c === 'number')));
+});
+
 // ---- 全体 ----
 
 test('16 店を変換して書き出す: 検査に通り、同じ入力は同じバイト列になる', () => {
@@ -863,8 +1029,8 @@ test('16 店を変換して書き出す: 検査に通り、同じ入力は同じ
   const result = J.convertJankara(source, { today: TODAY });
   assert.equal(result.rows.length, 16);
   assert.deepEqual(result.skipped, []);
-  // 不明は 160 番（窓の読めないプラン）だけ。253 番（朝フリータイムが 1 名様の欄と重なる）は 2026-12-02 から読める
-  assert.deepEqual(result.counts, { priced: 15, 'unknown:unreadable': 1 });
+  // 160 番（窓の読めないプラン）も priced（そのプランだけ全セル "?"）。253 番（朝フリータイムが 1 名様の欄と重なる）は 2026-12-02 から読める
+  assert.deepEqual(result.counts, { priced: 16 });
   const dir = mkdtempSync(join(tmpdir(), 'v3-jankara-'));
   try {
     const first = join(dir, 'a', 'jankara.jsonl');
@@ -899,7 +1065,7 @@ test('コマンド: --source --out --today で書き、lib の検査に通る（
     const out = join(dir, 'build', 'v3', 'jankara.jsonl');
     const run = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'jankara.mjs'), '--source', join(FIXTURES, 'source_shops.json'), '--out', out, '--today', TODAY], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
-    assert.match(run.stdout, /"priced":15/);
+    assert.match(run.stdout, /"priced":16/);
     assert.doesNotMatch(run.stdout, /conversion_error/); // writeLines が検査に通らない行を置き換えていない
     const check = spawnSync(process.execPath, [join(ROOT, 'scripts', 'v3', 'lib.mjs'), 'check', out], { encoding: 'utf8' });
     assert.equal(check.status, 0, check.stdout + check.stderr);

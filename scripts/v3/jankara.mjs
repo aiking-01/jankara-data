@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ATTRS, CUSTOMERS, UNITS, WEEK,
   addDays, canonicalJson, categoryOf, clockToMinutes, completeRows, dedupeTables, isDate, jstDate, mergePeriods,
-  minutesToClock, parseClock, parseLastEntry, parseWindow, rowsFromV2, unknownOrder, validateRow, weekdayOf, writeLines,
+  labelToDays, minutesToClock, parseClock, parseLastEntry, parseWindow, rowsFromV2, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
 import { loadPolicies, nationalHolidays } from './common.mjs';
 
@@ -335,8 +335,69 @@ function planRows(plan, customers) {
   return completeRows(rows, '?');
 }
 
-function buildPlan(v2table, v2plan, customers) {
+// 読めないプラン（全部のセルを "?" にしたもの）。表の注記（applyNote）は、行を足さずに素通りする
+const UNKNOWN_PLANS = new WeakSet();
+
+// 読めないプランの行（SPEC 5.8・9.6 のセル "?"）。曜日を推測せず、1 行の rest に全区分 "?"。label に理由を残す（表示用）
+function unknownRows(reason, customers) {
+  return [{ label: short(`不明: ${reason}`), days: ['rest'], prices: customers.map(() => '?') }];
+}
+
+// 窓 2 つの和（どちらかに入る時刻が入る、いちばん外側の窓）。始まりは早いほう、終わりは遅いほう。
+// 2 つの窓が重なるか接している（間にすき間が無い）ときだけ作る。離れた窓・和が 24 時間を超える・終わりが翌々日に入る窓、
+// 開店・閉店の端を持つ窓（端が同じ窓どうし以外）は null（呼び出し側が「窓を読めない」にする。すき間の時刻まで窓にしない）
+function joinWindows(a, b) {
+  if (sameJson(a, b)) return { ...a };
+  const edges = [a.from, a.to, b.from, b.to];
+  if (edges.some((edge) => edge === 'OPEN' || edge === 'CLOSE')) return null;
+  const [from1, to1, from2, to2] = edges.map(clockToMinutes);
+  if (Math.max(from1, from2) > Math.min(to1, to2)) return null; // 離れている
+  const from = Math.min(from1, from2);
+  const to = Math.max(to1, to2);
+  if (to - from > 1440 || to > 2880) return null;
+  return { from: minutesToClock(from), to: minutesToClock(to) };
+}
+
+// 窓が曜日で変わるプラン（2 つの型。どちらも今までは「プランの窓を読めない」で店ごと不明）:
+// - hours が「15時～22時【金土日祝祝前】15時～21時」（窓 【曜日】 窓。プランの名前は窓ではない）
+// - プランの名前が窓「11時～22時」で、hours が「※金土日祝祝前は10時～22時」（名前の窓 ＋ 曜日の窓。プラン名は欄の名前）
+// 日ごとの窓は表せないので、読めるのは「どの日でも入れない時刻」まで: 窓は 2 つの窓の和にし、プランは全セル "?" にする
+// （和の外の時刻は確実に使えない。和の中は日によって使えるかが決まらないので、その入店ではエンジンがそのプランを不明の選択肢にし、
+// 「最安」の印を付けない。店の要約は不明のプランを除いた確定の金額になる（SPEC 9.11）。窓の外の入店では今までどおり確定の金額と印が出る）。
+// 2 つの窓も曜日も読めて、2 つの窓が重なるか接している形だけ。それ以外の文は null（今までどおり「窓を読めない」）
+function variantWindow(v2table, v2plan) {
+  const hours = compact(v2plan.hours);
+  const named = parseWindow(v2plan.name);
+  let name = null;
+  let windows = null;
+  let match = /^(.+?)[【[]([^】\]]+)[】\]](.+)$/.exec(hours);
+  if (match && !named) {
+    const days = labelToDays(match[2]);
+    const first = parseWindow(match[1]);
+    const second = parseWindow(match[3]);
+    if (days && !days.includes('rest') && first && second) {
+      name = v2plan.name;
+      windows = [first, second];
+    }
+  }
+  match = name === null ? /^※?(.+?)は(.+)$/.exec(hours) : null;
+  if (match && named) {
+    const days = labelToDays(match[1]);
+    const second = parseWindow(match[2]);
+    if (days && !days.includes('rest') && second) {
+      name = v2table.band;
+      windows = [named, second];
+    }
+  }
+  if (name === null) return null;
+  const window = joinWindows(windows[0], windows[1]);
+  if (!window) return null;
+  return { name, window, text: short(`${v2plan.name} ${v2plan.hours ?? ''}`.trim()) };
+}
+
+function buildPlan(v2table, v2plan, customers, { variants = null, part = null } = {}) {
   const band = v2table.band;
+  let unknown = v2plan.unread_days ? '曜日の欄が空の行があり読めない' : null; // 全セルを "?" にする理由
   const unit = /^(\d+)分$/.exec(compact(v2plan.name));
   let kind;
   let name;
@@ -354,14 +415,30 @@ function buildPlan(v2table, v2plan, customers) {
     // 欄にプラン名、プランの名前に窓の表記が入る型（エンドレス・パック）と、プランの名前と hours が別の型
     const byHours = v2plan.hours ? parseWindow(v2plan.hours) : null;
     const byName = parseWindow(v2plan.name);
+    const variant = variantWindow(v2table, v2plan);
     if (byHours && !byName) {
       window = byHours;
       name = v2plan.name;
     } else if (byName && !v2plan.hours) {
       window = byName;
       name = band;
+    } else if (variant) {
+      window = variant.window;
+      name = variant.name;
+      unknown ??= `窓が曜日で変わる（${variant.text}）`;
     } else {
       throw new Problem('unreadable', short(`プランの窓を読めない: ${band} ${v2plan.name} ${v2plan.hours}`));
+    }
+    // 同じ名前のプランの窓が、記録のほかの所（通常の表・1 名様の表）で曜日によって変わる文のとき、こちらの表の窓はその文と食い違う
+    // （片方の表には曜日の違いの注記が無い）ので、どちらが正しいか決められない。窓は両方の和、金額は全セル "?"。
+    // 和を作れない（離れている）ときは、窓を読めない（店ごと unreadable）
+    const other = variant ? null : variants?.get(name);
+    if (other) {
+      const joined = other.window && joinWindows(window, other.window);
+      if (!joined) throw new Problem('unreadable', short(`プランの窓を読めない: ${band} ${name} ${other.text}`));
+      window = joined;
+      const names = [...other.parts].map((kind) => (kind === 'solo' ? '1 名様の表' : '通常の表')).join('・');
+      unknown ??= other.parts.has(part) ? `同じ名前のプランで窓が曜日で変わる（${names}。${other.text}）` : `ほかの表（${names}）で窓が曜日で変わる（${other.text}）`;
     }
     const pack = /(\d+)時間パック/.exec(compact(name));
     if (pack) {
@@ -373,7 +450,8 @@ function buildPlan(v2table, v2plan, customers) {
       kind = 'free';
     }
   }
-  const plan = { kind, name, category: categoryOf(name, kind === 'unit' ? 'unit' : 'free'), group: band, ...extra, rows: planRows(v2plan, customers) };
+  const plan = { kind, name, category: categoryOf(name, kind === 'unit' ? 'unit' : 'free'), group: band, ...extra, rows: unknown ? unknownRows(unknown, customers) : planRows(v2plan, customers) };
+  if (unknown) UNKNOWN_PLANS.add(plan);
   if (kind !== 'unit') plan.window = window;
   const lastEntry = parseLastEntry(v2plan.last_entry, window);
   if (lastEntry === undefined) plan.last_entry = '?';
@@ -438,6 +516,7 @@ function applyNote(note, built) {
   if (!targets.length) throw new Problem('notice_unclear', short(`注記のプランが表に無い: ${note}`));
   for (const { plan, window } of targets) {
     if (plan.kind === 'unit') throw new Problem('notice_unclear', short(`単位料金への注記: ${note}`));
+    if (UNKNOWN_PLANS.has(plan)) continue; // 全セルが "?" のプランに、注記の日の行は足さない
     const label = `注記: ${match[1]}`;
     if (match[3] === undefined) {
       plan.rows = restrictRows(plan.rows, days, null, label); // 実施しない日
@@ -449,13 +528,13 @@ function applyNote(note, built) {
 }
 
 // v2 の表の並び（欄ごと）→ v3 の表 1 つ。表せなければ Problem
-export function buildTable(v2tables) {
+export function buildTable(v2tables, { variants = null, part = null } = {}) {
   const customerSets = v2tables.map((table) => orderCustomers(table.customers));
   const tableCustomers = customerSets.reduce((best, set) => (set.length > best.length ? set : best));
   const built = [];
   const notes = [];
   v2tables.forEach((table, i) => {
-    const group = table.plans.map((plan) => buildPlan(table, plan, customerSets[i]));
+    const group = table.plans.map((plan) => buildPlan(table, plan, customerSets[i], { variants, part }));
     for (const { plan } of group) if (!sameJson(customerSets[i], tableCustomers)) plan.customers = customerSets[i];
     if (table.note) {
       applyNote(table.note, group);
@@ -666,28 +745,47 @@ export function unknownRow(shop, reason, detail) {
   return row;
 }
 
-// 曜日の欄が空の行があったプラン（取得の unread_days。どの曜日の金額か公式から決まらない）が、記録のどこかにあるか
-function unreadDayPlan(shop) {
-  const lists = [shop.regular, shop.solo, shop.unperiod_tables?.regular, shop.unperiod_tables?.solo,
-    ...(Array.isArray(shop.period_tables) ? shop.period_tables.flatMap((tab) => [tab?.regular, tab?.solo]) : [])];
-  for (const tables of lists) {
+// 店の記録のすべての表の並び（いちばん上の表・期間の外の表・期間タブの表）。part は通常（regular）か 1 名様（solo）
+function tableLists(shop) {
+  const lists = [['regular', shop.regular], ['solo', shop.solo], ['regular', shop.unperiod_tables?.regular], ['solo', shop.unperiod_tables?.solo]];
+  if (Array.isArray(shop.period_tables)) for (const tab of shop.period_tables) lists.push(['regular', tab?.regular], ['solo', tab?.solo]);
+  return lists;
+}
+
+// 窓が曜日で変わるプラン（variantWindow）の名前 → {window（2 つの窓の和。和を作れなければ null）, text, parts（文のあった表の種類
+// regular・solo）}。記録のどこかにあれば、同じ名前のプランがほかの表（1 名様の表）にあっても不明にする（buildPlan の variants）
+function collectVariants(shop) {
+  const out = new Map();
+  for (const [part, tables] of tableLists(shop)) {
     for (const table of Array.isArray(tables) ? tables : []) {
-      const plan = (table?.plans ?? []).find((item) => item?.unread_days);
-      if (plan) return plan;
+      for (const plan of table?.plans ?? []) {
+        if (/^(\d+)分$/.test(compact(plan?.name))) continue;
+        const found = variantWindow(table, plan);
+        if (!found) continue;
+        const have = out.get(found.name);
+        if (!have) out.set(found.name, { window: found.window, text: found.text, parts: new Set([part]) });
+        else {
+          have.window = have.window && joinWindows(have.window, found.window);
+          have.parts.add(part);
+        }
+      }
     }
   }
-  return null;
+  return out;
 }
 
 function pricedRow(shop, readDate) {
-  // 曜日の欄が空の行を読まなかったプランのある店は、金額を出さない（残りの行だけで表を作ると、読めなかった曜日に
-  // ほかの行の金額・通常の金額を確定で出す。曜日を推測しない）
-  const unread = unreadDayPlan(shop);
-  if (unread) throw new Problem('unreadable', short(`曜日の欄が空の行があるプラン: ${unread.name} ${unread.hours ?? ''}`));
+  // 曜日の欄が空の行を読まなかったプラン（取得の unread_days）と、窓が曜日で変わるプラン（variantWindow）は、店ごと不明にせず、
+  // そのプランの全セルを "?" にする（buildPlan）。残りの行だけで表を作ると、読めなかった曜日にほかの行の金額・通常の金額を
+  // 確定で出すので、行は読まずに全部 "?"。入店がそのプランの窓・最終受付に入る見積りでは、エンジンが不明の選択肢を出し、「最安」の印を
+  // 付けない（SPEC 9.12 の A43b）。店の要約（一覧の金額）は、不明のプランを除いた確定の金額になる（SPEC 9.11。一覧に「?」を付けるかは
+  // アプリの側）。窓の外の入店では、今までどおり確定の金額と「最安」の印が出る
+  const variants = collectVariants(shop);
+  const options = (part) => ({ variants, part });
   const seasons = readSeasons(shop, readDate);
   const runs = seasons ? runsOf(seasons.days) : [];
   const built = []; // 作った表（番号は dedupeTables で付け替える）
-  const take = (v2tables) => built.push(buildTable(v2tables)) - 1;
+  const take = (v2tables, part) => built.push(buildTable(v2tables, options(part))) - 1;
   const tabs = Array.isArray(shop.period_tables) && shop.period_tables.length ? shop.period_tables : null;
   let parts; // {regular, solo?}: tabs が無ければ表の番号、あれば期間タブごとの表の番号か "?"
   let lazy = null; // {regular, solo}: 期間タブごとに、取得した日を含まないタブなので "?" にしたか（CJ-01・FIXCONV-02）
@@ -697,8 +795,8 @@ function pricedRow(shop, readDate) {
     const regular = uniqueTables(shop.regular, 'period_undatable');
     if (!regular.length) throw new Problem('unreadable', '通常料金の表が無い');
     const solo = uniqueTables(shop.solo, 'period_undatable');
-    parts = { regular: take(regular) };
-    if (solo.length) parts.solo = take(overlay(regular, solo));
+    parts = { regular: take(regular, 'regular') };
+    if (solo.length) parts.solo = take(overlay(regular, solo), 'solo');
   } else {
     const un = shop.unperiod_tables ?? { regular: [], solo: [] };
     const regs = tabs.map((tab) => (tab.regular?.length ? uniqueTables([...tab.regular, ...(un.regular ?? [])], 'unreadable') : null));
@@ -706,7 +804,7 @@ function pricedRow(shop, readDate) {
     // 期間タブの中身は、公式のページを開いた後にスクリプトが読み込む（店のページの loadTab）。取得が読む静的な HTML では、
     // どのタブの入れ物にも「取得した時点の期間」の表が入っている（CJ-01・FIXCONV-02。liveTabIndex の説明）。
     // 2026-12-02 と 12-04 の全店で、3 つの表が同じだった
-    const regTables = regs.map((v2tables) => (v2tables ? buildTable(v2tables) : null));
+    const regTables = regs.map((v2tables) => (v2tables ? buildTable(v2tables, options('regular')) : null));
     const unSolo = uniqueTables(un.solo, 'unreadable');
     // 1 名様の欄が、どれかの期間タブにあれば、欄の無い期間は "?"（06 §3。未掲載か通常と同じか公式から決まらない）。
     // どの期間タブにも無く、タブの外に 1 名様の表があれば、それを全期間に使う。
@@ -741,7 +839,7 @@ function pricedRow(shop, readDate) {
     } else soloLive = unSolo.length ? unSolo : 'regular';
     parts.solo = tabs.map((_, i) => {
       if (i !== at || soloLive === null) return '?';
-      return soloLive === 'regular' ? take(regs[i]) : take(overlay(regs[i], soloLive));
+      return soloLive === 'regular' ? take(regs[i], 'solo') : take(overlay(regs[i], soloLive), 'solo');
     });
     // 空のタブ（表の無い期間）と、1 名様を読めていないタブ（solo_unread）には理由を付けない（今までどおり）
     lazy = {
