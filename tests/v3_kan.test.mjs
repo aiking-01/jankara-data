@@ -11,10 +11,16 @@ import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
 import { convertKanShop } from '../scripts/web/ocr.js';
 import { checkLines, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
-import { buildRow, convertKan, convertShop, kanLastSeen, readDateOf, readOne, readShop } from '../scripts/v3/kan.mjs';
+import { buildRow, convertKan as convertKanAt, convertShop as convertShopAt, kanLastSeen, readDateOf, readOne, readShop } from '../scripts/v3/kan.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const TODAY = '2026-11-30';
+// 変換する時刻（UNIX 秒）。写した店の page.checked_at（その店の verified_at）はこれより前の 14 日の内にある
+const NOW = 1795925000;
+// 公式の店ページが 30 分料金のタブに読み取った画像（番号 0）を見せている、と確かめた記録
+const PAGE = { checked_at: NOW - 3600, tabs: [0, 3, 6] };
+const convertShop = (id, shop, options = {}) => convertShopAt(id, shop, { now: NOW, ...options });
+const convertKan = (source, options = {}) => convertKanAt(source, { now: NOW, ...options });
 const fixtures = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'kan', 'shops.json'), 'utf8'));
 const SOURCE = join(ROOT, 'source', 'ocr.json');
 const BUILD = join(ROOT, 'build', 'kan.json');
@@ -58,9 +64,18 @@ test('v2: 今の元データから convert.mjs と同じ手順で作った kan.j
 
 // ---- 実データ ----
 
+// 実データには公式のページの記録（page）がまだ無い、または番号 0 でない店がある（そのままだと館の店が配られず、比べる店が 0 になる）。
+// 変換の食い違いを見る試験なので、本物の page は上書きして、全店を「30 分料金のタブが読み取った画像を見せている」と確かめた体にして比べる
+// （page の効き目は、下の「公式の店ページ」の試験が見る）
+const withPages = (source) => ({
+  ...source,
+  shops: Object.fromEntries(Object.entries(source.shops).map(([id, shop]) => [id, shop?.chain === 'カラオケ館'
+    ? { ...shop, page: { checked_at: source.updated_at, tabs: [0, 3, 6] } } : shop])),
+});
+
 test('実データ: v2 が配る店はすべて v3 でも配り、金額が同じ。出力は検査に通る', { skip: !haveReal }, () => {
-  const source = JSON.parse(readFileSync(SOURCE, 'utf8'));
-  const { rows, lastSeen } = convertKan(source, { today: TODAY });
+  const source = withPages(JSON.parse(readFileSync(SOURCE, 'utf8')));
+  const { rows, lastSeen } = convertKan(source, { today: TODAY, now: source.updated_at });
   const byId = new Map(rows.map((row) => [row.id, row]));
   let cells = 0;
   let v2 = 0;
@@ -211,6 +226,64 @@ test('2 回の読みで「別途ドリンクバー」の表の読み方が違え
   assert.deepEqual(regular.plans.find((plan) => plan.band === 1).rows[0].prices, [180, 180, 150, 200]);
 });
 
+test('公式の店ページ: 30 分料金のタブが読み取った画像（番号 0）だと確かめられた店だけ配る。別の画像は notice_unclear、ほかは unreadable。告知とは断定しない', () => {
+  const base = fixtures['kan-1'];
+  assert.equal(convertShop('kan-1', { ...base, page: PAGE }, { today: TODAY }).row.status, 'priced');
+  // 記録なし
+  const { page: _drop, ...without } = base;
+  const none = convertShop('kan-1', without, { today: TODAY });
+  assert.deepEqual(none.row, { id: 'kan-1', status: 'unknown', reason: 'unreadable', detail: '公式のページを確かめた記録がありません' });
+  // 古い記録（14 日を過ぎた）と、ちょうど 14 日
+  const days = (count) => ({ ...base, page: { ...PAGE, checked_at: NOW - count * 86400 } });
+  assert.match(convertShop('kan-1', days(15), { today: TODAY }).row.detail, /14 日を過ぎています/);
+  assert.equal(convertShop('kan-1', days(15), { today: TODAY }).row.reason, 'unreadable');
+  assert.equal(convertShop('kan-1', days(14), { today: TODAY }).row.status, 'priced');
+  // 未来の時刻の記録は使わない
+  assert.equal(convertShop('kan-1', days(-2), { today: TODAY }).row.status, 'unknown');
+  // 30 分料金のタブの画像の番号が違う（番号 0 の画像は、ページが見せている画像ではない）。ほかのタブが 0 でも配らない。
+  // 理由は notice_unclear（unreadable にすると v3 の見張りが壊れと数え、告知の期間のあいだ毎回 ::error:: になる）
+  for (const tabs of [[1, 4, 7], [2, 5, 8], [3, 0, 0], [123456789, 4, 7]]) {
+    const result = convertShop('kan-1', { ...base, page: { ...PAGE, tabs } }, { today: TODAY });
+    assert.equal(result.row.status, 'unknown', JSON.stringify(tabs));
+    assert.equal(result.row.reason, 'notice_unclear');
+    assert.equal(result.reason, 'page-image');
+    assert.ok(result.row.detail.length <= 190 && result.row.detail.includes('画像の中身は読んでいません'), result.row.detail);
+    assert.ok(!/告知です|期間の料金です/.test(result.row.detail), result.row.detail);
+    assert.deepEqual(validateRow(result.row, { name: 'kan', idType: 'str' }), []);
+  }
+  assert.equal(convertShop('kan-1', { ...base, page: { ...PAGE, tabs: [1, 4, 7] } }, { today: TODAY }).row.detail,
+    '公式のページが 30 分料金のタブに、読み取った料金表（番号 0）とは別の画像（番号 1）を見せています。画像の中身は読んでいません（期間の料金の告知の画像のことがあります）');
+  // タブが 3 つでない店（30 分料金のタブが 0 でも配らない）は unreadable（新しい理由 page-tabs）
+  for (const tabs of [[0, 3], [0, 3, 6, 9], [0, 1, 2, 3, 4, 5, 6, 7]]) {
+    const result = convertShop('kan-1', { ...base, page: { ...PAGE, tabs } }, { today: TODAY });
+    assert.deepEqual(result.row, { id: 'kan-1', status: 'unknown', reason: 'unreadable', detail: `公式のページの料金のタブが 3 つではありません（${tabs.length} 個）` });
+    assert.equal(result.reason, 'page-tabs');
+  }
+  // 読めなかった記録（前の成功は残らない。tabs があっても error があれば読めなかった）・形の違う記録
+  const unread = convertShop('kan-1', { ...base, page: { checked_at: PAGE.checked_at, error: 'タブの入れ物が無い' } }, { today: TODAY }).row;
+  assert.deepEqual(unread, { id: 'kan-1', status: 'unknown', reason: 'unreadable', detail: '公式のページを読めませんでした: タブの入れ物が無い' });
+  assert.equal(convertShop('kan-1', { ...base, page: { ...PAGE, error: 'x' } }, { today: TODAY }).reason, 'page-unread');
+  assert.equal(convertShop('kan-1', { ...base, page: { ...PAGE, error: 'x' } }, { today: TODAY }).row.reason, 'unreadable');
+  for (const page of [null, 'x', [], {}, { checked_at: 'now', tabs: [0, 3, 6] }, { checked_at: PAGE.checked_at, tabs: [0] }, { checked_at: PAGE.checked_at, tabs: [0, 3, '6'] },
+    { ...PAGE, extra: 1 }]) {
+    assert.equal(convertShop('kan-1', { ...base, page }, { today: TODAY }).row.reason, 'unreadable', JSON.stringify(page));
+    assert.equal(convertShop('kan-1', { ...base, page }, { today: TODAY }).row.status, 'unknown', JSON.stringify(page));
+  }
+  // 館の全店でも同じ（記録のない店は全部 unknown。reasons に理由の種類が出る）
+  const result = convertKan({ shops: { 'kan-1': { ...without }, 'kan-2': { ...base, page: PAGE }, 'kan-3': { ...base, page: { ...PAGE, tabs: [1, 4, 7] } },
+    'kan-4': { ...base, page: { ...PAGE, tabs: [0, 3] } } } }, { today: TODAY });
+  assert.equal(result.rows.filter((row) => row.status === 'priced').length, 1);
+  assert.deepEqual(result.reasons, { 'page-missing': 1, 'page-image': 1, 'page-tabs': 1 });
+  assert.deepEqual(result.rows.map((row) => row.reason ?? null), ['unreadable', null, 'notice_unclear', 'unreadable']);
+});
+
+test('公式の店ページ: 告知の期間の理由（page-image）は v3 の見張りで壊れに数えない。unreadable の理由は壊れのまま', () => {
+  // validate_data.py の V3_PERIOD_UNKNOWN（notice_unclear は期間・告知の理由）と、見張りの「壊れ」の分け方
+  const text = readFileSync(join(ROOT, 'scripts', 'validate_data.py'), 'utf8');
+  assert.match(text, /V3_PERIOD_UNKNOWN = frozenset\(\{[^}]*"notice_unclear"/);
+  assert.match(text, /return reason not in V3_PERIOD_UNKNOWN and reason not in V3_EXPECTED_UNKNOWN/);
+});
+
 test('読めない店は unknown にして理由を付ける。2 回の読みが違う店・時間帯の読めない注記の店も配らない', () => {
   assert.deepEqual(shopOf('kan-139'), { id: 'kan-139', status: 'unknown', reason: 'unreadable', detail: 'reads-differ' });
   // 表より前の「別途ドリンクバー」の文は、どの時間帯のものか分からない
@@ -312,7 +385,7 @@ test('学生・シニアの列の検算: 平日が土日祝より高い、値が
   assert.equal(readShop(both(tooHigh), { today: TODAY }).reason, 'implausible');
   const tooLow = make([['月~金', '¥30', '¥150', '¥200'], ['土・日・祝', '¥240', '¥240', '¥320']]);
   assert.equal(readShop(both(tooLow), { today: TODAY }).reason, 'implausible');
-  assert.equal(convertShop('kan-x', { chain: 'カラオケ館', key: 'k', reads: both(tooLow) }, { today: TODAY }).row.reason, 'implausible');
+  assert.equal(convertShop('kan-x', { chain: 'カラオケ館', key: 'k', reads: both(tooLow), page: PAGE }, { today: TODAY }).row.reason, 'implausible');
 });
 
 test('飲み物の見出しの付き方: 会員・一般だけの表は全部の列へ、学生の列もある表は決められる列だけ', () => {
@@ -327,7 +400,7 @@ test('飲み物の見出しの付き方: 会員・一般だけの表は全部の
 
 test('v3 の本体: 理由のコードは lib の理由、id は文字列、検査に通る', () => {
   const unknown = [{ id: 'kan-9', status: 'unknown', reason: 'unreadable', detail: 'band-note' }];
-  const source = { shops: { 'kan-9': { chain: 'カラオケ館', key: 'k', reads: [page(day), page(day.replace('18:00', '17:00'))] } } };
+  const source = { shops: { 'kan-9': { chain: 'カラオケ館', key: 'k', reads: [page(day), page(day.replace('18:00', '17:00'))], page: PAGE } } };
   const { rows, reasons } = convertKan(source, { today: TODAY });
   assert.equal(rows[0].status, 'unknown');
   assert.equal(rows[0].reason, 'unreadable');
@@ -407,7 +480,7 @@ test('CONVB-03: ドリンクバーの追加料金が掛かる区分が別の時�
     .replace('</table></div>', '</table><p>別途ドリンクバー¥680をご注文いただきます。</p></div>');
   const dayTable = table('11:00~18:00', ['ドリンクバー付', '1ドリンク制 or ドリンクバー + ¥680'], ['学生', '会員', '一般'], [['月~金', '¥150', '¥150', '¥200'], ['土・日・祝', '¥200', '¥240', '¥320']]);
   const nightTable = table('18:00~5:00', ['ドリンクバー付', '1ドリンク制'], ['学生', '会員', '一般'], [['月~金', '¥290', '¥300', '¥400'], ['土・日・祝', '¥390', '¥360', '¥480']]);
-  const { row } = convertShop('kan-x', { chain: 'カラオケ館', key: 'k', reads: both(page(morning, dayTable, nightTable)) }, { today: TODAY });
+  const { row } = convertShop('kan-x', { chain: 'カラオケ館', key: 'k', reads: both(page(morning, dayTable, nightTable)), page: PAGE }, { today: TODAY });
   assert.equal(row.status, 'priced');
   assert.equal(row.fees, undefined);
   assert.deepEqual(validateRow(row, { name: 'kan', idType: 'str' }), []);

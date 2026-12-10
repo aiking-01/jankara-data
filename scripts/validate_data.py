@@ -59,7 +59,7 @@ PREFIX = {
 }
 # verified_at はカラオケ館の画像を確かめた日時（料金の中身ではない）
 # content_at: ビッグエコーの「料金の内容が最後に変わった日」。内容が変われば、ほかの欄も変わるので、これだけの違いは変更に数えない
-CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since"}
+CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since"}  # page.checked_at（店ページを確かめた時刻）も含む
 JAPANESE_REGION = re.compile(r"^(?:北海道|東京都|大阪府|京都府|.{2,3}県)")
 NO_HTML = re.compile(r"<(?:html|body|title|script|div|h[1-6]|!doctype)\b|(?:502 Bad Gateway|Access Denied|404 Not Found)", re.I)
 PRICE_TEXT = re.compile(r"^(?:[¥￥]?\s*)?(\d{1,3}(?:,\d{3})*|\d+)(?:\s*円)?$")
@@ -1007,6 +1007,18 @@ def _ocr(item, old, key, issues):
     verified = item.get("verified_at")
     if verified is not None and (type(verified) is not int or verified <= 0):
         issues.append(f"{key}: OCR の画像を確かめた時刻が不正")
+    # カラオケ館の公式の店ページから読んだタブの画像の番号（2〜8 個。ocr/plan.py が読み、merge.py が書く。読めなかった店は tabs の代わりに error）
+    page = item.get("page")
+    if page is not None:
+        ok = isinstance(page, dict) and set(page) in ({"checked_at", "tabs"}, {"checked_at", "error"}) \
+            and type(page["checked_at"]) is int and page["checked_at"] > 0
+        if ok and "tabs" in page:
+            ok = (isinstance(page["tabs"], list) and 2 <= len(page["tabs"]) <= 8
+                  and all(type(tab) is int and tab >= 0 for tab in page["tabs"]))
+        elif ok:
+            ok = isinstance(page["error"], str) and 0 < len(page["error"]) <= 200
+        if not ok:
+            issues.append(f"{key}: OCR の店ページの記録が不正")
 
 
 def _generated(item, old, key, issues):

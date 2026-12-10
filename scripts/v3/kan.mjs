@@ -5,13 +5,15 @@
 // - 料金を推測しない。読めないものは "?" か、店ごと unknown。誤った金額を出すより出さない。
 // - OCR の 2 回一致は緩めない。金額・時間帯・曜日・区分・注記の読みが 2 回で完全に同じときだけ使う。
 //   飲み物の見出しをどの列に掛けるか（表示用の drink_for とコース）は、2 回が同じ読みのときだけ使い、違えば「不明」に落とす。
-// - v2（scripts/web/ocr.js と convert.mjs、build/kan.json）は変えない。ocr.js が公開している関数（convertKanShop・withoutPeriods）は
-//   そのまま呼び、公開していない部品（正規表現など）は、読み方を同じにするためにここへ写してある。ocr.js の読み方を変えたら、ここも見直す。
+// - v2（scripts/web/ocr.js と convert.mjs、build/kan.json）の読み方は変えない（2026-12-10 に、公式の店ページの確かめ kanPageProblem を
+//   ocr.js に足した。v3 も同じ関数を呼ぶ）。ocr.js が公開している関数（convertKanShop・kanPageProblem・withoutPeriods）はそのまま呼び、
+//   公開していない部品（正規表現など）は、読み方を同じにするためにここへ写してある。ocr.js の読み方を変えたら、ここも見直す。
 // - v2 が読める店は、v3 でも同じ金額で読める（試験で v2 の金額と突き合わせる）。v2 が読めなかった形のうち、v3 の形で表せるものだけを足す。
-// - 出力は元データ（OCR の読み取りと、その画像が今の画像だと確かめた日 kanLastSeen）だけで決まり、変換する日（today）に依らない
-//   （同じ元データなら毎日の本体がバイト単位で同じ。SPEC 5.8「変換した日」）。画像の中の期間の告知（withoutPeriods）が終わったか・
-//   年の無い日付の年は、変換する日ではなく確かめた日を基準に読む（期間が終わっても、確かめ直すまで店は unknown のまま）。
-//   today を使うのは、確かめた日も元データの updated_at も無いときの代わりだけ。
+// - 出力は、元データ（OCR の読み取りと、その画像が今の画像だと確かめた日 kanLastSeen）と、変換する時刻 now だけで決まる。
+//   now（UNIX 秒）は、公式の店ページを確かめた記録（page.checked_at）の古さ（14 日）を見る基準で、同じ元データでも 14 日たつと店が
+//   不明に変わる。画像の中の期間の告知（withoutPeriods）が終わったか・年の無い日付の年は、変換する日（today）ではなく確かめた日を
+//   基準に読む（期間が終わっても、確かめ直すまで店は unknown のまま）。today を使うのは、確かめた日も元データの updated_at も無いときの
+//   代わりだけ。コマンドは --today を与えても now は実際の時刻のまま（today は読む日の代わりにしか効かない）。
 //
 // v3 で足したもの
 // 1. 「1ドリンク制 or ドリンクバー+¥N」を 2 つのコース（1ドリンク制 / ドリンクバー付き）にする。ドリンクバーの料金 N は
@@ -34,7 +36,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { convertKanShop, todayJst, withoutPeriods } from '../web/ocr.js';
+import { convertKanShop, kanPageProblem, todayJst, withoutPeriods } from '../web/ocr.js';
 import { CUSTOMERS, dedupeTables, jstDate, labelToDays, parseWindow, unknownOrder, writeLines } from './lib.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -935,6 +937,9 @@ export function readDateOf(shop, { updatedAt = null, today = todayJst() } = {}) 
 
 const SHOP_REASON = {
   'image-changed': 'unreadable',
+  // 公式の店ページが 30 分料金のタブに別の画像を見せている店。期間の料金の告知の可能性があるが、画像の中身は読んでいないので断定しない。
+  // unreadable にすると v3 の見張り（validate_data.py の _v3_broken_reason）が壊れと数え、告知の期間のあいだ毎回 ::error:: になる
+  'page-image': 'notice_unclear',
   'single-read': 'unreadable',
   'reads-differ': 'unreadable',
   period: 'period_undatable',
@@ -942,11 +947,15 @@ const SHOP_REASON = {
   implausible: 'implausible',
 };
 
-// today は変換する日。画像を読んだ日（readDateOf）が分からないときだけ使う
-export function convertShop(id, shop, { today = todayJst(), updatedAt = null } = {}) {
+// today は変換する日。画像を読んだ日（readDateOf）が分からないときだけ使う。now（UNIX 秒）は店ページを確かめた時刻の古さを見る基準
+export function convertShop(id, shop, { today = todayJst(), updatedAt = null, now = Math.floor(Date.now() / 1000) } = {}) {
   const unknown = (reason, detail) => ({ id, status: 'unknown', reason: SHOP_REASON[reason] ?? 'unreadable', detail: String(detail ?? reason).slice(0, 190) });
   // 画像が変わったのに読めていない店は、読んだ金額が今の画像のものと限らない
   if (shop.latest_key !== undefined && shop.latest_key !== shop.key) return { row: unknown('image-changed') };
+  // 公式の店ページが 30 分料金のタブに見せている画像が、読み取った画像だと確かめられていない店は、金額を出さず不明にする。
+  // 画像の中身は読んでいないので、期間料金の告知とは断定しない。別の画像を見せている店（page-image）は notice_unclear、ほかは unreadable（理由は detail）
+  const problem = kanPageProblem(shop, now);
+  if (problem) return { row: unknown(problem.reason, problem.detail), reason: problem.reason };
   const read = readShop(shop.reads, { today: readDateOf(shop, { updatedAt, today }) });
   if (read.reason) return { row: unknown(read.reason, read.detail ?? read.reason), reason: read.reason };
   let built;
@@ -960,7 +969,7 @@ export function convertShop(id, shop, { today = todayJst(), updatedAt = null } =
 }
 
 // source/ocr.json 全体 → 行と集計
-export function convertKan(source, { today = todayJst() } = {}) {
+export function convertKan(source, { today = todayJst(), now = Math.floor(Date.now() / 1000) } = {}) {
   const rows = [];
   const lastSeen = {};
   const reasons = {};
@@ -971,7 +980,7 @@ export function convertKan(source, { today = todayJst() } = {}) {
     let result;
     try {
       if (broken) throw new TypeError('店の記録が object ではありません');
-      result = convertShop(key, shop, { today, updatedAt: source.updated_at ?? null });
+      result = convertShop(key, shop, { today, updatedAt: source.updated_at ?? null, now });
       lastSeen[key] = kanLastSeen(shop);
     } catch (error) {
       result = { row: { id: key, status: 'unknown', reason: 'conversion_error', detail: String(error?.message ?? error).slice(0, 190) }, reason: 'conversion_error' };

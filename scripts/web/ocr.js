@@ -433,7 +433,48 @@ export function convertKanOcr(reads, { today = todayJst() } = {}) {
 
 const timeOf = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
 
+// 読み取る画像の番号（ocr/plan.py の KAN_IMAGE の末尾。30 分料金のタブの画像とは限らない）
+export const KAN_READ_IMAGE = 0;
+// 公式の店ページが 30 分料金のタブに今見せている画像が、読み取った画像だと確かめられた店だけ配る（2026-12-10）。
+// ocr.json の page は ocr/plan.py が店ページから読んだ記録（checked_at＝確かめた時刻、tabs＝料金のタブの画像の番号（2〜8 個）。
+// 読めなかったときは tabs の代わりに error）。次のどれかなら理由を返す（画像の中身は読んでいないので、告知とは断定しない）。
+// 確かめた時刻の古さは、画像を確かめた日時と同じ STALE_DAYS で見る。判定の順番は上から。
+//   page-missing  記録がない・形が違う（checked_at・tabs・error 以外の鍵がある、tabs が 0 以上の整数 2〜8 個でない、など。
+//                 まだ 1 度も確かめていない店を含む）
+//   page-unread   店ページを読めなかった（error の鍵がある。tabs があっても読めなかった扱い）
+//   page-stale    確かめた時刻が STALE_DAYS を過ぎている（または未来）
+//   page-tabs     料金のタブが 3 つではない（30 分料金・フリータイム料金・店舗限定の並びと確かめられない）
+//   page-image    30 分料金のタブの画像が、読み取った画像ではない
+export function kanPageProblem(shop, now = Math.floor(Date.now() / 1000)) {
+  const page = shop?.page;
+  const isObject = page && typeof page === 'object' && !Array.isArray(page);
+  const checked = isObject ? timeOf(page.checked_at) : 0;
+  const missing = { reason: 'page-missing', detail: '公式のページを確かめた記録がありません' };
+  if (!checked) return missing;
+  if (Object.keys(page).some((key) => !['checked_at', 'tabs', 'error'].includes(key))) {
+    return { reason: 'page-missing', detail: '公式のページを確かめた記録の形が違います' };
+  }
+  if ('error' in page) {
+    const why = typeof page.error === 'string' && page.error ? `: ${page.error.slice(0, 80)}` : '';
+    return { reason: 'page-unread', detail: `公式のページを読めませんでした${why}` };
+  }
+  if (!Array.isArray(page.tabs) || page.tabs.length < 2 || page.tabs.length > 8 || !page.tabs.every((tab) => Number.isInteger(tab) && tab >= 0)) {
+    return { reason: 'page-missing', detail: '公式のページを確かめた記録の形が違います' };
+  }
+  if (now - checked > STALE_DAYS * DAY_SECONDS || checked - now > DAY_SECONDS) {
+    return { reason: 'page-stale', detail: `公式のページを確かめてから ${STALE_DAYS} 日を過ぎています` };
+  }
+  if (page.tabs.length !== 3) {
+    return { reason: 'page-tabs', detail: `公式のページの料金のタブが 3 つではありません（${page.tabs.length} 個）` };
+  }
+  if (page.tabs[0] !== KAN_READ_IMAGE) {
+    return { reason: 'page-image', detail: `公式のページが 30 分料金のタブに、読み取った料金表（番号 ${KAN_READ_IMAGE}）とは別の画像（番号 ${page.tabs[0]}）を見せています。画像の中身は読んでいません（期間の料金の告知の画像のことがあります）` };
+  }
+  return null;
+}
+
 // ocr.json の 1 店を変換する。画像が変わったのに読めていない店と、長く画像を確かめていない店は配らない。
+// 公式のページが 30 分料金のタブに見せている画像が読み取った画像だと確かめられていない店も配らない（kanPageProblem）。
 // latest_key は最後に取れた画像の sha256（画像がなければ "missing" など。ocr/plan.py が書き、ocr/merge.py が移す）。
 // verified_at は、取れた画像が読んだ画像（key）と同じだと最後に確かめた時刻。読んだ時刻（checked_at）にも画像は key と
 // 同じだったので、新しい方を使う
@@ -443,5 +484,7 @@ export function convertKanShop(shop, { today = todayJst(), now = Math.floor(Date
   const number = /\/shop2price\/image\/(\d+)\//.exec(shop.url ?? '')?.[1];
   if (shop.latest_key === undefined && number && !LEGACY_UNCHECKED.has(number)) verified = Math.max(verified, LEGACY_VERIFIED_AT);
   if (now - verified > STALE_DAYS * DAY_SECONDS) return { reason: 'stale' };
+  const problem = kanPageProblem(shop, now);
+  if (problem) return problem;
   return convertKanOcr(shop.reads, { today });
 }

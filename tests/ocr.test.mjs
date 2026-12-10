@@ -275,8 +275,10 @@ test('カラオケ館: 区分の欄が Object のもとからある名前でも�
 
 const NOW = Date.UTC(2026, 10, 26, 3, 0) / 1000;
 const DAY = 86400;
+// 公式の店ページが 30 分料金のタブに、読み取った画像（番号 0）を見せていると確かめた記録（ocr/plan.py が書く page）
+const PAGE = { checked_at: NOW - DAY, tabs: [0, 3, 6] };
 const stored = (fields) => ({ chain: 'カラオケ館', url: 'https://karaokekan.net/shop2price/image/61/0', key: 'a'.repeat(64),
-  reads: [page(day, night), page(day, night)], checked_at: NOW - 30 * DAY, ...fields });
+  reads: [page(day, night), page(day, night)], checked_at: NOW - 30 * DAY, page: PAGE, ...fields });
 
 test('カラオケ館: 画像が変わったのに読めていない店と、長く画像を確かめていない店は配らない', () => {
   const at = { today: TODAY, now: NOW };
@@ -286,6 +288,52 @@ test('カラオケ館: 画像が変わったのに読めていない店と、長
   assert.equal(convertKanShop(stored({ latest_key: 'a'.repeat(64), verified_at: NOW - (STALE_DAYS + 1) * DAY }), at).reason, 'stale');
   // 読んだ時刻にも画像は同じだった
   assert.equal(convertKanShop(stored({ latest_key: 'a'.repeat(64), checked_at: NOW - DAY }), at).reason, undefined);
+});
+
+test('カラオケ館: 公式のページが 30 分料金のタブに読み取った画像（番号 0）を見せていると確かめられた店だけ配る', () => {
+  const at = { today: TODAY, now: NOW };
+  const verified = { latest_key: 'a'.repeat(64), verified_at: NOW - DAY };
+  const run = (page) => convertKanShop(stored({ ...verified, page }), at);
+  assert.equal(run(PAGE).reason, undefined);
+  assert.ok(run(PAGE).regular.length);
+  // 記録がない・形が違う（変更を入れた直後の全店）
+  assert.equal(convertKanShop(stored(verified), at).reason, undefined);
+  const { page: _unused, ...without } = stored(verified);
+  assert.equal(convertKanShop(without, at).reason, 'page-missing');
+  for (const bad of [null, 'x', [], {}, { checked_at: 0, tabs: [0, 3, 6] }, { tabs: [0, 3, 6] }, { checked_at: PAGE.checked_at, tabs: [0] },
+    { checked_at: PAGE.checked_at, tabs: [0, 1, 2, 3, 4, 5, 6, 7, 8] }, { checked_at: PAGE.checked_at, tabs: 'x' }, { checked_at: PAGE.checked_at },
+    { checked_at: PAGE.checked_at, tabs: [0, 3, null] }, { checked_at: PAGE.checked_at, tabs: [0, 3, -6] }, { checked_at: PAGE.checked_at, tabs: [0, 3, 0.5] },
+    { ...PAGE, extra: 1 }, { ...PAGE, note: 'x' }]) {
+    assert.equal(run(bad).reason, 'page-missing', JSON.stringify(bad));
+  }
+  // 読めなかった記録（前の成功は残らない）。error の鍵があれば、tabs があっても読めなかった扱い
+  assert.equal(run({ checked_at: NOW - DAY, error: 'タブが 3 つありません' }).reason, 'page-unread');
+  assert.equal(run({ checked_at: NOW - DAY, error: 'タブが 3 つありません', tabs: [0, 3, 6] }).reason, 'page-unread');
+  assert.equal(run({ checked_at: NOW - DAY, error: '', tabs: [0, 3, 6] }).reason, 'page-unread');
+  assert.equal(run({ ...PAGE, error: 5 }).reason, 'page-unread');
+  // 確かめた時刻が、画像を確かめた日時と同じ STALE_DAYS を過ぎている（未来の時刻も使わない）
+  assert.equal(run({ ...PAGE, checked_at: NOW - STALE_DAYS * DAY }).reason, undefined);
+  assert.equal(run({ ...PAGE, checked_at: NOW - STALE_DAYS * DAY - 1 }).reason, 'page-stale');
+  assert.equal(run({ ...PAGE, checked_at: NOW + 2 * DAY }).reason, 'page-stale');
+  // 料金のタブが 3 つでない店（2〜8 個は記録の形としては正しい）は、30 分料金のタブが 0 でも配らない
+  for (const tabs of [[0, 3], [0, 3, 6, 9], [0, 1, 2, 3, 4, 5, 6, 7]]) {
+    const result = run({ ...PAGE, tabs });
+    assert.equal(result.reason, 'page-tabs', JSON.stringify(tabs));
+    assert.equal(result.detail, `公式のページの料金のタブが 3 つではありません（${tabs.length} 個）`);
+  }
+  // 30 分料金のタブ（1 つ目）の画像の番号が 0 でなければ配らない。ほかのタブが 0 でも同じ
+  for (const tabs of [[1, 4, 7], [2, 5, 8], [3, 0, 0]]) {
+    assert.equal(run({ ...PAGE, tabs }).reason, 'page-image', JSON.stringify(tabs));
+  }
+  assert.equal(run({ ...PAGE, tabs: [0, 3, 6].map(String) }).reason, 'page-missing');
+  const detail = run({ ...PAGE, tabs: [1, 4, 7] }).detail;
+  assert.equal(detail, '公式のページが 30 分料金のタブに、読み取った料金表（番号 0）とは別の画像（番号 1）を見せています。画像の中身は読んでいません（期間の料金の告知の画像のことがあります）');
+  // 判定の順番: 記録の形 → error → 古さ → タブの数 → 画像の番号
+  assert.equal(run({ ...PAGE, checked_at: NOW - 20 * DAY, tabs: [1, 4] }).reason, 'page-stale');
+  assert.equal(run({ ...PAGE, tabs: [1, 4] }).reason, 'page-tabs');
+  assert.equal(run({ checked_at: NOW - 20 * DAY, error: 'x' }).reason, 'page-unread');
+  // 画像の確かめの条件（画像が変わった・古い）が先に効く
+  assert.equal(convertKanShop(stored({ latest_key: 'b'.repeat(64), verified_at: NOW - DAY, page: { ...PAGE, tabs: [1, 4, 7] } }), at).reason, 'image-changed');
 });
 
 test('カラオケ館: 確かめた記録がまだない店は 2026-11-26 の実行で確かめたとみなし、その回に取れなかった店はみなさない', () => {

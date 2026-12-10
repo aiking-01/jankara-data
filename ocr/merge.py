@@ -6,6 +6,10 @@
 カラオケ館は、最後に取れた画像の sha256 を latest_key に、それが読んだ画像（key）と同じだと確かめた時刻を
 verified_at に書く。変換は、画像が変わったのにまだ読めていない店（latest_key が key と違う）と、
 verified_at が古い店を配らない。読み取りの結果がない回（変わった画像がない回）も、この記録は積む。
+あわせて、plan.py が公式の店ページから読んだ 30 分料金などのタブの画像の番号を、店の page に移す
+（checked_at＝確かめた時刻、tabs＝タブの画像の番号（2〜8 個）。読めなかった店は tabs の代わりに error）。変換は、タブが 3 つで、
+30 分料金のタブ（tabs[0]）の画像が読み取った画像（番号 0）だと確かめられた店だけ配る。読み取りの結果で店を置き換えても、page は残す。
+page は、新しい記録の checked_at が今の記録以上のときだけ移す（古い実行のやり直しで新しい記録を戻さない）。
 """
 from __future__ import annotations
 
@@ -23,32 +27,66 @@ SCHEMA_VERSION = 1
 LATEST_KEY = re.compile(r"^(?:[0-9a-f]{64}|missing|not-image)$")
 
 
+def _positive_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def valid_page(page) -> bool:
+    """店ページの記録の形。checked_at と、tabs（2〜8 個の画像の番号。3 個でない店は変換の側で配らない）か
+    error（読めなかった理由）のどちらか 1 つ"""
+    if not isinstance(page, dict) or set(page) not in ({"checked_at", "tabs"}, {"checked_at", "error"}):
+        return False
+    if not _positive_int(page["checked_at"]):
+        return False
+    if "tabs" in page:
+        tabs = page["tabs"]
+        return (isinstance(tabs, list) and 2 <= len(tabs) <= 8
+                and all(isinstance(tab, int) and not isinstance(tab, bool) and tab >= 0 for tab in tabs))
+    return isinstance(page["error"], str) and 0 < len(page["error"]) <= 200
+
+
 def load_checks(path: Path) -> dict:
-    """plan.py の kan_checks.json を読む。形の違う記録は使わない（前回の記録が残る）"""
+    """plan.py の kan_checks.json を読む。形の違う記録は使わない（前回の記録が残る）。
+    画像の記録（key・at）と店ページの記録（page）は、それぞれ形が合うものだけ使う"""
     if not path.exists():
         print(f"::warning::{path} がないので、画像を確かめた記録は進めません", flush=True)
         return {}
     checks = {}
     for key, check in json.loads(path.read_text(encoding="utf-8")).items():
-        if (isinstance(check, dict) and isinstance(check.get("key"), str) and LATEST_KEY.match(check["key"])
-                and isinstance(check.get("at"), int) and not isinstance(check["at"], bool) and check["at"] > 0):
-            checks[key] = check
+        if not isinstance(check, dict):
+            continue
+        kept = {}
+        if (isinstance(check.get("key"), str) and LATEST_KEY.match(check["key"]) and _positive_int(check.get("at"))):
+            kept.update(key=check["key"], at=check["at"])
+        if valid_page(check.get("page")):
+            kept["page"] = check["page"]
+        if kept:
+            checks[key] = kept
     return checks
 
 
-def apply_checks(shops: dict, checks: dict) -> int:
-    """確かめた画像の印を店に移す。読んだ画像と同じなら verified_at を進める。移した店の数を返す"""
-    count = 0
+def apply_checks(shops: dict, checks: dict) -> tuple[int, int]:
+    """確かめた画像の印と店ページの記録を店に移す。読んだ画像と同じなら verified_at を進める。
+    移した画像の印の数と、移した店ページの記録の数を返す。
+    店ページの記録は、今の記録より確かめた時刻が古くないときだけ移す（古い実行のやり直しで、新しい記録を戻さない）"""
+    images = pages = 0
     for key, check in checks.items():
         shop = shops.get(key)
         if not shop or shop.get("chain") != "カラオケ館":
             continue  # 読めた結果がまだない店は、変換の対象にならない
-        shop["latest_key"] = check["key"]
-        if check["key"] == shop.get("key"):
-            verified = shop.get("verified_at")
-            shop["verified_at"] = max(verified if isinstance(verified, int) else 0, check["at"])
-        count += 1
-    return count
+        if "page" in check:
+            current = shop.get("page")
+            current_at = current.get("checked_at") if isinstance(current, dict) else None
+            if not (valid_page(current) and isinstance(current_at, int)) or check["page"]["checked_at"] >= current_at:
+                shop["page"] = check["page"]  # 読めなかった記録も書く（前の成功の記録を残さない）
+                pages += 1
+        if "key" in check:
+            shop["latest_key"] = check["key"]
+            if check["key"] == shop.get("key"):
+                verified = shop.get("verified_at")
+                shop["verified_at"] = max(verified if isinstance(verified, int) else 0, check["at"])
+            images += 1
+    return images, pages
 
 
 def main() -> None:
@@ -61,16 +99,20 @@ def main() -> None:
     added = 0
     for name in args:
         for result in json.loads(Path(name).read_text(encoding="utf-8")):
-            shops[result.pop("id")] = result
+            key = result.pop("id")
+            page = shops.get(key, {}).get("page")
+            if page is not None and "page" not in result:
+                result["page"] = page  # 読み取りで置き換えても、店ページの記録は残す
+            shops[key] = result
             added += 1
     # 読んだ結果で店を置き換えた後に移す（読んだ画像と今の画像が同じなら、その場で確かめたことになる）
-    checked = apply_checks(shops, checks)
+    checked, pages = apply_checks(shops, checks)
     payload = json.dumps({"schema_version": SCHEMA_VERSION, "updated_at": int(time.time()),
                           "shops": dict(sorted(shops.items()))}, ensure_ascii=False, separators=(",", ":"))
     temp = OCR_FILE.with_suffix(".json.tmp")
     temp.write_text(payload, encoding="utf-8", newline="")
     os.replace(temp, OCR_FILE)
-    print(f"ocr: {added} updated, {checked} kan images checked, {len(shops)} stored", flush=True)
+    print(f"ocr: {added} updated, {checked} kan images checked, {pages} kan pages recorded, {len(shops)} stored", flush=True)
 
 
 if __name__ == "__main__":
