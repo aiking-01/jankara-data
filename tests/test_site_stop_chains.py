@@ -1,4 +1,4 @@
-"""公式サイトに止められたあとの待ち（scripts/site_stop.py）を、歌広場以外の 7 チェーンで確かめる。通信はしない。
+"""公式サイトに止められたあとの待ち（scripts/site_stop.py）を、歌広場以外の 6 チェーンで確かめる。通信はしない。
 
 歌広場の試験は tests/test_update_utahiro_prices.py（待ちの決まり本体）と tests/test_list_refresh.py（店の一覧）。ここでは
 メガビッグ・まねきねこ・コート・ダジュール・ビッグエコー・JOYSOUND・JOYJOY が、同じ決まりで動くことを、合成の元データと偽の通信で確かめる。
