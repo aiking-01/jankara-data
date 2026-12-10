@@ -1152,5 +1152,158 @@ class CrawlLockTests(unittest.TestCase):
                 self.assertEqual(written, "")
 
 
+class FutureTestsWorkflowTests(unittest.TestCase):
+    """future-tests.yml（U-15）: 時計を先にずらして、毎日の関門と同じ試験を週に 1 回流す。公式サイトには接続しない・巡回しない・書かない。"""
+
+    NAME = "future-tests.yml"
+    TITLE = "[Data CI] 先の日付で落ちる試験"
+
+    def document(self):
+        return load_workflow(self.NAME)
+
+    def test_does_not_crawl_and_does_not_write(self):
+        document = self.document()
+        # 巡回しない: 巡回の錠・プロキシ・取得のスクリプトを使わない（CRAWL_MARKS に当たらない。GATED にも入れない）
+        self.assertNotIn(self.NAME, GATED)
+        text = workflow_text(self.NAME) + (ROOT / "scripts" / "future_tests.sh").read_text(encoding="utf-8")
+        for word in ("crawl_lock", "${{ secrets", "PROXY", "proxy_env", "scripts/push_data.sh", "scripts/publish.py", "scripts/update", "git push", "git commit"):
+            with self.subTest(word=word):
+                self.assertNotIn(word, text)
+        for job_name, job in document["jobs"].items():
+            with self.subTest(job=job_name):
+                self.assertIsNone(CRAWL_MARKS.search(repr(job)))
+                self.assertEqual(effective_permissions(document, job), {"contents": "read", "issues": "write"})
+                self.assertNotIn(job_name, ("gate", "update"))
+                checkout = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))
+                self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertEqual(document["permissions"], {"contents": "read", "issues": "write"})
+        self.assertEqual(document["env"] if "env" in document else {}, {})
+        self.assertEqual(next(iter(document["jobs"].values()))["env"], {"JANKARA_TESTING": "1"})
+
+    def test_runs_weekly_and_by_hand_at_a_minute_no_other_workflow_uses(self):
+        document = self.document()
+        self.assertEqual(set(document["on"]), {"schedule", "workflow_dispatch"})
+        [entry] = document["on"]["schedule"]
+        minute, hour, day, month, weekday = entry["cron"].split()
+        self.assertTrue(minute.isdigit() and hour.isdigit(), entry["cron"])
+        self.assertNotIn(int(minute), (0, 30))
+        self.assertEqual((day, month), ("*", "*"))
+        self.assertTrue(weekday.isdigit(), "週に 1 回")
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            if path.name == self.NAME:
+                continue
+            for other in re.findall(r"cron: '([^']+)'", path.read_text(encoding="utf-8")):
+                with self.subTest(other=path.name):
+                    self.assertNotEqual(other.split()[:2], [minute, hour])
+        self.assertEqual(document["concurrency"], {"group": "jankara-future-tests", "cancel-in-progress": False})
+
+    def test_dependencies_are_installed_with_the_real_clock_and_tests_run_through_the_script(self):
+        steps = next(iter(self.document()["jobs"].values()))["steps"]
+        names = [step.get("name") for step in steps]
+        install = steps[names.index("Install dependencies")]
+        self.assertIn("sudo apt-get install -y faketime", install["run"])
+        self.assertNotIn("faketime -f", install["run"])
+        self.assertIn("pip install -r requirements.txt", install["run"])
+        run = steps[names.index("Run tests with the clock moved forward")]
+        self.assertEqual(run["id"], "future")
+        self.assertEqual(run["run"], 'bash scripts/future_tests.sh "${RUNNER_TEMP}/future"')
+        self.assertLess(names.index("Install dependencies"), names.index("Run tests with the clock moved forward"))
+        # data-safety.yml と同じ版
+        data_safety = load_workflow("data-safety.yml")["jobs"]["validate"]["steps"]
+        for key in ("actions/setup-python@v5", "actions/setup-node@v4"):
+            mine = next(step for step in steps if step.get("uses") == key)
+            theirs = next(step for step in data_safety if step.get("uses") == key)
+            with self.subTest(uses=key):
+                self.assertEqual(mine["with"]["python-version" if "python" in key else "node-version"],
+                                 theirs["with"]["python-version" if "python" in key else "node-version"])
+
+    def test_script_runs_the_same_tests_as_the_daily_gate_with_a_shifted_clock(self):
+        script = (ROOT / "scripts" / "future_tests.sh").read_text(encoding="utf-8")
+        gate = step_script("refresh.yml", "Test parsers")
+        # 毎日の関門と同じ集合（tests/test_*.py から test_v3_* と test_workflow_ci.py を除く）。片方だけ変えたら落ちる
+        for line in gate.splitlines():
+            if "startswith" in line or "glob(" in line or "loadTestsFromNames" in line or "sorted(path.stem" in line:
+                with self.subTest(line=line.strip()):
+                    self.assertIn(line.strip(), script)
+        self.assertIn('"$faketime_cmd" -f "+${days}d"', script)
+        self.assertIn('${FUTURE_DAYS:-7 35 100}', script)
+        self.assertIn("node --test --test-timeout=600000 tests/*.test.mjs", script)
+        self.assertIn("node scripts/convert.mjs", script)
+        self.assertIn("V3_GATE=1", script)
+        self.assertIn('-p "test_v3_*.py"', script)
+        self.assertIn("stage v3-convert node scripts/v3/convert_v3.mjs", script)
+        self.assertIn("::stop-commands::", script)
+        self.assertIn("JANKARA_TESTING=1", script)
+
+    def test_issue_is_written_updated_and_closed_like_the_other_workflows(self):
+        script = step_script(self.NAME, "Report failures and recovery")
+        block = step_block(self.NAME, "Report failures and recovery")
+        self.assertNotIn("${{", script)
+        self.assertIn("if: always()", block)
+        self.assertIn("FUTURE_OUTCOME: ${{ steps.future.outcome }}", block)
+        self.assertIn(f"title='{self.TITLE}'", script)
+        self.assertIn("gh issue create --title", script)
+        self.assertIn("gh issue comment", script)
+        self.assertIn('gh issue close "$current" --reason completed', script)
+        # 通った週に閉じるのは、試験の手順が成功したとき（流せなかった週は通ったとは扱わない）
+        self.assertIn('elif [[ "$FUTURE_OUTCOME" == "success" ]]', script)
+        self.assertIn("README", workflow_text(self.NAME))
+
+        self.assertIn("README", workflow_text(self.NAME))
+
+    def run_report(self, outcome: str, *, summary: str | None, open_issue: str = "") -> str:
+        """「Report failures and recovery」の手順を、gh の代わりの記録するだけの gh で流して、呼ばれ方を返す。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "future").mkdir()
+            if summary is not None:
+                (root / "future" / "summary.md").write_text(summary, encoding="utf-8", newline="\n")
+            log, listing = root / "gh.log", root / "list.txt"
+            listing.write_text(open_issue + ("\n" if open_issue else ""), encoding="utf-8", newline="\n")
+            fake = root / "bin"
+            fake.mkdir()
+            (fake / "gh").write_text(
+                "#!/bin/bash\n"
+                f'echo "gh $*" >> "{log.as_posix()}"\n'
+                f'if [[ "$1 $2" == "issue list" ]]; then cat "{listing.as_posix()}"; fi\n'
+                'for ((i = 1; i <= $#; i++)); do if [[ "${!i}" == "--body-file" ]]; then j=$((i + 1)); '
+                f'cat "${{!j}}" >> "{log.as_posix()}"; fi; done\n', encoding="utf-8", newline="\n")
+            (fake / "gh").chmod(0o755)
+            env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": root.as_posix(),
+                   "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7", "FUTURE_OUTCOME": outcome}
+            proc = subprocess.run([BASH, "-c", step_script(self.NAME, "Report failures and recovery")], capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=60, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def test_failure_creates_the_issue_and_a_second_week_adds_to_it(self):
+        summary = "### +7 日（2026-12-17 ごろ）: python（終了コード 1）\n\n落ちた試験:\n\n- `FAIL: test_x (t.T.test_x)`\n"
+        sent = self.run_report("failure", summary=summary)
+        self.assertIn("gh issue create --title [Data CI] 先の日付で落ちる試験 --body-file", sent)
+        self.assertIn("FAIL: test_x (t.T.test_x)", sent)
+        self.assertIn("https://github.com/o/r/actions/runs/7", sent)
+        self.assertNotIn("issue close", sent)
+        sent = self.run_report("failure", summary=summary, open_issue="12")
+        self.assertIn("gh issue comment 12 --body-file", sent)
+        self.assertNotIn("issue create", sent)
+
+    def test_a_clean_week_closes_the_open_issue_and_otherwise_does_nothing(self):
+        sent = self.run_report("success", summary=None, open_issue="12")
+        self.assertIn("gh issue comment 12 --body 先の日付（7・35・100 日後）でも、全部の試験が通りました", sent)
+        self.assertIn("gh issue close 12 --reason completed", sent)
+        sent = self.run_report("success", summary=None)
+        self.assertNotIn("issue create", sent)
+        self.assertNotIn("issue close", sent)
+
+    def test_a_week_that_could_not_run_is_not_counted_as_passed(self):
+        for outcome in ("failure", "skipped", "cancelled"):
+            with self.subTest(outcome=outcome):
+                sent = self.run_report(outcome, summary=None, open_issue="12")
+                self.assertIn("gh issue comment 12 --body-file", sent)
+                self.assertIn("流せませんでした", sent)
+                self.assertNotIn("issue close", sent)
+        self.assertIn("gh issue create", self.run_report("skipped", summary=None))
+
+
 if __name__ == "__main__":
     unittest.main()

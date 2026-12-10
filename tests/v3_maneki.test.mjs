@@ -830,8 +830,12 @@ test('実データ: 全店を 1 行ずつ書き、検査に通る。元データ
   assert.equal(v2Text(source, today), before, 'v3 の変換の後も v2 の出力は同じ');
   const build = readFileSync(BUILD, 'utf8');
   if (JSON.parse(build).updated_at === source.updated_at) {
-    // build/maneki.json は元データと同じ日か翌日に変換したもの
-    assert.ok([today, addDays(today, 1)].some((date) => v2Text(source, date) === build), 'build/maneki.json とバイト単位で同じ');
+    // build/maneki.json は元データと同じ日か翌日、またはこの試験を流している今日（日付が変わる前後の昨日も）に変換したもの。
+    // 今日を入れるのは、元データが 2 日以上前のとき（巡回が続けて止まった・時計を先にずらして流す future-tests.yml）に、
+    // 変換した日が元データの日から離れても、試験が時計だけで落ちないようにするため（変換は今日の日付で動く）
+    const now = jstDate(Math.floor(Date.now() / 1000));
+    const days = new Set([today, addDays(today, 1), now, addDays(now, -1)]);
+    assert.ok([...days].some((date) => v2Text(source, date) === build), 'build/maneki.json とバイト単位で同じ');
   }
 });
 

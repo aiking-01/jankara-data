@@ -1,0 +1,100 @@
+name: Future date tests
+
+# 日付が進んだだけで落ちる試験や、期限の来る決まりを、本当にその日になる前に見つける（週に 1 回）。
+# refresh.yml の関門（Test parsers）が落ちると巡回も公開もしない。コードを変えていなくても、時計が進むだけで落ちる試験が
+# あり得る（2026-12-09 に 1 件あった）ので、時計を 7・35・100 日先にずらして（faketime）、関門と同じ試験と変換を流す。
+# 公式サイトには接続しない・巡回しない・リポジトリに書かない（巡回の錠もプロキシも使わない）。
+# 落ちたら、issue「[Data CI] 先の日付で落ちる試験」に、ずらした日数と落ちた試験の名前を書く。全部通った週に閉じる（README「先の日付の試験」）
+on:
+  workflow_dispatch:
+  schedule:
+    # 毎週水曜 21:17 UTC（木曜 06:17 JST）。ほかのワークフローの定期実行（19:10・22:10・22:50 UTC）と重ならない
+    - cron: '17 21 * * 3'
+
+permissions:
+  contents: read
+  issues: write
+
+# 手で動かした実行が、進行中の定期実行を途中で消さない
+concurrency:
+  group: jankara-future-tests
+  cancel-in-progress: false
+
+jobs:
+  future:
+    runs-on: ubuntu-latest
+    # 3 つの日数で、変換・python の試験・node の試験・v3 の試験と変換を流す（1 つの段は 40 分で打ち切る）
+    timeout-minutes: 150
+    env:
+      JANKARA_TESTING: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 依存を入れる手順は本物の時計で済ませる（ずらすのは、試験を流す手順の中だけ。TLS・pip・apt はずらした時計で動かない）
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-tesseract.txt
+          sudo apt-get update
+          sudo apt-get install -y faketime
+
+      # scripts/future_tests.sh が、7・35・100 日先の時計の下で、変換（node scripts/convert.mjs）・毎日の関門と同じ python の試験・
+      # node の試験・v3 の固定データの試験・v3 の本番の変換（node scripts/v3/convert_v3.mjs）を流す。1 つが落ちても、ほかを流す。落ちたものは RUNNER_TEMP/future/summary.md に残る
+      - name: Run tests with the clock moved forward
+        id: future
+        run: bash scripts/future_tests.sh "${RUNNER_TEMP}/future"
+
+      # 落ちた週は issue に書く（同じ題の開いた issue があれば追記、無ければ作る）。全部通った週は、開いた issue があれば閉じる。
+      # 流せなかった週（faketime が入らないなど）は、通ったとは扱わず、そのことを書く。値は env で渡し、run: の中に ${{ }} を展開しない（SEC-04）
+      - name: Report failures and recovery
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FUTURE_OUTCOME: ${{ steps.future.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title='[Data CI] 先の日付で落ちる試験'
+          run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          summary="${RUNNER_TEMP}/future/summary.md"
+          current="$(gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title=="[Data CI] 先の日付で落ちる試験") | .number' | head -n 1)"
+          body_file="$(mktemp)"
+          if [[ -f "$summary" ]]; then
+            {
+              printf '時計を先にずらして関門と同じ試験を流したところ、落ちたものがあります。コードを変えなくても、その日が来ると毎日の巡回の関門（refresh.yml の Test parsers）が落ちて、巡回も公開も止まる可能性があります。\n\n実行ログ: %s\n\n' "$run_url"
+              printf '見方: 試験の書き方が時計に依存しているだけなら、試験に固定の日付を渡すなど、時計に依存しない形に直す。本物の期限（その日に本番の変換や検査が落ちる・警告になる）なら、期限の根拠を確かめ直して延ばす（README「先の日付の試験」）。\n\n'
+              # issue の本文の上限（65536 文字）に収める
+              python -I -c 'import sys; print(sys.stdin.read()[:20000])' < "$summary"
+            } > "$body_file"
+            if [[ -z "$current" ]]; then
+              gh issue create --title "$title" --body-file "$body_file"
+            else
+              gh issue comment "$current" --body-file "$body_file"
+            fi
+          elif [[ "$FUTURE_OUTCOME" == "success" ]]; then
+            if [[ -n "$current" ]]; then
+              gh issue comment "$current" --body "先の日付（7・35・100 日後）でも、全部の試験が通りました: ${run_url}"
+              gh issue close "$current" --reason completed
+            fi
+          else
+            printf '先の日付の試験を流せませんでした（試験の手順の結果: %s）。faketime が入らない・手順が途中で止まったなどが考えられます。試験が通ったとは扱っていません。\n\n実行ログ: %s\n' "$FUTURE_OUTCOME" "$run_url" > "$body_file"
+            if [[ -z "$current" ]]; then
+              gh issue create --title "$title" --body-file "$body_file"
+            else
+              gh issue comment "$current" --body-file "$body_file"
+            fi
+          fi
