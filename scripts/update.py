@@ -18,7 +18,9 @@ from urllib.parse import quote, unquote, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-import site_stop
+# 同じフォルダの部品。ファイルの場所から読み込まれたとき（tests/test_update.py）にも見つかるようにする
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import site_stop  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT
@@ -850,8 +852,11 @@ def parse_utahiroba(url, markup):
                      urljoin(UTAHIROBA_BASE, quote(reserve, safe=":/?=&%")) if reserve else "")
 
 
+UTAHIROBA_DELAY = 1.5  # 歌広場へのリクエストは 1.5 秒以上あける（料金の取得 update_utahiro_prices.py の INTERVAL と同じ）
+
+
 def utahiroba_shops(session, previous, delay):
-    pacer = RequestPacer(delay)
+    pacer = RequestPacer(max(delay, UTAHIROBA_DELAY))
     paths = {}
     for page in range(1, 40):  # bound pagination on a broken site
         pacer.wait()

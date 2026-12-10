@@ -368,6 +368,12 @@ class ParsingTests(unittest.TestCase):
         with mock.patch.object(module, "request", side_effect=pages),                 mock.patch.object(module, "RequestPacer"),                 mock.patch.object(module, "UTAHIROBA_LINK", link),                 mock.patch.object(module, "details", side_effect=lambda urls, *a, **k: urls):
             self.assertEqual(module.utahiroba_shops(object(), [], 0),
                              [module.UTAHIROBA_BASE + "/shops/detail/1"])
+            # 一覧のページも、料金の取得と同じ 1.5 秒以上の間隔で取る（0.2 秒おきに取らない）
+            module.RequestPacer.assert_called_once_with(1.5)
+            module.RequestPacer.reset_mock()
+            module.request.side_effect = [Page(200, '<a href="/shops/detail/1">'), Page(404)]
+            module.utahiroba_shops(object(), [], 4)
+            module.RequestPacer.assert_called_once_with(4)
 
 
 
