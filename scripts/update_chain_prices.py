@@ -56,13 +56,13 @@ SHORT_URL = "https://big-echo.jp/?p={}"
 # 短縮 URL（https://big-echo.jp/?p=N）は、2026-12 から http の URL（http://big-echo.jp/p/?p=N）へ転送される。https でない
 # 転送は追わない（require_https）ので、転送先と同じ場所を https で取りに行く（そこからの転送は https のまま店のページへ行く。
 # 2026-12-10 に 1 店で確かめた）。取れたページがその店のものかは、今までどおり read_page が確かめる
-SHORT_FORM = re.compile(r"https://big-echo\.jp/\?p=(\d+)")
+SHORT_FORM = re.compile(r"https://big-echo\.jp/\?p=([0-9]+)")
 SHORT_TARGET = "https://big-echo.jp/p/?p={}"
 
 
 def fetch_url(short: str) -> str:
     """短縮 URL を取りに行くときの URL。知らない形はそのまま返す。"""
-    match = SHORT_FORM.fullmatch(short)
+    match = SHORT_FORM.fullmatch(short.strip())
     return SHORT_TARGET.format(match[1]) if match else short
 
 

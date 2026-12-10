@@ -852,7 +852,10 @@ def parse_utahiroba(url, markup):
                      urljoin(UTAHIROBA_BASE, quote(reserve, safe=":/?=&%")) if reserve else "")
 
 
-UTAHIROBA_DELAY = 1.5  # 歌広場へのリクエストは 1.5 秒以上あける（料金の取得 update_utahiro_prices.py の INTERVAL と同じ）
+# 歌広場の一覧のページは 1.5 秒以上あけて取る（料金の取得 update_utahiro_prices.py の INTERVAL と同じ）。新しい店のページは
+# 並列（WORKERS）で、開始の間隔を同じ 1.5 秒にする（通信の失敗の読み直しは、この間隔の外で起きることがある）。
+# 一覧の取得が 403 を受けても止めの記録は書かない（同じ回の料金の取得が、1 件目で受けて記録する）
+UTAHIROBA_DELAY = 1.5
 
 
 def utahiroba_shops(session, previous, delay):
@@ -914,7 +917,7 @@ def update_chains(delay=DELAY):
             elif chain == "歌広場":
                 # 料金の取得が公式サイトに止められて待っているあいだ（site_stop.py）は、店の一覧も取り直さない
                 stopped = site_stop.load_from(ROOT / "source" / "utahiro_prices.json")
-                if previous and site_stop.active(stopped, int(time.time())):
+                if site_stop.active(stopped, int(time.time())):
                     print(f"歌広場: {site_stop.describe(stopped)}。店の一覧も取り直しません", flush=True)
                     current = previous
                 else:
@@ -941,6 +944,8 @@ def update_chains(delay=DELAY):
     return not failures
 
 
+# 手で動かす `update.py bigecho`（定期の巡回は使わない。料金は update_chain_prices.py が取る）の入口。短縮 URL をそのまま返すので、
+# 2026-12 からの http への転送では InsecureRedirect で失敗する（update_chain_prices.fetch_url の置き換えは、ここには無い）
 def be_page_url(session, ident, old, delay, limiter=None):
     if old and old.get("page"):
         candidate = old["page"]

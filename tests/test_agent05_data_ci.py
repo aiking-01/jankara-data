@@ -51,6 +51,43 @@ class ManifestMonitorTests(unittest.TestCase):
         issues = monitor.inspect(self.path, NOW)
         self.assertTrue(any("bigecho" in x and "最終正常確認" in x for x in issues), issues)
 
+    def test_chain_waiting_after_a_site_stop_is_not_a_freshness_failure(self):
+        # 歌広場が公式サイトに止められて待っているあいだ（site_stop.py）、確認日時が進まないのは意図した待ち
+        path = self.path / "manifest.json"
+        data = json.loads(path.read_text())
+        body = (self.path / "bigecho.json.xz").read_bytes()
+        (self.path / "utahiro.json.xz").write_bytes(body)
+        data["files"]["utahiro"] = {**data["files"]["bigecho"], "checked_at": NOW - 5 * 86400}
+        path.write_text(json.dumps(data))
+        source = self.path / "source"
+        source.mkdir()
+
+        def stop(record):
+            (source / "utahiro_prices.json").write_text(json.dumps({"stopped": record, "shops": {}}), encoding="utf-8")
+
+        def stale():
+            return [issue for issue in monitor.inspect(self.path, NOW, 72, source) if "utahiro" in issue]
+
+        # 記録が無い・元データが無いときは、今までどおり失敗
+        self.assertTrue(stale())
+        self.assertTrue([issue for issue in monitor.inspect(self.path, NOW) if "utahiro" in issue])
+        # 待っているあいだと、明けてから 36 時間は失敗にしない
+        stop({"at": NOW - 5 * 86400, "until": NOW + 2 * 86400, "count": 2, "status": "HTTP 403"})
+        self.assertEqual(stale(), [])
+        stop({"at": NOW - 8 * 86400, "until": NOW - 86400, "count": 2, "status": "HTTP 403"})
+        self.assertEqual(stale(), [])
+        # 明けて 36 時間を過ぎても進んでいなければ失敗。値のおかしい記録では待たない
+        stop({"at": NOW - 9 * 86400, "until": NOW - 2 * 86400, "count": 2, "status": "HTTP 403"})
+        self.assertTrue(stale())
+        stop({"at": NOW - 86400, "until": NOW * 1000, "count": 1, "status": "HTTP 403"})
+        self.assertTrue(stale())
+        # ほかのチェーンの古さは、歌広場の待ちに関係なく失敗
+        stop({"at": NOW - 5 * 86400, "until": NOW + 2 * 86400, "count": 2, "status": "HTTP 403"})
+        data["files"]["bigecho"]["checked_at"] = NOW - 73 * 3600
+        path.write_text(json.dumps(data))
+        issues = monitor.inspect(self.path, NOW, 72, source)
+        self.assertTrue(any("bigecho" in issue for issue in issues) and not any("utahiro" in issue for issue in issues), issues)
+
     def test_shop_list_is_refreshed_weekly_so_its_age_is_not_reported(self):
         path = self.path / "manifest.json"
         data = json.loads(path.read_text())

@@ -256,8 +256,8 @@ class UpdateTests(unittest.TestCase):
         stopped = self.saved()["stopped"]
         self.assertEqual(stopped, {"at": NOW, "until": NOW + 48 * 3600, "count": 1, "status": "HTTP 403"})
         self.assertEqual(self.saved()["shops"], old)
-        # 待っているあいだは、1 回も通信しない（翌日も、2 日目の終わりの 1 秒前も）。失敗にもしない
-        for later in (60, 86400, 48 * 3600 - 1):
+        # 待っているあいだは、1 回も通信しない（翌日も、明ける 1 秒前も）。失敗にもしない。明けるのは開始のずれの分（4 時間）だけ早い
+        for later in (60, 86400, 44 * 3600 - 1):
             with self.subTest(later=later):
                 fetcher = FakeFetcher(self.ok_answers(), self.clock)
                 self.assertTrue(uh.update(log=self.log.append, now=NOW + later, fetcher=fetcher,
@@ -287,7 +287,8 @@ class UpdateTests(unittest.TestCase):
         self.data_file.write_text(json.dumps(doc), encoding="utf-8")
         ok, fetcher = self.run_update(self.ok_answers())
         self.assertTrue(ok)
-        self.assertEqual(len(fetcher.calls), 4)
+        # 止められてから日の浅いあいだは、1 回に取るのは割り当て（4 店なら 2 店）まで。全店の回（CRAWL_ALL）でも同じ
+        self.assertEqual(len(fetcher.calls), 2)
         # うまく取れた回も、記録は消さない（すぐ次に止められたら 2 回目として数える）
         self.assertEqual(self.saved()["stopped"]["count"], 1)
         import site_stop
@@ -295,10 +296,80 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(site_stop.after_stop(record, "HTTP 429", NOW)["count"], 2)
         self.assertEqual(site_stop.after_stop(record, "HTTP 429", record["at"] + 60 * 86400 - 1)["count"], 2)
         self.assertEqual(site_stop.after_stop(record, "HTTP 429", record["at"] + 60 * 86400)["count"], 1)
-        # 形の違う記録は、無いものとして扱う（取りに行く。壊れた記録で永久に止まらない）
+        # 形や値のおかしい記録は、無いものとして扱う（取りに行く。壊れた記録で永久に止まらない・落ちない）
+        day = 86400
         for broken in (None, [], {"until": NOW + 5}, {"at": 1, "until": "x", "count": 1, "status": "HTTP 403"},
-                       {"at": 1, "until": NOW + 5, "count": True, "status": "HTTP 403"}):
-            self.assertIsNone(site_stop.read(broken))
+                       {"at": NOW, "until": NOW + day, "count": True, "status": "HTTP 403"},
+                       {"at": NOW, "until": NOW * 1000, "count": 1, "status": "HTTP 403"},        # ミリ秒
+                       {"at": NOW, "until": NOW + 31 * day, "count": 1, "status": "HTTP 403"},    # 30 日より先
+                       {"at": NOW, "until": NOW - 1, "count": 1, "status": "HTTP 403"},           # at より前
+                       {"at": 10 ** 30, "until": 10 ** 30 + day, "count": 1, "status": "HTTP 403"},
+                       {"at": NOW, "until": NOW + day, "count": 1, "status": 403}):
+            with self.subTest(broken=broken):
+                self.assertIsNone(site_stop.read(broken))
+        self.assertEqual(site_stop.read({"at": NOW, "until": NOW + 30 * day, "count": 10 ** 9, "status": "x" * 99}),
+                         {"at": NOW, "until": NOW + 30 * day, "count": 1000, "status": "x" * 40})
+        # at が今より先の記録（時計の狂い）では待たない。待ちの終わりは 4 時間早い
+        ahead = {"at": NOW + 5 * 3600, "until": NOW + 2 * day, "count": 1, "status": "HTTP 403"}
+        self.assertFalse(site_stop.active(ahead, NOW))
+        good = {"at": NOW, "until": NOW + 2 * day, "count": 1, "status": "HTTP 403"}
+        self.assertTrue(site_stop.active(good, NOW + 2 * day - 4 * 3600 - 1))
+        self.assertFalse(site_stop.active(good, NOW + 2 * day - 4 * 3600))
+        self.assertIn("まで取りに行きません", site_stop.describe(good))
+        # 値のおかしい記録のある元データでも、取りに行く
+        doc = self.saved()
+        doc["stopped"] = {"at": NOW - day, "until": NOW * 1000, "count": 1, "status": "HTTP 403"}
+        self.data_file.write_text(json.dumps(doc), encoding="utf-8")
+        ok, fetcher = self.run_update(self.ok_answers())
+        self.assertTrue(ok)
+        self.assertGreater(len(fetcher.calls), 0)
+
+    def test_after_the_wait_only_the_usual_share_is_fetched(self):
+        # 2 回止められて 7 日待った後: 全店が古くなっていても、明けた回に取るのは割り当て（4 店なら 2 店）まで
+        old = {key: dict(RECORDS[key], checked_at=NOW - 9 * 86400) for key in SAVED}
+        self.previous(old)
+        doc = self.saved()
+        doc["stopped"] = {"at": NOW - 7 * 86400, "until": NOW, "count": 2, "status": "HTTP 403"}
+        self.data_file.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.dict("os.environ", {"CRAWL_ALL": ""}):
+            ok, fetcher = self.run_update(self.ok_answers())
+        self.assertTrue(ok)
+        self.assertEqual(len(fetcher.calls), 2)
+        # 60 日たった記録は効かない（普段どおり）
+        doc = self.saved()
+        doc["stopped"] = {"at": NOW - 61 * 86400, "until": NOW - 54 * 86400, "count": 2, "status": "HTTP 403"}
+        doc["shops"] = old
+        self.data_file.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        ok, fetcher = self.run_update(self.ok_answers())
+        self.assertEqual(len(fetcher.calls), 4)
+
+    def test_429_and_503_are_recorded_too(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                self.previous({key: dict(RECORDS[key], checked_at=100) for key in SAVED})
+                answers = self.ok_answers()
+                answers[RECORDS["uh-1"]["page"]] = response(status, b"")
+                ok, _ = self.run_update(answers)
+                self.assertFalse(ok)
+                self.assertEqual(self.saved()["stopped"]["status"], f"HTTP {status}")
+
+    def test_repair_that_restores_the_whole_file_keeps_the_stop_record(self):
+        import validate_data
+        record = {"at": NOW, "until": NOW + 48 * 3600, "count": 1, "status": "HTTP 403"}
+        restored = json.dumps({"schema_version": 1, "updated_at": 5, "shops": {"uh-1": {"a": "あ"}}},
+                              ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        current = json.dumps({"schema_version": 1, "updated_at": 5, "stopped": record, "shops": {}}).encode("utf-8")
+        self.data_file.write_bytes(restored)
+        validate_data._keep_site_stop(self.data_file, current, restored)
+        doc = self.saved()
+        self.assertEqual(list(doc), ["schema_version", "updated_at", "stopped", "shops"])
+        self.assertEqual((doc["stopped"], doc["shops"]), (record, {"uh-1": {"a": "あ"}}))
+        self.assertTrue(self.data_file.read_bytes().endswith(b"}\n"))
+        # 記録が無い・壊れているときは、戻した中身を 1 バイトも変えない
+        for other in (b"{}", b"broken", json.dumps({"stopped": {"at": 1}}).encode("utf-8"), b"[]"):
+            self.data_file.write_bytes(restored)
+            validate_data._keep_site_stop(self.data_file, other, restored)
+            self.assertEqual(self.data_file.read_bytes(), restored)
 
     def test_throttled_crawl_stops_and_keeps_the_rest(self):
         old = {key: dict(RECORDS[key], checked_at=100) for key in SAVED}

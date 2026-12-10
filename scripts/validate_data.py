@@ -1340,6 +1340,23 @@ def _issue_key(issue: str, source: str, records: dict) -> str | None:
     return None
 
 
+def _keep_site_stop(path: Path, current: bytes, restored: bytes) -> None:
+    """丸ごと前回に戻した元データに、いまの版の「公式サイトに止められた記録」（最上位の stopped。site_stop.py）を残す。
+
+    戻すと記録が消え、次の回にまた取りに行ってしまう（止められた回数も 1 からになる）。記録が無い・形が違うときは何もしない。"""
+    import site_stop  # scripts/ にある。修復のときだけ使う
+    try:
+        record = site_stop.read(json.loads(current).get("stopped"))
+        doc = json.loads(restored)
+    except (ValueError, AttributeError):
+        return
+    if record is None or not isinstance(doc, dict) or doc.get("stopped") == record:
+        return
+    # 欄の順は保存のときと同じ（stopped は shops の前）
+    kept = {key: value for key, value in doc.items() if key not in ("stopped", "shops")}
+    _write_doc(path, {**kept, "stopped": record, **({"shops": doc["shops"]} if "shops" in doc else {})}, restored)
+
+
 def _write_doc(path: Path, doc: dict, original: bytes) -> None:
     payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
     if original.endswith(b"\n"):
@@ -1419,7 +1436,10 @@ def repair(reference: str, issues: list[str]) -> list[str]:
         file = RAW[source]
         if _missing_at_reference(reference, file):
             continue
-        (ROOT / file).write_bytes(_old_bytes(reference, file))
+        current_bytes = (ROOT / file).read_bytes()
+        restored = _old_bytes(reference, file)
+        (ROOT / file).write_bytes(restored)
+        _keep_site_stop(ROOT / file, current_bytes, restored)
         if file in state["files"]:
             state["files"][file] = baseline_seen.get(file, {})
         if source == "chains":

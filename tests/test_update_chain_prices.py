@@ -142,8 +142,10 @@ class Update(unittest.TestCase):
     def test_short_url_is_fetched_at_its_https_target(self):
         # 短縮 URL（/?p=N）は http へ転送されるようになった。転送先と同じ場所を https で取りに行く
         self.assertEqual(u.fetch_url("https://big-echo.jp/?p=5246"), "https://big-echo.jp/p/?p=5246")
+        self.assertEqual(u.fetch_url(" https://big-echo.jp/?p=7\n"), "https://big-echo.jp/p/?p=7")
         for other in ("https://big-echo.jp/shop_info/a", "https://big-echo.jp/p/?p=1", "http://big-echo.jp/?p=1",
-                      "https://big-echo.jp/?p=1&x=2", "https://shop.big-echo.jp/?p=1", "https://big-echo.jp/?p=abc"):
+                      "https://big-echo.jp/?p=1&x=2", "https://shop.big-echo.jp/?p=1", "https://big-echo.jp/?p=abc",
+                      "https://big-echo.jp/?p=１２", "https://big-echo.jp/?p=1#x", "https://BIG-ECHO.jp/?p=1"):
             self.assertEqual(u.fetch_url(other), other)
 
         def get(url):
@@ -163,9 +165,10 @@ class Update(unittest.TestCase):
                 return response(payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"})
             hop = response(status=301, url="http://big-echo.jp/p/?p=1")
             return response(PAGE, url="https://big-echo.jp/shop_info/a", history=[hop])
-        ok, _ = self.run_update(["be-0001"], get)
+        ok, session = self.run_update(["be-0001"], get)
         self.assertFalse(ok)
-        self.assertNotIn("be-0001", self.read()["shops"]) if u.DATA_FILE.exists() else None
+        self.assertEqual(self.urls(session)[-1], "https://big-echo.jp/p/?p=1")
+        self.assertNotIn("be-0001", self.read()["shops"] if u.DATA_FILE.exists() else {})
 
     def test_fetches_and_remembers_page_url(self):
         def get(url):

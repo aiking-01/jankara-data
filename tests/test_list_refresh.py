@@ -151,11 +151,11 @@ class ListRefreshTests(unittest.TestCase):
             calls.append(1)
             return previous
 
-        def run(stopped):
+        def run(stopped, raw=None):
             (self.root / "source").mkdir(exist_ok=True)
             (self.root / "source" / "utahiro_prices.json").write_text(
-                json.dumps({"schema_version": 1, "updated_at": 0, **({"stopped": stopped} if stopped else {}), "shops": {}}),
-                encoding="utf-8")
+                raw or json.dumps({"schema_version": 1, "updated_at": 0, **({"stopped": stopped} if stopped else {}),
+                                   "shops": {}}), encoding="utf-8")
             (self.root / "chains.json").write_text(json.dumps({"updated_at": 1, "shops": old}), encoding="utf-8")
             failing = mock.Mock(side_effect=ValueError("not this test"))
             with mock.patch.multiple(update, ROOT=self.root, DATA=self.root, be_shops=failing, joysound_shops=failing,
@@ -165,8 +165,19 @@ class ListRefreshTests(unittest.TestCase):
                 update.update_chains(delay=0)
 
         now = int(time.time())
-        run({"at": now - 60, "until": now + 3600, "count": 1, "status": "HTTP 403"})
+        run({"at": now - 60, "until": now + 86400, "count": 1, "status": "HTTP 403"})
         self.assertEqual(calls, [])
+        # 前回の一覧に歌広場の店が無くても、待っているあいだは取りに行かない
+        saved = list(old)
+        old[:] = [{"id": "mb-1", "chain": "メガビッグ", "name": "m", "url": "https://megakara.jp/shop/1/"}]
+        run({"at": now - 60, "until": now + 86400, "count": 1, "status": "HTTP 403"})
+        self.assertEqual(calls, [])
+        old[:] = saved
+        # 元データが壊れているとき・値のおかしい記録のときは、普段どおり取りに行く
+        run(None, raw="broken")
+        run({"at": now - 60, "until": (now + 86400) * 1000, "count": 1, "status": "HTTP 403"})
+        self.assertEqual(calls, [1, 1])
+        calls.clear()
         run({"at": now - 7200, "until": now - 60, "count": 1, "status": "HTTP 403"})
         self.assertEqual(calls, [1])
         run(None)

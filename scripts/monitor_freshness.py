@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import seen  # scripts/ にある（隔離の状態を validate_data.py と同じ数え方で出す）
+import site_stop  # scripts/ にある（公式サイトに止められて待っているチェーン）
 
 REQUIRED = ("chains", "jankara")
 # 料金のファイルは、配れる店がなくなると publish.py が manifest に載せない（期間限定の料金や、長く確かめられない店を外した結果）。
@@ -40,6 +41,23 @@ KNOWN = frozenset(REQUIRED + OPTIONAL)
 # 料金のファイルは publish.py が店ごとに最後に確かめた日時まで checked_at を進める（毎回 3 分の 1 ずつ確かめる）
 REFRESHED = frozenset({"jankara", "bigecho", "maneki", "megabig",
                       "joyjoy", "joysound", "cotedazur", "utahiro"})
+
+
+# 公式サイトに止められて待っているチェーン（site_stop.py）は、待っているあいだ確認日時が進まない。意図した待ちなので、
+# 鮮度の失敗にせず ::warning:: にする（失敗にすると毎日 issue に書かれ、止めの記録を消して取りに行かせる誘因になる）。
+# 待ちが明けた後、次の巡回で確認日時が進むまでの猶予が STOP_GRACE。名前 → 止めの記録のある元データ（source の中）
+STOP_FILES = {"utahiro": "utahiro_prices.json"}
+STOP_GRACE = 36 * 3600
+
+
+def waiting_for_site(source: Path | None, name: str, now: int) -> str | None:
+    """そのチェーンが公式サイトに止められて待っているなら、その説明。待っていなければ None。"""
+    if source is None or name not in STOP_FILES:
+        return None
+    record = site_stop.load_from(source / STOP_FILES[name])
+    if record and record["at"] <= now + site_stop.SLACK and now < record["until"] + STOP_GRACE:
+        return site_stop.describe(record)
+    return None
 
 
 MAX_XZ_BYTES = 16 * 1024 * 1024
@@ -68,7 +86,7 @@ def _utc(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="seconds")
 
 
-def inspect(dist: Path, now: int, max_age_hours: float = 72) -> list[str]:
+def inspect(dist: Path, now: int, max_age_hours: float = 72, source: Path | None = None) -> list[str]:
     issues: list[str] = []
     try:
         manifest = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))
@@ -97,7 +115,12 @@ def inspect(dist: Path, now: int, max_age_hours: float = 72) -> list[str]:
         if type(checked_at) is not int or checked_at <= 0 or checked_at > now + 3600:
             issues.append(f"{name}: checked_atが不正または未来")
         elif name in REFRESHED and now - checked_at > max_age_hours * 3600:
-            issues.append(f"{name}: 最終正常確認が{(now - checked_at)/3600:.1f}時間前（上限{max_age_hours:g}時間）")
+            waiting = waiting_for_site(source, name, now)
+            if waiting:
+                print(f"::warning::{name}: 最終正常確認が{(now - checked_at)/3600:.1f}時間前ですが、{waiting}"
+                      "（鮮度の失敗にはしません）", flush=True)
+            else:
+                issues.append(f"{name}: 最終正常確認が{(now - checked_at)/3600:.1f}時間前（上限{max_age_hours:g}時間）")
         if type(checked_at) is int and 0 < checked_at <= now + 3600:
             print(f"{name}: checked_at={_utc(checked_at)} / {count}店舗")
         path = dist / f"{name}.json.xz"
@@ -458,9 +481,9 @@ def main() -> int:
         parser.error("--max-hours must be between 0 and 720")
     now = int(time.time())
     notices: list[str] = []
-    v2_issues = inspect(args.dist, now, args.max_hours)
-    v3_issues = inspect_v3(args.dist, now, notices=notices)
     source = args.source or args.dist.parent / "source"
+    v2_issues = inspect(args.dist, now, args.max_hours, source)
+    v3_issues = inspect_v3(args.dist, now, notices=notices)
     source_issues = inspect_sources(source, args.dist, now)
     report_quarantine(source, now)
     # v3 の知らせは失敗にしない（POLICY-02）。v2 の異常と v3 の異常は分けて数える（どちらの異常かを見分ける）

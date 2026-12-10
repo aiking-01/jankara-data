@@ -37,7 +37,8 @@ def backing_off(state: dict, source: str, key: str, now: int) -> bool:
 
 def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: int | None = None, *,
         force: Callable[[str], bool] = lambda key: False, every_days: int = EVERY_DAYS,
-        state: dict | None = None, prefer_before: Callable[[str], int | None] = lambda key: None) -> list:
+        state: dict | None = None, prefer_before: Callable[[str], int | None] = lambda key: None,
+        limit: int | None = None) -> list:
     """今回取り直す店の ID を、取る順に返す。ids の要素の型（int / str）はそのまま返す。
 
     prefer_before(key) が時刻（UNIX 秒）を返す店は、最後に確かめたのがその時刻より前なら、割り当ての中で古い順より先に取る
@@ -66,6 +67,10 @@ def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: i
         quota = math.ceil(len(ids) / max(1, every_days))
         late = sum(1 for key in rest if OVERDUE <= now - last[key] < STALE)
         chosen = first + rest[:max(quota - len(first), late, 0)]
+    if limit is not None:
+        # 取る数の上限（全店の回・7〜14 日の店を割り当てを超えて取る枠にも効く）。超えた分は「試した」に数えず、次の回に回る。
+        # 公式サイトに止められた後の歌広場が使う（update_utahiro_prices.py）
+        chosen = chosen[:max(0, limit)]
     seen.attempted(state, source, chosen, now)
     if loaded and recording():
         seen.save(state)

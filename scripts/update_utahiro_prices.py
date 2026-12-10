@@ -25,6 +25,7 @@ import argparse
 import base64
 import binascii
 import json
+import math
 import os
 import re
 import sys
@@ -283,8 +284,12 @@ def update(log=print, *, now: int | None = None, fetcher: net.Fetcher | None = N
     previous_updated_at = old.get("updated_at", 0)
     # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。URL が変わった店は毎回取る。記録の無い店は force にしない
     # （新しい店は seen にも無いので先に取る。検査が隔離した店は seen の日時が残り、3 日に 1 回になる。FIXOPS-02）
+    # 止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても 1 回に取るのは普段の割り当て（3 日に 1 回分）まで。
+    # 待ちのあいだに全店が「7〜14 日」の枠に入り、明けた回に全店を続けて取りに行くのを防ぐ。間に合わずに 14 日を過ぎた店は
+    # 配られなくなる（古い金額を出さない側）
+    limit = math.ceil(len(listed) / crawl_plan.EVERY_DAYS) if site_stop.recent(stopped, now) else None
     due = crawl_plan.due(candidates(listed, shops), shops.get, SEEN_SOURCE, now,
-                         force=lambda key: key in shops and shops[key].get("page") != listed[key].get("url"))
+                         force=lambda key: key in shops and shops[key].get("page") != listed[key].get("url"), limit=limit)
     fetcher = fetcher or net.Fetcher(USER_AGENT, label=CHAIN)
     failed: list[str] = []
     fetched = 0
