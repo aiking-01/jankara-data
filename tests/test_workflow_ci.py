@@ -876,7 +876,8 @@ class CrawlGateTests(unittest.TestCase):
         self.assertEqual(jobs["publish"]["if"], "always() && needs.plan.result == 'success'")
         self.assertEqual(jobs["monitor"]["needs"], ["gate", "plan", "read", "publish"])
         self.assertEqual(jobs["monitor"]["if"], "always() && needs.gate.outputs.crawl != 'no'")
-        self.assertEqual(set(load_workflow("round1-b30.yml")["jobs"]), {"gate", "update", "lock-alert"})
+        # proxy-alert（U-10）は update の後でプロキシの知らせだけを書く。巡回の錠を取るのは gate だけ（ProxyNoticeShapeTests が形を確かめる）
+        self.assertEqual(set(load_workflow("round1-b30.yml")["jobs"]), {"gate", "update", "lock-alert", "proxy-alert"})
         self.assertEqual(set(load_workflow("refresh.yml")["jobs"]), {"gate", "update", "lock-alert"})
 
     def test_failed_gate_is_reported_even_though_nothing_else_runs(self):
@@ -1576,6 +1577,333 @@ class FutureTestsWorkflowTests(unittest.TestCase):
         self.assertEqual(result.code, 1, result.output)
         self.assertIn("## 落ちた試験", result.summary)
         self.assertIn("## 流せなかったもの", result.summary)
+
+
+PROXY_TITLE = "[Data CI] プロキシにつながらない"
+PROXY_SCRIPT = ROOT / "scripts" / "report_proxy.sh"
+# 3 つのワークフローの「Configure crawl proxy」のジョブ、報告の段のジョブ、段の env の値
+PROXY_CONFIGURE = {"refresh.yml": "update", "ocr.yml": "plan", "round1-b30.yml": "update"}
+PROXY_REPORT = {
+    "refresh.yml": ("update", "steps.proxy.outputs"),
+    "ocr.yml": ("monitor", "needs.plan.outputs"),
+    "round1-b30.yml": ("proxy-alert", "needs.update.outputs"),
+}
+
+
+def named_step(job: dict, name: str) -> dict:
+    return next(step for step in job["steps"] if step.get("name") == name)
+
+
+class ProxyNoticeShapeTests(unittest.TestCase):
+    """U-10: プロキシにつながらなかった回の知らせの段が、3 つのワークフローに正しく付いている（通信はしない）"""
+
+    def test_configure_step_has_the_id_the_report_reads(self):
+        for workflow, job in PROXY_CONFIGURE.items():
+            with self.subTest(workflow=workflow):
+                step = named_step(load_workflow(workflow)["jobs"][job], "Configure crawl proxy")
+                self.assertEqual(step.get("id"), "proxy")
+
+    def test_report_step_in_each_workflow(self):
+        for workflow, (job, source) in PROXY_REPORT.items():
+            with self.subTest(workflow=workflow):
+                step = named_step(load_workflow(workflow)["jobs"][job], "Report proxy trouble")
+                self.assertEqual(step.get("if"), "always()")
+                self.assertEqual(step.get("shell"), "bash")
+                self.assertEqual(step.get("run"), "bash scripts/report_proxy.sh")
+                self.assertNotIn("continue-on-error", step)
+                self.assertEqual(step["env"], {
+                    "GH_TOKEN": "${{ github.token }}",
+                    "GH_REPO": "${{ github.repository }}",
+                    "PROXY_STATE": "${{ %s.proxy }}" % source,
+                    "PROXY_NOTE": "${{ %s.proxy_note }}" % source,
+                })
+                # SEC-04: 値は env で渡し、run: の中に ${{ }} を展開しない
+                self.assertNotIn("${{", step["run"])
+
+    def test_report_step_is_not_one_of_the_conditions_that_fail_the_run(self):
+        for workflow, fail_step in (("refresh.yml", "Fail run when a step failed"),
+                                    ("ocr.yml", "Fail when OCR or delivery is unhealthy")):
+            with self.subTest(workflow=workflow):
+                job = load_workflow(workflow)["jobs"][PROXY_REPORT[workflow][0]]
+                names = [step.get("name") for step in job["steps"]]
+                report, fail = names.index("Report proxy trouble"), names.index(fail_step)
+                before = "Report quarantined shops" if workflow == "refresh.yml" else "Report v3 notices"
+                self.assertLess(names.index(before), report)
+                self.assertLess(report, fail)
+                condition = named_step(job, fail_step)["if"]
+                self.assertNotIn("proxy", condition)
+                self.assertNotIn("Report proxy trouble", condition)
+                self.assertNotIn("id", named_step(job, "Report proxy trouble"), "id が無ければ条件に入れられない")
+
+    def test_ocr_plan_and_round1_update_pass_the_result_through_job_outputs(self):
+        passed = {"proxy": "${{ steps.proxy.outputs.proxy }}", "proxy_note": "${{ steps.proxy.outputs.proxy_note }}"}
+        plan = load_workflow("ocr.yml")["jobs"]["plan"]
+        self.assertEqual(plan["outputs"], {"shards": "${{ steps.plan.outputs.shards }}", **passed})
+        self.assertEqual(load_workflow("round1-b30.yml")["jobs"]["update"]["outputs"], passed)
+
+    def test_round1_alert_job_has_only_the_permissions_it_needs(self):
+        document = load_workflow("round1-b30.yml")
+        job = document["jobs"]["proxy-alert"]
+        self.assertEqual(job["needs"], "update")
+        self.assertEqual(job["if"], "always() && needs.update.result != 'skipped'")
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["timeout-minutes"], 5)
+        self.assertEqual(job["permissions"], {"contents": "read", "issues": "write"})
+        checkout = job["steps"][0]
+        self.assertTrue(str(checkout["uses"]).startswith("actions/checkout@v4"))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertEqual([step.get("name") for step in job["steps"][1:]], ["Report proxy trouble"])
+        # update の権限・条件は変えない（issues: write は足さない）
+        self.assertNotIn("permissions", document["jobs"]["update"])
+        self.assertEqual(document["permissions"], {"contents": "write"})
+        self.assertEqual(document["jobs"]["update"]["if"], "needs.gate.outputs.crawl == 'yes'")
+        self.assertEqual(document["jobs"]["update"]["timeout-minutes"], 35)
+
+    def test_script_is_lf_and_never_fails_the_run(self):
+        raw = PROXY_SCRIPT.read_bytes()
+        # どの環境で取り出しても LF（.gitattributes で決めてある。CRLF だと bash で動かない）
+        self.assertNotIn(b"\r", raw)
+        self.assertIn("scripts/report_proxy.sh text eol=lf",
+                      (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines())
+        text = raw.decode("utf-8")
+        self.assertTrue(text.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("set -uo pipefail", text)
+        self.assertNotIn("set -e", text)
+        self.assertNotIn("${{", text)
+
+
+@unittest.skipUnless(BASH, "bash が要ります")
+class ProxyNoticeTests(unittest.TestCase):
+    """scripts/report_proxy.sh を、偽の gh で動かす。本物の gh・GitHub には触れない（PATH の先頭の偽物を、流す前に確かめる）"""
+
+    # 偽の gh: 呼び方を calls.txt に 1 行（先頭 3 語）、引数を 1 行ずつ args-N.txt、--body と --title を body-N.txt・title-N.txt に残す。
+    # issue list と issue view は、試験が置いたファイルの中身を返す（--jq を通した後の形）。
+    # FAKE_GH_FAIL を付けると全部、FAKE_GH_FAIL_ON="issue create" のように付けるとその呼び方だけ、記録して失敗する
+    FAKE_GH = r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then echo fake-gh; exit 0; fi
+dir="@TEMP@"
+printf '%s %s %s\n' "${1:-}" "${2:-}" "${3:-}" >> "$dir/calls.txt"
+n="$(wc -l < "$dir/calls.txt")"
+n="${n// /}"
+printf '%s\n' "$@" > "$dir/args-$n.txt"
+args=("$@")
+for ((i = 0; i + 1 < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == "--body" ]]; then printf '%s' "${args[i+1]}" > "$dir/body-$n.txt"; fi
+  if [[ "${args[i]}" == "--title" ]]; then printf '%s' "${args[i+1]}" > "$dir/title-$n.txt"; fi
+done
+if [[ -n "${FAKE_GH_FAIL:-}" || "${FAKE_GH_FAIL_ON:-}" == "${1:-} ${2:-}" ]]; then echo "gh: HTTP 502" >&2; exit 1; fi
+if [[ "${1:-} ${2:-}" == "issue list" && -f "$dir/list.txt" ]]; then cat "$dir/list.txt"; fi
+if [[ "${1:-} ${2:-}" == "issue view" && -f "$dir/view.txt" ]]; then cat "$dir/view.txt"; fi
+exit 0
+'''
+    RUN_URL = "https://github.com/o/r/actions/runs/42"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        fake = self.temp / "bin"
+        fake.mkdir()
+        (fake / "gh").write_text(self.FAKE_GH.replace("@TEMP@", self.temp.as_posix()), encoding="utf-8", newline="\n")
+        (fake / "gh").chmod(0o755)
+        base = {key: value for key, value in os.environ.items()
+                if not key.startswith(("PROXY_", "GH_", "GITHUB_", "FAKE_GH"))}
+        self.env = {**base, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "GH_TOKEN": "fake", "GH_REPO": "o/r",
+                    "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "42", "GITHUB_WORKFLOW": "Refresh"}
+        # 流す前に、bash の `gh` が PATH の先頭の偽物を指すことを確かめる（本物の gh を呼ばない）
+        found = subprocess.run([BASH, "-c", "command -v gh; gh --version"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=60, env=self.env)
+        lines = found.stdout.splitlines()
+        self.assertEqual(len(lines), 2, found.stdout + found.stderr)
+        self.assertIn(self.temp.name, lines[0], f"gh が偽物を指していません: {lines[0]}")
+        self.assertEqual(lines[1], "fake-gh")
+        self.assertEqual(self.calls(), [], "確認の gh --version は記録に残さない")
+
+    def run_script(self, state: str | None, note: str = "", *, open_issues: tuple[str, ...] = (), last: str | None = None,
+                   **env) -> subprocess.CompletedProcess:
+        for path in self.temp.glob("*-*.txt"):
+            path.unlink()
+        for path in (self.temp / "calls.txt", self.temp / "list.txt", self.temp / "view.txt"):
+            path.unlink(missing_ok=True)
+        if open_issues:
+            (self.temp / "list.txt").write_text("\n".join(open_issues) + "\n", encoding="utf-8", newline="\n")
+        if last is not None:
+            (self.temp / "view.txt").write_text(last, encoding="utf-8", newline="")
+        run_env = {**self.env, "PROXY_NOTE": note, **env}
+        if state is not None:
+            run_env["PROXY_STATE"] = state
+        proc = subprocess.run([BASH, "scripts/report_proxy.sh"], cwd=ROOT, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60, env=run_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc
+
+    def calls(self) -> list[str]:
+        path = self.temp / "calls.txt"
+        return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def read(self, kind: str, number: int) -> str:
+        return (self.temp / f"{kind}-{number}.txt").read_bytes().decode("utf-8")
+
+    @staticmethod
+    def marker(week: str) -> str:
+        return f"<!-- proxy-notice: week={week}; -->"
+
+    @staticmethod
+    def this_week() -> str:
+        year, week, _ = datetime.now(timezone.utc).isocalendar()
+        return f"{year}-W{week:02d}"
+
+    def previous(self, week: str) -> str:
+        # issue に残る本文（GitHub が返す形は CRLF のことがある）
+        return f"プロキシにつながらない知らせです\r\n\r\n{self.marker(week)}\r\n"
+
+    def test_empty_or_none_or_unknown_state_does_not_call_gh(self):
+        for state in (None, "", "none", "DOWN", "yes", "ok "):
+            with self.subTest(state=state):
+                proc = self.run_script(state, "http: ProxyError", open_issues=("7",))
+                self.assertEqual(self.calls(), [])
+                self.assertTrue(proc.stdout.strip(), "1 行はログを出す")
+                if state in ("DOWN", "yes", "ok "):
+                    self.assertIn("::warning::", proc.stdout)
+                else:
+                    self.assertNotIn("::warning::", proc.stdout)
+
+    def test_down_without_an_open_issue_creates_one(self):
+        note = "http: ProxyError / socks5h: ConnectTimeout"
+        proc = self.run_script("down", note, PROXY_NOTICE_WEEK="2026-W50")
+        self.assertEqual(self.calls(), ["issue list --state", "issue create --title"])
+        self.assertEqual(self.read("title", 2), PROXY_TITLE)
+        body = self.read("body", 2)
+        self.assertIn(self.marker("2026-W50"), body)
+        self.assertIn("ワークフロー: Refresh", body)
+        self.assertIn(f"実行ログ: {self.RUN_URL}", body)
+        self.assertIn(f"方式ごとの結果: {note}", body)
+        for text in ("http・socks5h のどちらの方式も通りませんでした", "直接つなぎました（巡回は止めていません）",
+                     "403", "48 時間 → 7 日 → 30 日", "README", "持ち主が確かめてください", "Proxy probe",
+                     "PROXY_USERNAME・PROXY_TOKEN・PROXY_ENDPOINT", "自動で閉じます", "週に 1 回だけ書き足します"):
+            self.assertIn(text, body)
+        self.assertEqual(body.count("<!--"), 1)
+        self.assertTrue(body.rstrip("\n").endswith(self.marker("2026-W50")))
+        self.assertIn(f"::warning::プロキシにつながりませんでした。issue「{PROXY_TITLE}」に書きます", proc.stdout)
+        # 一覧は開いている issue だけ（100 件まで）
+        args = self.read("args", 1).splitlines()
+        self.assertEqual(args[:2], ["issue", "list"])
+        self.assertIn("open", args)
+        self.assertIn("100", args)
+        self.assertIn(PROXY_TITLE, "\n".join(args))
+
+    def assert_marker_of_the_current_week(self, before: str):
+        # 週の変わり目（月曜 00:00 UTC）をまたいで流れても落ちない（流す前と後の週のどちらか）
+        body = self.read("body", 2)
+        self.assertTrue(any(self.marker(week) in body for week in {before, self.this_week()}), body)
+
+    def test_week_defaults_to_the_current_iso_week(self):
+        before = self.this_week()
+        self.run_script("down", "http: ProxyError")
+        self.assert_marker_of_the_current_week(before)
+
+    def test_odd_notice_week_is_ignored(self):
+        for value in ("2026-W5", "garbage", "2026-W50\nx", "26-W50", "2026-50", " 2026-W50", "2026-W501"):
+            with self.subTest(value=value):
+                before = self.this_week()
+                self.run_script("down", "x", PROXY_NOTICE_WEEK=value)
+                self.assert_marker_of_the_current_week(before)
+        self.run_script("down", "x", PROXY_NOTICE_WEEK="2031-W07")
+        self.assertIn(self.marker("2031-W07"), self.read("body", 2))
+
+    def test_down_with_this_weeks_marker_writes_nothing(self):
+        proc = self.run_script("down", "x", open_issues=("7",), last=self.previous("2026-W50"), PROXY_NOTICE_WEEK="2026-W50")
+        self.assertEqual(self.calls(), ["issue list --state", "issue view 7"])
+        self.assertNotIn("::warning::", proc.stdout, "書き足さない回は注記なし")
+        self.assertIn("書き足しません", proc.stdout)
+
+    def test_down_with_another_weeks_marker_adds_a_comment(self):
+        self.run_script("down", "http: ProxyError", open_issues=("7",), last=self.previous("2026-W49"),
+                        PROXY_NOTICE_WEEK="2026-W50")
+        self.assertEqual(self.calls(), ["issue list --state", "issue view 7", "issue comment 7"])
+        body = self.read("body", 3)
+        self.assertIn(self.marker("2026-W50"), body)
+        self.assertNotIn(self.marker("2026-W49"), body)
+        self.assertIn(f"実行ログ: {self.RUN_URL}", body)
+
+    def test_down_with_an_issue_that_has_no_marker_adds_a_comment(self):
+        for last in ("プロキシの知らせではない本文\r\n", "", None):
+            with self.subTest(last=last):
+                self.run_script("down", "x", open_issues=("7",), last=last, PROXY_NOTICE_WEEK="2026-W50")
+                self.assertEqual(self.calls(), ["issue list --state", "issue view 7", "issue comment 7"])
+
+    def test_down_uses_the_first_of_several_open_issues(self):
+        self.run_script("down", "x", open_issues=("9", "7"), last=self.previous("2026-W49"), PROXY_NOTICE_WEEK="2026-W50")
+        self.assertEqual(self.calls(), ["issue list --state", "issue view 9", "issue comment 9"])
+
+    def test_ok_closes_every_open_issue_with_the_same_title(self):
+        proc = self.run_script("ok", "http: HTTP 204", open_issues=("9", "7"), GITHUB_WORKFLOW="Read price images")
+        # 先に閉じてからコメントする（コメントだけ付いて開いたまま残さない）
+        self.assertEqual(self.calls(), ["issue list --state", "issue close 9", "issue comment 9",
+                                        "issue close 7", "issue comment 7"])
+        for number in (3, 5):
+            self.assertEqual(self.read("body", number), f"プロキシが通りました（Read price images）: {self.RUN_URL}")
+        for number in (2, 4):
+            self.assertEqual(self.read("args", number).split(), ["issue", "close", "9" if number == 2 else "7",
+                                                                 "--reason", "completed"])
+        self.assertNotIn("::warning::", proc.stdout)
+
+    def test_ok_does_not_comment_when_the_close_failed(self):
+        """閉じられなかった issue に「通りました」を書かない（開いたまま、同じ週に down に戻ると書き足さなくなるため）"""
+        proc = self.run_script("ok", "x", open_issues=("9", "7"), FAKE_GH_FAIL_ON="issue close")
+        self.assertEqual(self.calls(), ["issue list --state", "issue close 9", "issue close 7"])
+        self.assertEqual(proc.stdout.count("::warning::"), 2)
+
+    def test_two_markers_on_one_line_read_the_last_one(self):
+        last = f"{self.marker('2026-W49')} を引用しました {self.marker('2026-W50')}\r\n"
+        self.run_script("down", "x", open_issues=("7",), last=last, PROXY_NOTICE_WEEK="2026-W50")
+        self.assertEqual(self.calls(), ["issue list --state", "issue view 7"])
+        last = f"{self.marker('2026-W50')} を引用しました {self.marker('2026-W49')}\r\n"
+        self.run_script("down", "x", open_issues=("7",), last=last, PROXY_NOTICE_WEEK="2026-W50")
+        self.assertEqual(self.calls(), ["issue list --state", "issue view 7", "issue comment 7"])
+
+    def test_ok_without_an_open_issue_only_lists(self):
+        self.run_script("ok", "http: HTTP 204")
+        self.assertEqual(self.calls(), ["issue list --state"])
+
+    def test_gh_failures_do_not_fail_the_step(self):
+        cases = (
+            ("down", (), None, {"FAKE_GH_FAIL": "1"}, "issue list"),
+            ("down", (), None, {"FAKE_GH_FAIL_ON": "issue create"}, "issue create"),
+            ("down", ("7",), self.previous("2026-W49"), {"FAKE_GH_FAIL_ON": "issue view"}, "issue view"),
+            ("down", ("7",), self.previous("2026-W49"), {"FAKE_GH_FAIL_ON": "issue comment"}, "issue comment"),
+            ("ok", ("7",), None, {"FAKE_GH_FAIL": "1"}, "issue list"),
+            ("ok", ("7",), None, {"FAKE_GH_FAIL_ON": "issue comment"}, "issue comment"),
+            ("ok", ("7",), None, {"FAKE_GH_FAIL_ON": "issue close"}, "issue close"),
+        )
+        for state, issues, last, env, failed_call in cases:
+            with self.subTest(state=state, fail=env, call=failed_call):
+                proc = self.run_script(state, "x", open_issues=issues, last=last, PROXY_NOTICE_WEEK="2026-W50", **env)
+                self.assertIn("::warning::", proc.stdout)
+                self.assertIn("プロキシの知らせでは失敗にしません", proc.stdout)
+                self.assertTrue(any(call.startswith(failed_call) for call in self.calls()), self.calls())
+
+    def test_note_is_cleaned_and_cut(self):
+        note = "http: ProxyError`x` <!-- @bob --> $(echo -n X) ${HOME}\nproxy=ok\r\n```\n| a | / socks5h: ConnectTimeout"
+        self.run_script("down", note, GITHUB_WORKFLOW="A`b`<!--@c-->\nd", PROXY_NOTICE_WEEK="2026-W50")
+        body = self.read("body", 2)
+        for text in ("`", "@", "$(", "${", "|", "\r"):
+            self.assertNotIn(text, body, text)
+        self.assertEqual(body.count("<!--"), 1, "印は 1 つだけ（本文の中の <!-- は崩す）")
+        self.assertEqual(body.count("-->"), 1)
+        line = next(line for line in body.splitlines() if line.startswith("方式ごとの結果: "))
+        # 改行は空白にし、許す文字（英数字・空白・: / , . _ -）だけを残す。$( ) は実行されず、文字として落ちる
+        self.assertEqual(line, "方式ごとの結果: http: ProxyErrorx -- bob -- echo -n X HOME proxyok    a  / socks5h: ConnectTimeout")
+        self.assertIn("ワークフロー: Ab!--c--d\n", body)
+
+    def test_long_or_empty_note(self):
+        self.run_script("down", "a" * 500, PROXY_NOTICE_WEEK="2026-W50")
+        line = next(line for line in self.read("body", 2).splitlines() if line.startswith("方式ごとの結果: "))
+        self.assertEqual(line, "方式ごとの結果: " + "a" * 200)
+        for note in ("", "   ", "@`$()<>"):
+            with self.subTest(note=note):
+                self.run_script("down", note, PROXY_NOTICE_WEEK="2026-W50")
+                self.assertIn("方式ごとの結果: （記録なし）\n", self.read("body", 2))
 
 
 if __name__ == "__main__":

@@ -1,1 +1,3 @@
 *.jsonl text eol=lf
+# bash で動かす。Windows で取り出しても LF のままにする（CRLF だと動かない）
+scripts/report_proxy.sh text eol=lf

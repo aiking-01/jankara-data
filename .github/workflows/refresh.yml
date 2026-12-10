@@ -140,6 +140,7 @@ jobs:
       # 公式サイトを読む手順だけがプロキシを通す（接続ごとに出口の IP が変わる）。
       # git push と GitHub への通知は通さない。Secrets がないか、プロキシにつながらなければ直接つなぐ
       - name: Configure crawl proxy
+        id: proxy
         env:
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_TOKEN: ${{ secrets.PROXY_TOKEN }}
@@ -488,6 +489,20 @@ jobs:
             gh issue comment "$current" --body "$body" || give_up 'コメント'
           fi
           exit 0
+
+      # プロキシの Secrets はあるのに、どの方式も通らなかった回（Configure crawl proxy の出力 proxy=down）は、公式サイトへ直接つないで
+      # 巡回を続けたうえで、issue「[Data CI] プロキシにつながらない」に書く（scripts/report_proxy.sh。続いているあいだは週に 1 回だけ
+      # 書き足し、プロキシが通った回に閉じる）。Secrets が無い回（proxy=none）と、段が動かなかった回（出力が空）は触らない。
+      # この段は実行を失敗にしない（gh の失敗は ::warning:: にする）ので、「Fail run when a step failed」の条件には入れない
+      - name: Report proxy trouble
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PROXY_STATE: ${{ steps.proxy.outputs.proxy }}
+          PROXY_NOTE: ${{ steps.proxy.outputs.proxy_note }}
+        run: bash scripts/report_proxy.sh
 
       # v2 の公開（publish の段。v2 の検査・公開・push の失敗）・配信の確認（manifest の検査）・v2 の失敗の通知の段の失敗だけで
       # 実行を失敗にする。v3 の知らせ・隔離の知らせの段は条件に入れない（どちらも gh の失敗は ::warning:: にして成功で終える。

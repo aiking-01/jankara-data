@@ -81,6 +81,9 @@ jobs:
     if: needs.gate.outputs.crawl == 'yes'
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    outputs:
+      proxy: ${{ steps.proxy.outputs.proxy }}
+      proxy_note: ${{ steps.proxy.outputs.proxy_note }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,6 +102,7 @@ jobs:
           node-version: '22'
 
       - name: Configure crawl proxy
+        id: proxy
         env:
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_TOKEN: ${{ secrets.PROXY_TOKEN }}
@@ -151,3 +155,30 @@ jobs:
           path: work/round1_b30/
           retention-days: 14
           if-no-files-found: ignore
+
+  # プロキシの Secrets はあるのに、どの方式も通らなかった回（update の Configure crawl proxy の出力 proxy=down）は、公式サイトへ直接
+  # つないで続けたうえで、issue「[Data CI] プロキシにつながらない」に書く（scripts/report_proxy.sh。続いているあいだは週に 1 回だけ
+  # 書き足し、プロキシが通った回に閉じる）。issue を書く権限は update に足さず、このジョブだけに付ける。
+  # Secrets が無い回（proxy=none）と、段が動かなかった回（出力が空）は触らない。gh の失敗は ::warning:: にして、実行は失敗にしない
+  proxy-alert:
+    needs: update
+    if: always() && needs.update.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Report proxy trouble
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PROXY_STATE: ${{ needs.update.outputs.proxy }}
+          PROXY_NOTE: ${{ needs.update.outputs.proxy_note }}
+        run: bash scripts/report_proxy.sh

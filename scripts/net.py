@@ -100,7 +100,9 @@ class Fetcher:
             self.failures += 1
             if not self.direct and self.failures >= self.direct_after:
                 self.direct = True
-                print(f"{self.label}: プロキシの失敗が {self.failures} 回続いたので、残りは直接つなぎます ({type(error).__name__})",
+                # GitHub Actions の上では実行の注記（::warning::）にする。手元と試験の出力は今のまま（issue には書かない）
+                mark = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else ""
+                print(f"{mark}{self.label}: プロキシの失敗が {self.failures} 回続いたので、残りは直接つなぎます ({type(error).__name__})",
                       file=sys.stderr, flush=True)
 
     def _succeeded(self, response: requests.Response) -> None:

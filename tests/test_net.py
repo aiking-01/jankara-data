@@ -1,9 +1,11 @@
 """共通の取得（読み直し、直接接続への切り替え、本文の欠け、締め切り）を確かめる。通信はしない。"""
 from __future__ import annotations
 
+import io
 import os
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -91,6 +93,24 @@ class FetcherTests(unittest.TestCase):
         with self.assertRaises(net.OutOfTime):
             fetcher.get("https://example.invalid/")
         self.assertEqual(sessions, [])
+
+    def switch_message(self, **env):
+        fetcher, _ = self.fetcher([requests.ConnectionError("x"), requests.ConnectionError("y"), response(PAGE)])
+        with mock.patch.dict(os.environ, env), redirect_stderr(io.StringIO()) as err:
+            fetcher.get("https://example.invalid/", html=True)
+        lines = [line for line in err.getvalue().splitlines() if "直接つなぎます" in line]
+        self.assertEqual(len(lines), 1, err.getvalue())
+        return lines[0]
+
+    def test_switch_to_direct_is_an_annotation_only_on_github_actions(self):
+        text = ": プロキシの失敗が 2 回続いたので、残りは直接つなぎます (ConnectionError)"
+        self.assertEqual(self.switch_message(GITHUB_ACTIONS="true"), "::warning::" + text)
+        # 手元・試験・true でない値では、今までの 1 行のまま
+        self.assertEqual(self.switch_message(GITHUB_ACTIONS="false"), text)
+        self.assertEqual(self.switch_message(GITHUB_ACTIONS=""), text)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GITHUB_ACTIONS", None)
+            self.assertEqual(self.switch_message(), text)
 
 
 def _next(results):
