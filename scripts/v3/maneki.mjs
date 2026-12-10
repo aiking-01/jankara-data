@@ -93,6 +93,8 @@ const AMOUNT = /^(\d{1,3}(?:,\d{3})+|\d{1,5})円?$/;
 const NOT_OFFERED = /^(?:未実施|実施なし|実施無し?)$/;
 const CLOCK = /^翌?\d{1,2}:\d{2}$/;
 const PATTERN_HEAD = /^(?:通常|[A-H])$/;
+// 30 分の通常料金の行の名前（昼・夜）。「(30分毎)」「30分毎」付きは単位の言い方が名前に入ったもの（段階 A）
+const SLOT_ROW = /^(昼|夜)通常(?:\(30分毎\)|30分毎)?$/;
 
 // 同じ高さの文字を行にまとめる（上から、行の中は左から）
 function linesOf(tokens, gap = 5) {
@@ -121,6 +123,27 @@ const STANDARD_NOTES = [
   // 1 名様は表と違う料金（金額は書いていない）。1 名様を "?" にする
   [/^※一人カラオケ料金は別途発生致します。?詳しくは店舗まで。?$/, 'soloDiffers'],
 ];
+// 言い換えの注記（段階 A）。文言の完全一致（NFKC・空白消しのあと。文末の「。」は付いても付かなくてもよい。部分一致・正規表現は使わない）。
+// 値は立てる印の並び。通すのは、30 分の会員料金の読み・時間帯・パターンの日を変えない文だけ（理由は各行）。
+// 期間・値上げ・特別料金・曜日で料金が変わる意味の語を含む文は入れない（含まれる文は classifyNote が null を返し、表は notice_unclear）
+const EXACT_NOTES = new Map([
+  // 「※非会員の方、お一人様の場合料金が異なる場合がございます」（STANDARD_NOTES）の見出し「※非会員の方」が 2 回重なっただけ。一般・1 名様は "?"
+  ['※非会員の方※非会員の方、お一人様の場合料金が異なる場合がございます', ['nonMemberSolo']],
+  // 「非会員の方の場合」の言い方違い（STANDARD_NOTES の「非会員の方の場合、料金が異なる場合がございます」と同じ意味）。一般は常に "?"
+  ['※非会員の方の場合、料金が異なります', ['nonMember']],
+  // 1 名様は別料金と書くだけで金額は無い。1 名様を "?" にする（表の会員の金額は 2 名様以上の話として読む）
+  ['※お一人様の場合料金が異なる場合がございます', ['soloDiffers']],
+  // 「表記は全て税込かつ 1 人あたり」の「2 名様以上のご利用で」付き。表は 2 名様以上の料金なので 1 名様は "?"（soloDiffers）
+  ['※表記は全て税込かつ、2名様以上のご利用でお一人様あたりの室料価格です', ['perPerson', 'soloDiffers']],
+  // ご利用の制限（時間・組数）の断り書き。30 分の単価は変わらない（OLD_KNOWN_NOTES の古い形の同じ種類の文と同じ扱い）
+  ['※混雑時には、ご利用を制限させて頂く場合がございます', []],
+  // 先着の組数制限はパック・フリータイムの話だけ（載せないプラン）。30 分の単価に触れない
+  ['※パック・フリータイムは全日程で先着組数制限がございます', []],
+  // 朝うた（載せないプラン。30 分の帯の前）の受付の締め切りだけの話
+  ['※朝うたの受付時間は11:59締め切りです', []],
+]);
+// 通さないと決めた文（2026-12-10）: 「※土曜日・C料金のまふは変更になる場合がございます。ご了承ください。」（水戸南口店）。
+// 主語は「まふ」（載せないプラン）だが、曜日と料金の区分で変わると言う文なので、「曜日で変わる意味の文は通さない」の決まりに従う
 // 載せないプランの名前。注記がこれだけの話なら、30 分の通常料金には関わらない
 const SKIPPED_PLAN = /ZEROカラ|ZERO|小中学生|中学生|フリータイム|フリー|FT|パック|ック|\d時間P|まふ|朝うた/;
 // 載せないプランの名前が 2 つの行に切れたときの後ろ半分（「フリー｜タイム」「ZERO｜カラ」「3時間｜パック」）
@@ -159,6 +182,8 @@ export function laterCloseOnly(text, { firstStart, latestEnd }) {
 
 function classifyNote(text, bands = null) {
   for (const [pattern, flag] of STANDARD_NOTES) if (pattern.test(text)) return { flag };
+  const exact = EXACT_NOTES.get(text.replace(/。$/, ''));
+  if (exact) return { flag: null, flags: exact };
   if (SKIPPED_PLAN.test(text) && !TOUCHES_SLOT.test(text.replace(/フリータイム|フリー/g, ''))) return { flag: null };
   if (bands && laterCloseOnly(text, bands)) return { flag: null };
   return null;
@@ -177,26 +202,33 @@ export function readPatternTable(raw) {
   if (tokens.some((token) => token.text.includes('ルームチャージ'))) return { reason: 'unreadable', detail: 'pattern-room-charge' };
   const headerY = centerY(head[0]);
   // 見出しは 1 行か、「料金」「体系」が 2 段に分かれている
-  const onHeader = tokens.filter((token) => Math.abs(centerY(token) - headerY) <= 12
+  const onHeaderAll = tokens.filter((token) => Math.abs(centerY(token) - headerY) <= 12
     || (/^(?:料金|体系)$/.test(token.text) && Math.abs(centerY(token) - headerY) <= 16));
-  const timeHead = onHeader.find((token) => /^時間帯?$/.test(token.text));
+  const timeHead = onHeaderAll.find((token) => /^時間帯?$/.test(token.text));
   if (!timeHead || timeHead.left <= head[0].right) return { reason: 'unreadable', detail: 'pattern-header' };
-  const priceHead = onHeader.find((token) => /^料金(?:体系)?$|^体系$/.test(token.text) && token.left > timeHead.right);
-  const heads = onHeader.filter((token) => PATTERN_HEAD.test(token.text) && token.left > (priceHead ?? timeHead).right)
+  const priceHead = onHeaderAll.find((token) => /^料金(?:体系)?$|^体系$/.test(token.text) && token.left > timeHead.right);
+  const heads = onHeaderAll.filter((token) => PATTERN_HEAD.test(token.text) && token.left > (priceHead ?? timeHead).right)
     .sort((a, b) => a.left - b.left);
   const labels = heads.map((token) => token.text);
   if (!heads.length || new Set(labels).size !== labels.length) return { reason: 'unreadable', detail: 'pattern-columns' };
+  const centers = heads.map(centerX);
+  const spacing = centers.length > 1 ? Math.min(...centers.slice(1).map((x, i) => x - centers[i])) : 80;
+  const colLeft = centers[0] - spacing / 2;
+  const colRight = centers.at(-1) + spacing / 2;
+  const unitLeft = priceHead ? Math.min(priceHead.left, ...onHeaderAll.filter((t) => /^(?:料金|体系)$/.test(t.text)).map((t) => t.left)) - 8 : colLeft;
+  const timeLeft = timeHead.left - 8;
+  // 見出しの行の下半分に紛れた時刻（第 1 行の朝うたの開始時刻が、見出しの行より少しだけ上にずれて描かれる）は、見出しの語ではなく
+  // 第 1 行の時間の欄の文字として読む。通すのは、時間帯の欄（列の金額より左・料金体系の欄より左）にあり、見出しの行の中心より 4 より下で、
+  // 下で確かめる形のとき（その時刻が載せないプランの行（朝うたなど）の 2 つの時刻の最初のもの）だけ。
+  // 昼通常・夜通常の行の時刻なら、帯の始まりが変わるので通さない
+  const strayClocks = onHeaderAll.filter((token) => CLOCK.test(token.text) && centerY(token) - headerY > 4
+    && centerX(token) >= timeLeft && centerX(token) < unitLeft && token.right < colLeft);
+  const onHeader = onHeaderAll.filter((token) => !strayClocks.includes(token));
   // ほかに見出しの行の語が無いこと（「※平日は」など、列の意味が変わる見出しは読まない）
   const headerWords = new Set(['コース名', '時間帯', '時間', '料金体系', '料金', '体系', ...labels]);
   if (onHeader.some((token) => !headerWords.has(token.text) && centerY(token) - headerY > -4)) {
     return { reason: 'unreadable', detail: 'pattern-header-extra' };
   }
-  const centers = heads.map(centerX);
-  const spacing = centers.length > 1 ? Math.min(...centers.slice(1).map((x, i) => x - centers[i])) : 80;
-  const colLeft = centers[0] - spacing / 2;
-  const colRight = centers.at(-1) + spacing / 2;
-  const unitLeft = priceHead ? Math.min(priceHead.left, ...onHeader.filter((t) => /^(?:料金|体系)$/.test(t.text)).map((t) => t.left)) - 8 : colLeft;
-  const timeLeft = timeHead.left - 8;
   const headerBottom = Math.max(...onHeader.map((token) => token.bottom));
   const footer = tokens.filter((token) => token.text.startsWith('※表記は全て税込') && token.top > headerBottom);
   const bottom = footer.length ? Math.min(...footer.map((token) => token.top)) : Infinity;
@@ -240,11 +272,20 @@ export function readPatternTable(raw) {
     rows.push({ name: name.map((token) => token.text).join(''), times, units, cells, stray, others, used, top, end });
   });
 
+  // 見出しの行の下半分の時刻は、その行の 2 つの時刻（始まり・終わり）の始まりで、その行が載せないプラン（朝うたなど）のときだけ読む
+  const startOf = (token) => (token.text.startsWith('翌') ? 1440 : 0) + Number(token.text.replace('翌', '').slice(0, -3)) * 60 + Number(token.text.slice(-2));
+  for (const clock of strayClocks) {
+    const row = rows.find((item) => item.times.includes(clock));
+    if (!row || row.times.length !== 2 || row.times[0] !== clock || startOf(row.times[0]) >= startOf(row.times[1])
+      || !SKIPPED_PLAN.test(row.name) || SLOT_ROW.test(row.name)) {
+      return { reason: 'unreadable', detail: 'pattern-header-extra' };
+    }
+  }
   const out = [];
   const laterRows = new Map(); // 「(週末5:00)」を読んだ行（group → 語）。最後の帯でなければ読まない（MK-01）
   const clockOf = (clock) => Number(clock.slice(0, -3)) * 60 + Number(clock.slice(-2));
   for (const row of rows) {
-    const group = /^(昼|夜)通常$/.exec(row.name)?.[1];
+    const group = SLOT_ROW.exec(row.name)?.[1];
     if (!group) {
       // 載せないプランの行。知らない名前の行がある表は、30 分の別の料金かもしれないので読まない。
       // ただし料金体系の欄が「1回利用ごと」だけの行（フリータイム・パック）と、載せないプランの名前の後ろ半分は 30 分の料金の行ではない
@@ -259,7 +300,7 @@ export function readPatternTable(raw) {
     const later = row.others.filter((token) => LATER_CELL.test(token.text) && centerX(token) >= timeLeft && centerX(token) < unitLeft);
     if (row.stray || row.others.length > later.length) return { reason: 'notice_unclear', detail: `pattern-row-note ${group} ${row.others.map((token) => token.text).join(" ")}`.slice(0, 200) };
     if (row.times.length !== 2) return { reason: 'unreadable', detail: `pattern-time ${group}` };
-    if (!row.units.some((token) => /^30分(?:ごと)?$/.test(token.text)) || row.units.some((token) => !/^(?:30分|ごと|30分ごと)$/.test(token.text))) {
+    if (!row.units.some((token) => /^30分(?:ごと|毎)?$/.test(token.text)) || row.units.some((token) => !/^(?:30分|ごと|毎|30分ごと|30分毎)$/.test(token.text))) {
       return { reason: 'unreadable', detail: `pattern-unit ${group}` };
     }
     const window = parseWindow(`${row.times[0].text}~${row.times[1].text}`);
@@ -314,14 +355,15 @@ export function readPatternTable(raw) {
     requirement = { order: { code: 'one_drink', text: `ワンドリンク制（${yen}円以上のドリンクの注文が必要）`, min_yen: yen } };
   } else if (/ワンドリンクオーダー制/.test(titleText)) requirement = { order: ONE_DRINK };
   const kind = /お1人様利用|1人カラオケ|お1人様用|お一人様料金|お1人様料金|おひとり様料金|1名様料金/.test(titleText) ? 'solo' : /2名様以上/.test(titleText) ? 'group' : 'all';
-  const knownTitle = titleText.replace(/パターンごと料金|\(2名様以上\)|\(お1人様利用\)|1人カラオケ|お一人様料金|お1人様料金|おひとり様料金|1名様料金|お1人様用|※ワンドリンクオーダー制|※ドリンク(?:バー)?オプション制|※ワンドリンク\(\d+円以上のドリンク\)制/g, '');
+  // 「(会員様)」の題（段階 A）: 表の金額が会員のものという意味だけ。表の金額は元から会員の金額で、一般は常に "?"（patternTable）なので、30 分の会員料金の読みは変わらない
+  const knownTitle = titleText.replace(/パターンごと料金|\(2名様以上\)|\(会員様\)|\(お1人様利用\)|1人カラオケ|お一人様料金|お1人様料金|おひとり様料金|1名様料金|お1人様用|※ワンドリンクオーダー制|※ドリンク(?:バー)?オプション制|※ワンドリンク\(\d+円以上のドリンク\)制/g, '');
   if (knownTitle) return { reason: 'notice_unclear', detail: `pattern-title ${knownTitle}`.slice(0, 200) };
   for (const token of titleLine) consumed.add(token);
 
   // 表の下と、行に属さない注記。題より上（同じページのカレンダー）は見ない。
   // 載せないプランの行の中の文字（金額の欄の「※12月25日のみ実施」、時間帯の欄の「3時間」など）は、その行の話として無視する。
   // ただしコース名の欄にある「※」で始まる文字は、表全体への注記かもしれないので読む
-  const skipped = rows.filter((row) => !/^(昼|夜)通常$/.test(row.name));
+  const skipped = rows.filter((row) => !SLOT_ROW.test(row.name));
   const inSkipped = (token) => skipped.some((row) => centerY(token) > row.top && centerY(token) <= row.end)
     && (centerX(token) >= timeLeft || !token.text.startsWith('※'));
   const flags = new Set();
@@ -340,6 +382,7 @@ export function readPatternTable(raw) {
     const note = classifyNote(text, bands);
     if (!note) return { reason: 'notice_unclear', detail: `pattern-note ${text}`.slice(0, 200) };
     if (note.flag) flags.add(note.flag);
+    for (const flag of note.flags ?? []) flags.add(flag);
   }
   // 「1 人あたりの室料」と書いていない表は、部屋の料金かもしれない
   if (!flags.has('perPerson')) return { reason: 'unreadable', detail: 'pattern-not-per-person' };
@@ -1132,6 +1175,10 @@ function rowFromCalendar(id, shop, readDay) {
   // カレンダーの下の知らない文が料金・休業に触れていれば、パターンの金額が当たるか分からない
   const calendarNote = calendar.notes.find(calendarNoteTouches);
   if (calendarNote) return unknown(id, 'notice_unclear', `calendar-note ${calendarNote}`);
+  // カレンダーの下に営業時間を時刻つきで書いた店は、表の時間帯が営業時間より広いことがある（千葉中央店: 平日は 14 時開店なのに、
+  // 表の昼の帯は 11:00 から）。営業していない時間に金額を置かないよう、読まない（営業時間を読んで帯を切ることはしない。推測になる）
+  const hoursNote = calendar.notes.find((text) => /営業時間/.test(noticeText(text)) && /\d/.test(noticeText(text)));
+  if (hoursNote) return unknown(id, 'notice_unclear', `calendar-hours ${hoursNote}`);
 
   // 表: パターンごと（全員か 2名様以上）と、1名様のパターンの表
   // カレンダーに出てくるパターンの表だけを作る（指されない表は誤り）

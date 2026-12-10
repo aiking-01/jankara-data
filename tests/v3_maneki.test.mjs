@@ -1125,3 +1125,234 @@ test('1 名様の注記は行ごとに並べ直した文でも見る: 文字の�
   assert.equal(row.schedule.solo.base, '?');
   assert.deepEqual(pricesOf(tableOn(row, D2), 1), [[360, 480], [260, 350]]);
 });
+
+// ---- 段階 A（2026-12-10）: 読み方の追加 ----
+// 注記は文言の完全一致（部分一致・正規表現では通さない）。見出しの行の下半分に紛れた時刻は、載せないプラン（朝うたなど）の行の
+// 2 つの時刻の最初のときだけ読む。通る例と、似ているが通さない例を対にする。
+
+const clipOf = (raw, text, y) => tokenOf(raw, text, y);
+const addNote = (text) => editPattern((raw) => { raw.push([text, 76, 725, 400, 735]); });
+const sameRowAsGotemba = (row) => assert.deepEqual(row, convert(GOTEMBA)); // 30 分の料金・期間・注文の条件が 1 つも変わらない
+const moveClock = (raw, centerY, left = 154, right = 184) => {
+  const token = clipOf(raw, '7:00', 171);
+  token[1] = left;
+  token[2] = centerY - 5;
+  token[3] = right;
+  token[4] = centerY + 5;
+};
+
+// 通す注記（本文の「。」は付いても付かなくてもよい）と、立てる印。EXACT_NOTES と同じ表（一覧を試験に写して、足し引きに気づく）
+const PASSED_NOTES = [
+  ['※非会員の方※非会員の方、お一人様の場合料金が異なる場合がございます', ['nonMemberSolo']],
+  ['※非会員の方の場合、料金が異なります', ['nonMember']],
+  ['※お一人様の場合料金が異なる場合がございます', ['soloDiffers']],
+  ['※混雑時には、ご利用を制限させて頂く場合がございます', []],
+  ['※パック・フリータイムは全日程で先着組数制限がございます', []],
+  ['※朝うたの受付時間は11:59締め切りです', []],
+];
+
+test('段階 A: 言い換えの注記は文言の完全一致で読む（本文の「。」は付いても付かなくてもよい）。立てる印は決めたとおり', () => {
+  for (const [text, flags] of PASSED_NOTES) {
+    for (const written of [text, `${text}。`]) {
+      const shop = addNote(written);
+      const read = readPatternTable(patternPageOf(shop));
+      assert.equal(read.reason, undefined, written);
+      assert.deepEqual([...read.flags].sort(), [...new Set(['nonMemberSolo', ...flags])].sort(), written); // 御殿場店の「非会員の方、お一人様の場合…」が元からある
+      const row = convert(GOTEMBA, shop);
+      assertValid(row);
+      assert.equal(row.status, 'priced', written);
+      assert.deepEqual(row.tables, convert(GOTEMBA).tables, written); // 30 分の金額は注記の有無で変わらない
+    }
+  }
+});
+
+test('段階 A: 「2名様以上のご利用で」付きの 1 人あたりの価格の注記は、1 名様を "?" にする。「お一人様の場合料金が異なる」も 1 名様は "?"', () => {
+  const withoutNonMember = (raw) => {
+    const kept = raw.filter((token) => lineY(token) < 700 || !['※非会員の方', '、お一人様の場合料金が異なります', '。'].includes(token[0]));
+    raw.splice(0, raw.length, ...kept);
+  };
+  const group = editPattern((raw) => {
+    withoutNonMember(raw);
+    tokenOf(raw, '、お一人様あたりの室料価格です')[0] = '、2名様以上のご利用でお一人様あたりの室料価格です';
+  });
+  assert.deepEqual([...readPatternTable(patternPageOf(group)).flags].sort(), ['soloDiffers']);
+  let row = convert(GOTEMBA, group);
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.schedule.solo, { base: '?', periods: [] });
+  assert.deepEqual(pricesOf(tableOn(row, '2026-12-01'), 0), [[350, '?']]);
+
+  const solo = editPattern((raw) => {
+    withoutNonMember(raw);
+    raw.push(['※お一人様の場合料金が異なる場合がございます。', 76, 725, 400, 735]);
+  });
+  row = convert(GOTEMBA, solo);
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.schedule.solo, { base: '?', periods: [] });
+  // 1 名様の注記が無ければ（今までと同じ）1 名様の表は作らない
+  const none = editPattern(withoutNonMember);
+  assert.equal(convert(GOTEMBA, none).schedule.solo, undefined);
+});
+
+test('段階 A: 似ているが通さない注記（料金・期間・特別料金・値上げ・別のプランの話や、言い回しの違い）は notice_unclear', () => {
+  const notPassed = [
+    '※混雑時には、ご利用を制限させて頂く場合がございます。12月31日は料金が異なります',
+    '※混雑時には、ご利用を制限させて頂く場合がございます(年末年始)',
+    '※混雑時には、ご利用を制限させて頂きます',
+    '※特別料金期間中は、各種割引やクーポンがご利用頂けない場合がございます',
+    '※パック・フリータイムは全日程で先着組数制限がございます。12/31は料金が変わります',
+    '※パック・フリータイムは全日程で先着組数制限がございます。昼通常は値上げ',
+    '※朝うたの受付時間は11:30締め切りです',
+    '※朝うたの受付時間は11:59締め切りです。昼通常の受付は11:00からです',
+    '※土曜日・C料金のまふは変更になる場合がございます',
+    '※土曜日・C料金のまふは変更になる場合がございます。ご了承ください', // 曜日と料金の区分で変わると言う文は、主語がまふでも通さない
+    '※土曜日・C料金のまふは変更になる場合がございます。ご了承ください。',
+    '※土曜日・C料金の昼通常は変更になる場合がございます。ご了承ください',
+    '※土曜日・C料金のまふは値上げになります。ご了承ください',
+    '※非会員の方の場合、料金が異なります。12月19日から値上げ',
+    '※非会員の方の場合、料金が10%増しです',
+    '※お一人様の場合料金が異なる場合がございます。12月31日は2倍',
+    '※お一人様の場合料金が2倍になります',
+    '※非会員の方※非会員の方、お一人様の場合料金が異なる場合がございます。12/31は別料金',
+  ];
+  for (const text of notPassed) {
+    const row = convert(GOTEMBA, addNote(text));
+    assert.deepEqual([row.status, row.reason, row.detail?.split(' ')[0]], ['unknown', 'notice_unclear', 'pattern-note'], text);
+  }
+  // 「2名様以上のご利用で」付きの注記も、続きの文があれば通さない
+  const row = convert(GOTEMBA, editPattern((raw) => {
+    tokenOf(raw, '、お一人様あたりの室料価格です')[0] = '、2名様以上のご利用でお一人様あたりの室料価格です。12月は値上げ';
+  }));
+  assert.deepEqual([row.status, row.reason, row.detail?.split(' ')[0]], ['unknown', 'notice_unclear', 'pattern-note']);
+});
+
+test('段階 A: 見出しの行の下半分に紛れた朝うたの開始時刻は、載せないプランの行の 2 つの時刻の最初のときだけ読む。30 分の料金・期間は変わらない', () => {
+  // 御殿場店の「7:00」（朝うたの開始時刻）を見出しの行（中心 151）の 11 下へ。前は pattern-header-extra
+  const row = convert(GOTEMBA, editPattern((raw) => moveClock(raw, 162)));
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  sameRowAsGotemba(row);
+  assert.deepEqual(readPatternTable(patternPageOf(editPattern((raw) => moveClock(raw, 162)))).rows.map((item) => [item.group, item.window, item.cells]),
+    readPatternTable(patternPageOf(shopOf(GOTEMBA))).rows.map((item) => [item.group, item.window, item.cells]));
+  // 12 に近い高さ（見出しの行に入る限界）でも同じ
+  sameRowAsGotemba(convert(GOTEMBA, editPattern((raw) => moveClock(raw, 163))));
+});
+
+test('段階 A: 見出しの時刻でも通さない形: 見出しの行の中心に近い（4 以内）・時間帯の欄の外（金額の列）・時刻が 3 つ・昼通常の行・知らない行は pattern-header-extra のまま', () => {
+  const extra = ['unknown', 'unreadable', 'pattern-header-extra'];
+  // 見出しの行の中心に近い（見出しの語かもしれない。「時間帯」の上に重なると見出しも読めない）
+  const near = convert(GOTEMBA, editPattern((raw) => moveClock(raw, 154)));
+  assert.deepEqual([near.status, near.reason, near.detail?.startsWith('pattern-header')], ['unknown', 'unreadable', true]);
+  const apart = convert(GOTEMBA, editPattern((raw) => moveClock(raw, 154, 230, 258))); // 「時間帯」と重ならない位置（料金体系の欄）
+  assert.deepEqual(reasonOf(apart), extra);
+  // 時間帯の欄の外（A の列の金額の上）。列の見出しや金額の対応を変えうる
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => moveClock(raw, 162, 290, 320)))), extra);
+  // その行の時刻が 3 つ（最初の時刻が決まらない）
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => { moveClock(raw, 162); raw.push(['9:00', 154, 195, 184, 205]); }))), extra);
+  // 時刻が行の 2 つめより後（朝うたの行の 2 つの時刻の最初でない）: 12:00 のほうを見出しの行へ
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => { const clock = clipOf(raw, '12:00', 210); clock[2] = 157; clock[4] = 167; }))), extra);
+  // その行が昼通常（帯の始まりが変わる話）
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => { moveClock(raw, 162); clipOf(raw, '朝うた', 190)[0] = '昼通常'; }))), extra);
+  // その行が知らない名前（載せないプランと分からない）
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => { moveClock(raw, 162); clipOf(raw, '朝うた', 190)[0] = 'おかしバー'; }))), extra);
+  // 見出しの行の時刻でない語（見出しの行の下半分の「※平日は」など）は今までどおり読まない
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => { raw.push(['※平日は', 154, 157, 184, 167]); }))), extra);
+});
+
+test('段階 A: 行の名前「昼通常(30分毎)」「昼通常30分毎」と単位「30分毎」「毎」は読む。ほかの分数・名前は読まない', () => {
+  for (const name of ['(30分毎)', '30分毎']) {
+    const row = convert(GOTEMBA, editPattern((raw) => { raw.push([name, 92, 262, 127, 271]); })); // 「昼」「通常」の下
+    assertValid(row);
+    assert.equal(row.status, 'priced', name);
+    sameRowAsGotemba(row);
+  }
+  for (const name of ['(30分)', '(15分毎)', '(60分毎)', '30分間']) {
+    const row = convert(GOTEMBA, editPattern((raw) => { raw.push([name, 92, 262, 127, 271]); }));
+    assert.deepEqual(reasonOf(row), ['unknown', 'unreadable', `pattern-row 昼通常${name}`], name);
+  }
+  // 単位: 「30分」＋「毎」、「30分毎」の 1 語
+  sameRowAsGotemba(convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, 'ごと', 256)[0] = '毎'; })));
+  sameRowAsGotemba(convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '30分', 238)[0] = '30分毎'; tokenOf(raw, 'ごと', 256)[0] = ''; })));
+  // 別の分数・単位は読まない（30 分の料金かどうか決まらない）
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, 'ごと', 256)[0] = '15分毎'; }))), ['unknown', 'unreadable', 'pattern-unit 昼']);
+  assert.deepEqual(reasonOf(convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '30分', 238)[0] = '60分毎'; tokenOf(raw, 'ごと', 256)[0] = ''; }))), ['unknown', 'unreadable', 'pattern-unit 昼']);
+});
+
+test('段階 A: 表題の「(会員様)」は読む（金額は会員の金額。一般は "?"）。「(会員様限定)」「(非会員様)」などは通さない', () => {
+  const row = convert(GOTEMBA, editPattern((raw) => { raw.push(['(会員様)', 182, 125, 230, 135]); }));
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  sameRowAsGotemba(row);
+  for (const title of ['(会員様限定)', '(非会員様)', '(会員様2名様以上)', '(会員様向け料金)']) {
+    const bad = convert(GOTEMBA, editPattern((raw) => { raw.push([title, 182, 125, 330, 135]); }));
+    assert.deepEqual([bad.status, bad.reason, bad.detail?.split(' ')[0]], ['unknown', 'notice_unclear', 'pattern-title'], title);
+  }
+});
+
+// 2026-12-10 の実データの 19 店（tests/fixtures/v3/maneki/shops-20261210.json）。公式の PDF の文字・座標から、変換とは別の組み立て方
+// （scratchpad の xcheck.py。行は「昼」「夜」の名前から、時刻は行の金額の高さに近い 2 つから）で作った区分 × 時間帯 × 会員の金額と、
+// 全セルが一致した値。第 2 の欄は 1 名様（'?' は注記があり "?"、'-' は 1 名様の欄を作らない）
+const fixture3 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'maneki', 'shops-20261210.json'), 'utf8'));
+// 読める形でも、金額を出さないと決めた 2 店（2026-12-10）
+test('段階 A: 営業時間を時刻つきで書いた店と、曜日・区分で変わると言う注記の店は、金額を出さない', () => {
+  const convert = (id, change = (shop) => shop) => {
+    const shop = change(structuredClone(fixture3.shops[id]));
+    return convertShop(id, shop, {
+      today: fixture3.today, readDate: readDateOf(shop, { updatedAt: fixture3.updated_at, today: fixture3.today }), looks: new Set(fixture3.looks),
+    });
+  };
+  // 千葉中央店: カレンダーの下に「営業時間 平日:14時~翌5時 …」。表の昼の帯は 11:00 からで、営業していない時間に金額が付く
+  const chiba = convert('mn-chiba-chuo-store');
+  assert.equal(chiba.status, 'unknown');
+  assert.equal(chiba.reason, 'notice_unclear');
+  assert.match(chiba.detail, /^calendar-hours 営業時間/);
+  // 水戸南口店: 「※土曜日・C料金のまふは変更になる場合がございます。ご了承ください。」
+  const mito = convert('mn-mito-minamiguchi-store');
+  assert.equal(mito.status, 'unknown');
+  assert.equal(mito.reason, 'notice_unclear');
+  assert.match(mito.detail, /まふは変更/);
+});
+
+const STAGE_A = [
+  ['mn-asahi-store', '?', { A: [['12:00', '18:00', 135], ['18:00', '29:00', 425]], B: [['12:00', '18:00', 135], ['18:00', '29:00', 445]], C: [['12:00', '18:00', 305], ['18:00', '29:00', 445]], D: [['12:00', '18:00', 355], ['18:00', '29:00', 515]] }],
+  ['mn-chiba-ekimae-2nd-store', '?', { A: [['11:00', '18:00', 220], ['18:00', '31:00', 440]], B: [['11:00', '18:00', 320], ['18:00', '31:00', 660]], C: [['11:00', '18:00', 390], ['18:00', '31:00', 700]], D: [['11:00', '18:00', 440], ['18:00', '31:00', 660]], E: [['11:00', '18:00', 440], ['18:00', '31:00', 700]], F: [['11:00', '18:00', 550], ['18:00', '31:00', 800]], G: [['11:00', '18:00', 550], ['18:00', '31:00', 800]] }],
+  ['mn-chiba-ekimae-store', '?', { A: [['11:00', '18:00', 220], ['18:00', '31:00', 440]], B: [['11:00', '18:00', 320], ['18:00', '31:00', 660]], C: [['11:00', '18:00', 390], ['18:00', '31:00', 700]], D: [['11:00', '18:00', 440], ['18:00', '31:00', 660]], E: [['11:00', '18:00', 440], ['18:00', '31:00', 700]], F: [['11:00', '18:00', 550], ['18:00', '31:00', 800]], G: [['11:00', '18:00', 550], ['18:00', '31:00', 800]] }],
+  ['mn-fujioka-store', '?', { A: [['11:00', '18:00', 270], ['18:00', '29:00', 370]], B: [['11:00', '18:00', 270], ['18:00', '29:00', 400]], C: [['11:00', '18:00', 300], ['18:00', '29:00', 400]], D: [['11:00', '18:00', 300], ['18:00', '29:00', 400]], E: [['11:00', '18:00', 300], ['18:00', '29:00', 400]], F: [['11:00', '18:00', 350], ['18:00', '29:00', 500]] }],
+  ['mn-hachinohe-shiroshita-store', '?', { A: [['11:00', '18:00', 198], ['18:00', '31:00', 297]], B: [['11:00', '18:00', 198], ['18:00', '31:00', 385]], C: [['11:00', '18:00', 385], ['18:00', '31:00', 495]], D: [['11:00', '18:00', 440], ['18:00', '31:00', 550]] }],
+  ['mn-inagekaigan-store', '?', { A: [['11:00', '18:00', 240], ['18:00', '29:00', 380]], B: [['11:00', '18:00', 270], ['18:00', '29:00', 430]], C: [['11:00', '18:00', 320], ['18:00', '29:00', 480]] }],
+  ['mn-kashima-kyucyu-store', '?', { A: [['11:00', '18:00', 165], ['18:00', '31:00', 275]], B: [['11:00', '18:00', 220], ['18:00', '31:00', 385]], C: [['11:00', '18:00', 275], ['18:00', '31:00', 440]] }],
+  ['mn-kintetsu-yokkaichi-store', '?', { A: [['11:00', '18:00', 250], ['18:00', '31:00', 605]], B: [['11:00', '18:00', 250], ['18:00', '31:00', 605]], C: [['11:00', '18:00', 250], ['18:00', '31:00', 605]], D: [['11:00', '18:00', 350], ['18:00', '31:00', 770]] }],
+  ['mn-kisarazu-store', '?', { A: [['11:00', '18:00', 220], ['18:00', '29:00', 330]], B: [['11:00', '18:00', 280], ['18:00', '29:00', 380]], C: [['11:00', '18:00', 330], ['18:00', '29:00', 450]], D: [['11:00', '18:00', 380], ['18:00', '29:00', 600]] }],
+  ['mn-koenji-minamiguchi-store', '?', { A: [['12:00', '18:00', 297], ['18:00', '31:00', 451]], B: [['12:00', '18:00', 297], ['18:00', '31:00', 550]], C: [['12:00', '18:00', 385], ['18:00', '31:00', 550]], D: [['12:00', '18:00', 440], ['18:00', '31:00', 605]] }],
+  ['mn-minamirinkan-store', '?', { A: [['11:00', '18:00', 180], ['18:00', '31:00', 480]], B: [['11:00', '18:00', 230], ['18:00', '31:00', 480]], C: [['11:00', '18:00', 250], ['18:00', '31:00', 530]], D: [['11:00', '18:00', 330], ['18:00', '31:00', 580]] }],
+  ['mn-nishikawaguchi-nishiguchi-store', '?', { A: [['11:00', '18:00', 220], ['18:00', '31:00', 385]], B: [['11:00', '18:00', 385], ['18:00', '31:00', 550]], C: [['11:00', '18:00', 550], ['18:00', '31:00', 770]] }],
+  ['mn-takasakieki-nishiguchi-1st-store', '?', { A: [['11:00', '18:00', 350], ['18:00', '30:00', 450]], B: [['11:00', '18:00', 350], ['18:00', '30:00', 600]], C: [['11:00', '18:00', 350], ['18:00', '30:00', 700]], D: [['11:00', '18:00', 400], ['18:00', '30:00', 700]], E: [['11:00', '18:00', 500], ['18:00', '30:00', 700]], F: [['11:00', '18:00', 600], ['18:00', '30:00', 850]] }],
+  ['mn-takasakieki-nishiguchi-2nd-store', '?', { A: [['11:00', '18:00', 350], ['18:00', '33:00', 450]], B: [['11:00', '18:00', 350], ['18:00', '33:00', 600]], C: [['11:00', '18:00', 350], ['18:00', '33:00', 700]], D: [['11:00', '18:00', 400], ['18:00', '33:00', 700]], E: [['11:00', '18:00', 500], ['18:00', '33:00', 700]], F: [['11:00', '18:00', 600], ['18:00', '33:00', 850]] }],
+  ['mn-utsunomiya-odori-store', '?', { A: [['11:00', '18:00', 200], ['18:00', '30:00', 400]], B: [['11:00', '18:00', 200], ['18:00', '30:00', 520]], C: [['11:00', '18:00', 350], ['18:00', '30:00', 550]], D: [['11:00', '18:00', 300], ['18:00', '30:00', 520]], E: [['11:00', '18:00', 340], ['18:00', '30:00', 750]] }],
+  ['mn-yotsuya-3chome-store', '-', { A: [['11:00', '18:00', 275], ['18:00', '31:00', 693]], B: [['11:00', '18:00', 330], ['18:00', '31:00', 770]], C: [['11:00', '18:00', 330], ['18:00', '31:00', 880]], D: [['11:00', '18:00', 330], ['18:00', '31:00', 990]] }],
+  ['mn-yotsuya-shinmichidori-store', '-', { A: [['11:00', '18:00', 275], ['18:00', '31:00', 693]], B: [['11:00', '18:00', 330], ['18:00', '31:00', 900]], C: [['11:00', '18:00', 330], ['18:00', '31:00', 900]], D: [['11:00', '18:00', 330], ['18:00', '31:00', 990]] }],
+];
+
+test('段階 A の実データ 17 店（朝うたの時刻 7 店・注記の言い方違い 9 店・題 1 店）: 金額あり。区分 × 時間帯 × 会員の金額が、別の組み立ての突き合わせと全セル一致し、一般は "?"', () => {
+  assert.equal(STAGE_A.length, 17);
+  for (const [id, solo, expected] of STAGE_A) {
+    const shop = structuredClone(fixture3.shops[id]);
+    const row = convertShop(id, shop, {
+      today: fixture3.today, readDate: readDateOf(shop, { updatedAt: fixture3.updated_at, today: fixture3.today }), looks: new Set(fixture3.looks),
+    });
+    assertValid(row);
+    assert.equal(row.status, 'priced', id);
+    assert.equal(row.schedule.solo?.base ?? '-', solo, id);
+    for (const [label, plans] of Object.entries(expected)) {
+      const tablesOf = new Set(row.schedule.regular.periods.filter((period) => period.label === `パターン${label}`).map((period) => period.table));
+      assert.equal(tablesOf.size, 1, `${id} ${label}`);
+      const [index] = tablesOf;
+      assert.ok(Number.isInteger(index), `${id} ${label}`);
+      const table = row.tables[index];
+      assert.deepEqual(table.customers, ['会員', '一般'], id);
+      assert.deepEqual(table.plans.map((plan) => [table.bands[plan.band].from, table.bands[plan.band].to, plan.rows[0].prices[0], plan.rows[0].prices[1], plan.unit]),
+        plans.map(([from, to, price]) => [from, to, price, '?', 30]), `${id} ${label}`);
+    }
+  }
+});
