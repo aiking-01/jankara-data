@@ -24,7 +24,7 @@ concurrency:
 jobs:
   future:
     runs-on: ubuntu-latest
-    # 依存の導入（10 分まで）＋「Run tests」の段（120 分で打ち切る）のあとに、報告の段の時間を残す
+    # 依存の導入（15 分で打ち切る）＋「Run tests」の段（120 分で打ち切る）のあとに、報告の段の時間を残す
     timeout-minutes: 150
     env:
       JANKARA_TESTING: '1'
@@ -46,6 +46,7 @@ jobs:
       # 依存を入れる手順は本物の時計で済ませる（ずらすのは、試験を流す手順の中だけ。TLS・pip・apt はずらした時計で動かない）。
       # apt の倉庫の一時的な不調で「流せませんでした」にならないよう、update は 1 回やり直し、失敗しても install を試す
       - name: Install dependencies
+        timeout-minutes: 15
         run: |
           python -m pip install -r requirements.txt
           python -m pip install -r requirements-tesseract.txt
@@ -126,20 +127,22 @@ jobs:
                   '- `python`: 毎日の関門（refresh.yml の Test parsers）が落ちて、巡回も公開もしません' \
                   '- `convert`・`node`: data-safety.yml が落ち、毎日の公開（push_data.sh の v2 の変換と試験）も止まります（node の中の v3 の実データの試験は、毎日の流れでは知らせるだけです）' \
                   '- `v3-python`・`v3-node`（写しの中の v3 の試験）: 毎日の v3 の関門が落ちて、v3 を公開しません（v2 は公開されます）' \
-                  '- `v3-convert`: 終了コードが 0 でないとき、必須でない名前が 1 つ外れても 2 を返します（v3 の知らせになります）。必須の名前（common・chains・jankara）を作れないときは v3 を公開しません' \
+                  '- `v3-convert`: 終了コードが 0 でない（2）のは、名前を 1 つ以上作れなかったときです（必須の名前かどうかは終了コードでは分かりません。ログの `::error::` が必須の名前 common・chains・jankara、`::warning::` が必須でない名前）。その名前は前回の項目を残して、ほかの名前は公開し、v3 の知らせになります。必須の名前に前回の項目が無いときだけ v3 を公開しません' \
                   ''
               } > "$body_file"
             else
               printf '先の日付の試験を流せなかったものがあります（落ちた試験は見つかっていません）。時計がずれなかった・段の記録が無い・試験が 0 件だったなどで、その日数・段の試験は流れていません。通ったとは扱っていません。\n\n' > "$body_file"
             fi
             if [[ "$has_failed" == 1 && "$has_unrun" == 1 ]]; then
-              printf '流せなかった日数・段もあります（下の「流せなかったもの」）。それは通ったとは扱っていません。\n\n' >> "$body_file"
+              printf '流せなかった日数・段もあります（下の「日数ごとの結果」の「流せなかった」）。それは通ったとは扱っていません。\n\n' >> "$body_file"
             fi
             if [[ -f "${future_dir}/incomplete" ]]; then
               printf '**全部の日数を流し終えていません**（時間切れなどで、途中で止まりました）。下の結果は、流し終えた分だけです。\n\n' >> "$body_file"
             fi
             printf '実行ログ: %s\n\n' "$run_url" >> "$body_file"
-            printf '見方: 試験の書き方が時計に依存しているだけなら、試験に固定の日付を渡すなど、時計に依存しない形に直す（元データが古いことだけで落ちる試験は、元データの日を基準に書く）。本物の期限（その日に試験や変換が落ちる）なら、期限の根拠を確かめ直して延ばす（README「先の日付の試験」）。\n\n' >> "$body_file"
+            if [[ "$has_failed" == 1 ]]; then
+              printf '見方: 試験の書き方が時計に依存しているだけなら、試験に固定の日付を渡すなど、時計に依存しない形に直す（元データが古いことだけで落ちる試験は、元データの日を基準に書く）。本物の期限（その日に試験や変換が落ちる）なら、期限の根拠を確かめ直して延ばす（README「先の日付の試験」）。\n\n' >> "$body_file"
+            fi
             # issue の本文の上限（65536 文字）に収める。先頭は日数ごとの一覧なので、切られても残る
             python -I -c 'import sys; sys.stdout.reconfigure(encoding="utf-8", newline="\n"); print(open(sys.argv[1], encoding="utf-8", errors="replace").read()[:20000])' "$summary" >> "$body_file" || fail '本文を作れません'
           else

@@ -1216,6 +1216,8 @@ class FutureTestsWorkflowTests(unittest.TestCase):
         self.assertLess(names.index("Install dependencies"), names.index("Run tests with the clock moved forward"))
         # 試験の段はジョブより短く打ち切り、報告の段の時間を残す（FUT-06）
         self.assertLess(run["timeout-minutes"] + 10, job["timeout-minutes"])
+        # 依存の導入にも打ち切りを付け、合わせてもジョブに収める（報告の段の時間が残る）
+        self.assertLess(install["timeout-minutes"] + run["timeout-minutes"], job["timeout-minutes"])
         # 段ごとの打ち切りの合計（3 日数）が、試験の段の打ち切りに収まる
         script = (ROOT / "scripts" / "future_tests.sh").read_text(encoding="utf-8")
         limits = [int(value) for value in re.findall(r"^\s*stage [\w-]+ \w+ (\d+) ", script, re.M)]

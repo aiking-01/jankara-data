@@ -163,12 +163,15 @@ process.exit((Date.now() / 1000 - real) >= days * 86400 - 3600 ? 0 : 1);' >> "$d
   # 出力は書きながら表示し、全文をログに残す。落ちても次の段を流す。
   # 終了コードが 0 でも、試験が 0 件・件数が読めないときは、通ったとは扱わず、流せなかった段として記録する
   stage() {
-    local name=$1 kind=$2 limit=$3 code count
+    local name=$1 kind=$2 limit=$3 code count began=$SECONDS
     shift 3
     echo "---- +${days} 日: ${name} ----"
     timeout -k 10 "$limit" "$@" 2>&1 | tee "$dir/$name.log"
     code=${PIPESTATUS[0]}
-    if [ "$kind" = none ]; then
+    # 所要時間を実行ログに残す（打ち切りの値を実測で見直すため）
+    echo "---- +${days} 日: ${name} 終了コード ${code}・$((SECONDS - began)) 秒（打ち切り ${limit} 秒） ----"
+    # 打ち切られた段（124。-k の強制終了は 137）は、件数が 0・読めなくても、落ちた段として記録する
+    if [ "$kind" = none ] || [ "$code" = 124 ] || [ "$code" = 137 ]; then
       record_stage "$name" "$code"
       return 0
     fi
@@ -230,9 +233,9 @@ EOF
   # 写しは消す
   rm -rf "$sandbox"
 
-  # v3 の本番の変換（push_data.sh の v3 の段と同じ。build/v3 に書くだけで通信しない）。終了コードが 0 でないのは、必須でない名前が
-  # 1 つ外れたとき（2）や、規則の期限切れ・祝日の年の不足（2029-01-01 から common を作れない）などで、必須の名前（common・chains・
-  # jankara）を作れなくなったとき。期限の近い・過ぎた知らせ（::warning::）だけのときは 0（その知らせは毎日の v3 の段が issue に書く）
+  # v3 の本番の変換（push_data.sh の v3 の段と同じ。build/v3 に書くだけで通信しない）。終了コードが 0 でない（2）のは、名前を
+  # 1 つ以上作れなかったとき（必須の名前 common・chains・jankara でも、必須でない名前でも 2。例: 祝日の年の不足で 2029-01-01 から
+  # common を作れない）。期限の近い・過ぎた知らせ（::warning::）だけのときは 0（その知らせは毎日の v3 の段が issue に書く）
   stage v3-convert none 120 node scripts/v3/convert_v3.mjs
 }
 
@@ -364,7 +367,10 @@ for days in "${day_list[@]}"; do
     else
       failed=1
       note=""
-      case "$code" in 124 | 137) note="。時間切れで打ち切りました" ;; esac
+      case "$code" in
+        124) note="。時間切れで打ち切りました" ;;
+        137) note="。時間切れで強制終了したか、外から強制終了されました（メモリ不足など）" ;;
+      esac
       day_failed="${day_failed:+$day_failed、}${stage}（${code}）"
       {
         echo "### +${days} 日（${date_label} ごろ）: ${stage}（終了コード ${code}${note}）"
@@ -387,8 +393,13 @@ done
 
 # 最後まで流し終えた
 rm -f "$out/incomplete"
+# ここから先の ::error:: は本物の注記にする（試験の出力はもう出ない）。止めていた注記を先に戻す
+if [ -n "${stop_token:-}" ]; then
+  trap - EXIT
+  echo "::${stop_token}::"
+fi
 if [ "$failed" = 1 ]; then
-  echo "先の日付で落ちた試験があります（$summary）"
+  echo "::error::先の日付で落ちた試験があります（$summary）"
   [ "$unrun" = 1 ] && echo "流せなかった日数・段もあります（同じ summary に書いてあります）"
   exit 1
 fi
