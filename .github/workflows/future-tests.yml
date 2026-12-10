@@ -4,7 +4,8 @@ name: Future date tests
 # refresh.yml の関門（Test parsers）が落ちると巡回も公開もしない。コードを変えていなくても、時計が進むだけで落ちる試験が
 # あり得る（2026-12-09 に 1 件あった）ので、時計を 7・35・100 日先にずらして（faketime）、関門と同じ試験と変換を流す。
 # 公式サイトには接続しない・巡回しない・リポジトリに書かない（巡回の錠もプロキシも使わない）。
-# 落ちたら、issue「[Data CI] 先の日付で落ちる試験」に、ずらした日数と落ちた試験の名前を書く。全部通った週に閉じる（README「先の日付の試験」）
+# 落ちたら、issue「[Data CI] 先の日付で落ちる試験」に、ずらした日数と落ちた試験の名前を書く。流せなかったものがあれば、それも書く
+# （通ったとは扱わない）。全部通った週に閉じる（README「先の日付の試験」）
 on:
   workflow_dispatch:
   schedule:
@@ -23,7 +24,7 @@ concurrency:
 jobs:
   future:
     runs-on: ubuntu-latest
-    # 3 つの日数で、変換・python の試験・node の試験・v3 の試験と変換を流す（1 つの段は 40 分で打ち切る）
+    # 依存の導入（10 分まで）＋「Run tests」の段（120 分で打ち切る）のあとに、報告の段の時間を残す
     timeout-minutes: 150
     env:
       JANKARA_TESTING: '1'
@@ -42,22 +43,29 @@ jobs:
         with:
           node-version: '22'
 
-      # 依存を入れる手順は本物の時計で済ませる（ずらすのは、試験を流す手順の中だけ。TLS・pip・apt はずらした時計で動かない）
+      # 依存を入れる手順は本物の時計で済ませる（ずらすのは、試験を流す手順の中だけ。TLS・pip・apt はずらした時計で動かない）。
+      # apt の倉庫の一時的な不調で「流せませんでした」にならないよう、update は 1 回やり直し、失敗しても install を試す
       - name: Install dependencies
         run: |
           python -m pip install -r requirements.txt
           python -m pip install -r requirements-tesseract.txt
-          sudo apt-get update
+          sudo apt-get update || { sleep 15; sudo apt-get update; } || echo "::warning::apt-get update に失敗しました（install を試します）"
           sudo apt-get install -y faketime
 
       # scripts/future_tests.sh が、7・35・100 日先の時計の下で、変換（node scripts/convert.mjs）・毎日の関門と同じ python の試験・
-      # node の試験・v3 の固定データの試験・v3 の本番の変換（node scripts/v3/convert_v3.mjs）を流す。1 つが落ちても、ほかを流す。落ちたものは RUNNER_TEMP/future/summary.md に残る
+      # node の試験・v3 の固定データの試験（python と node）・v3 の本番の変換（node scripts/v3/convert_v3.mjs）を流す。1 つが落ちても、ほかを流す。
+      # 段ごとの打ち切りは、全部の日数の合計がこの段の 120 分に収まる値。それでも時間が足りないときは、段が打ち切られ、
+      # 報告の段が「全部の日数を流し終えていない」と書く。結果は RUNNER_TEMP/future/summary.md に残る
       - name: Run tests with the clock moved forward
         id: future
+        timeout-minutes: 120
         run: bash scripts/future_tests.sh "${RUNNER_TEMP}/future"
 
-      # 落ちた週は issue に書く（同じ題の開いた issue があれば追記、無ければ作る）。全部通った週は、開いた issue があれば閉じる。
-      # 流せなかった週（faketime が入らないなど）は、通ったとは扱わず、そのことを書く。値は env で渡し、run: の中に ${{ }} を展開しない（SEC-04）
+      # 落ちた週・流せなかったものがある週は issue に書く（同じ題の開いた issue があれば最初の 1 つに追記、無ければ作る。
+      # gh が失敗したら 1 回やり直し、それでも駄目なら実行を赤にする）。全部通った週は、開いた issue を全部閉じる
+      # （gh が失敗しても実行は赤にしない。refresh.yml の「Report v3 notices」と同じ）。
+      # 試験の手順が最後まで流れずに止まった週（faketime が入らないなど）は、通ったとは扱わず、そのことを書く。
+      # 値は env で渡し、run: の中に ${{ }} を展開しない（SEC-04）
       - name: Report failures and recovery
         if: always()
         env:
@@ -66,35 +74,85 @@ jobs:
           FUTURE_OUTCOME: ${{ steps.future.outcome }}
         shell: bash
         run: |
-          set -euo pipefail
+          set +e
+          set -u
           title='[Data CI] 先の日付で落ちる試験'
           run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          summary="${RUNNER_TEMP}/future/summary.md"
-          current="$(gh issue list --state open --limit 100 --json number,title \
-            --jq '.[] | select(.title=="[Data CI] 先の日付で落ちる試験") | .number' | head -n 1)"
+          future_dir="${RUNNER_TEMP}/future"
+          summary="${future_dir}/summary.md"
+          wait_seconds="${GH_RETRY_WAIT:-10}"
           body_file="$(mktemp)"
+          # gh を 1 回やり直す
+          gh_retry() {
+            gh "$@" && return 0
+            sleep "$wait_seconds"
+            gh "$@"
+          }
+          # 開いた issue の番号（同じ題。新しい順）
+          list_open() {
+            gh_retry issue list --state open --limit 100 --json number,title \
+              --jq '.[] | select(.title=="[Data CI] 先の日付で落ちる試験") | .number'
+          }
+          # 閉じる側（通った週）は、gh が失敗しても実行を赤にしない
+          warn() {
+            echo "::warning::issue「${title}」を更新できませんでした（$1）。この実行は先の日付の試験の報告では失敗にしません"
+          }
+          # 書く側（落ちた週・流せなかった週）は、やり直しても駄目なら赤にする（落ちたことは実行の赤で分かる）
+          fail() {
+            echo "::error::issue「${title}」に書けませんでした（$1）。実行ログを見てください: ${run_url}"
+            exit 1
+          }
+          if [[ "$FUTURE_OUTCOME" == "success" && ! -f "$summary" ]]; then
+            numbers="$(list_open)" || { warn 'issue の一覧'; exit 0; }
+            first=1
+            for number in $numbers; do
+              if [[ "$first" == 1 ]]; then
+                gh issue comment "$number" --body "先の日付（7・35・100 日後）でも、全部の試験が通りました: ${run_url}" || warn 'コメント'
+                first=0
+              fi
+              gh issue close "$number" --reason completed || warn '閉じる'
+            done
+            exit 0
+          fi
           if [[ -f "$summary" ]]; then
-            {
-              printf '時計を先にずらして関門と同じ試験を流したところ、落ちたものがあります。コードを変えなくても、その日が来ると毎日の巡回の関門（refresh.yml の Test parsers）が落ちて、巡回も公開も止まる可能性があります。\n\n実行ログ: %s\n\n' "$run_url"
-              printf '見方: 試験の書き方が時計に依存しているだけなら、試験に固定の日付を渡すなど、時計に依存しない形に直す。本物の期限（その日に本番の変換や検査が落ちる・警告になる）なら、期限の根拠を確かめ直して延ばす（README「先の日付の試験」）。\n\n'
-              # issue の本文の上限（65536 文字）に収める
-              python -I -c 'import sys; print(sys.stdin.read()[:20000])' < "$summary"
-            } > "$body_file"
-            if [[ -z "$current" ]]; then
-              gh issue create --title "$title" --body-file "$body_file"
+            has_failed=0
+            has_unrun=0
+            grep -q '^## 落ちた試験' "$summary" && has_failed=1
+            grep -q '^## 流せなかったもの' "$summary" && has_unrun=1
+            if [[ "$has_failed" == 1 ]]; then
+              {
+                printf '時計を先にずらして関門と同じ試験を流したところ、落ちた試験があります。コードを変えなくても、その日が来ると、落ちた段に応じて次のことが起きる可能性があります。\n\n'
+                printf '%s\n' \
+                  '- `python`: 毎日の関門（refresh.yml の Test parsers）が落ちて、巡回も公開もしません' \
+                  '- `convert`・`node`: data-safety.yml が落ち、毎日の公開（push_data.sh の v2 の変換と試験）も止まります（node の中の v3 の実データの試験は、毎日の流れでは知らせるだけです）' \
+                  '- `v3-python`・`v3-node`（写しの中の v3 の試験）: 毎日の v3 の関門が落ちて、v3 を公開しません（v2 は公開されます）' \
+                  '- `v3-convert`: 終了コードが 0 でないとき、必須でない名前が 1 つ外れても 2 を返します（v3 の知らせになります）。必須の名前（common・chains・jankara）を作れないときは v3 を公開しません' \
+                  ''
+              } > "$body_file"
             else
-              gh issue comment "$current" --body-file "$body_file"
+              printf '先の日付の試験を流せなかったものがあります（落ちた試験は見つかっていません）。時計がずれなかった・段の記録が無い・試験が 0 件だったなどで、その日数・段の試験は流れていません。通ったとは扱っていません。\n\n' > "$body_file"
             fi
-          elif [[ "$FUTURE_OUTCOME" == "success" ]]; then
-            if [[ -n "$current" ]]; then
-              gh issue comment "$current" --body "先の日付（7・35・100 日後）でも、全部の試験が通りました: ${run_url}"
-              gh issue close "$current" --reason completed
+            if [[ "$has_failed" == 1 && "$has_unrun" == 1 ]]; then
+              printf '流せなかった日数・段もあります（下の「流せなかったもの」）。それは通ったとは扱っていません。\n\n' >> "$body_file"
             fi
+            if [[ -f "${future_dir}/incomplete" ]]; then
+              printf '**全部の日数を流し終えていません**（時間切れなどで、途中で止まりました）。下の結果は、流し終えた分だけです。\n\n' >> "$body_file"
+            fi
+            printf '実行ログ: %s\n\n' "$run_url" >> "$body_file"
+            printf '見方: 試験の書き方が時計に依存しているだけなら、試験に固定の日付を渡すなど、時計に依存しない形に直す（元データが古いことだけで落ちる試験は、元データの日を基準に書く）。本物の期限（その日に試験や変換が落ちる）なら、期限の根拠を確かめ直して延ばす（README「先の日付の試験」）。\n\n' >> "$body_file"
+            # issue の本文の上限（65536 文字）に収める。先頭は日数ごとの一覧なので、切られても残る
+            python -I -c 'import sys; sys.stdout.reconfigure(encoding="utf-8", newline="\n"); print(open(sys.argv[1], encoding="utf-8", errors="replace").read()[:20000])' "$summary" >> "$body_file" || fail '本文を作れません'
           else
-            printf '先の日付の試験を流せませんでした（試験の手順の結果: %s）。faketime が入らない・手順が途中で止まったなどが考えられます。試験が通ったとは扱っていません。\n\n実行ログ: %s\n' "$FUTURE_OUTCOME" "$run_url" > "$body_file"
-            if [[ -z "$current" ]]; then
-              gh issue create --title "$title" --body-file "$body_file"
-            else
-              gh issue comment "$current" --body-file "$body_file"
+            printf '先の日付の試験を流せませんでした（試験の手順の結果: %s）。faketime が入らない・日数の指定が無い・手順が途中で止まったなどが考えられます。試験が通ったとは扱っていません。\n\n' "$FUTURE_OUTCOME" > "$body_file"
+            if [[ -f "${future_dir}/incomplete" ]]; then
+              printf '**全部の日数を流し終えていません**（時間切れなどで、途中で止まりました）。\n\n' >> "$body_file"
             fi
+            printf '実行ログ: %s\n' "$run_url" >> "$body_file"
+          fi
+          numbers="$(list_open)" || fail 'issue の一覧'
+          current="$(printf '%s\n' "$numbers" | head -n 1)"
+          if [[ -z "$current" ]]; then
+            gh_retry issue create --title "$title" --body-file "$body_file" || fail '作成'
+          else
+            gh_retry issue comment "$current" --body-file "$body_file" || fail '追記'
           fi

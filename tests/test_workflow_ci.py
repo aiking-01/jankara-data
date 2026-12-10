@@ -27,6 +27,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 try:
@@ -1152,8 +1153,10 @@ class CrawlLockTests(unittest.TestCase):
                 self.assertEqual(written, "")
 
 
+@unittest.skipUnless(BASH, "bash が無い")
 class FutureTestsWorkflowTests(unittest.TestCase):
-    """future-tests.yml（U-15）: 時計を先にずらして、毎日の関門と同じ試験を週に 1 回流す。公式サイトには接続しない・巡回しない・書かない。"""
+    """future-tests.yml（U-15）: 時計を先にずらして、毎日の関門と同じ試験を週に 1 回流す。公式サイトには接続しない・巡回しない・書かない。
+    scripts/future_tests.sh 自身を、小さな写し（偽の段）と偽の faketime で流して、終了コード・summary・段の記録を確かめる（FT-C09）。"""
 
     NAME = "future-tests.yml"
     TITLE = "[Data CI] 先の日付で落ちる試験"
@@ -1198,16 +1201,27 @@ class FutureTestsWorkflowTests(unittest.TestCase):
         self.assertEqual(document["concurrency"], {"group": "jankara-future-tests", "cancel-in-progress": False})
 
     def test_dependencies_are_installed_with_the_real_clock_and_tests_run_through_the_script(self):
-        steps = next(iter(self.document()["jobs"].values()))["steps"]
+        job = next(iter(self.document()["jobs"].values()))
+        steps = job["steps"]
         names = [step.get("name") for step in steps]
         install = steps[names.index("Install dependencies")]
         self.assertIn("sudo apt-get install -y faketime", install["run"])
         self.assertNotIn("faketime -f", install["run"])
         self.assertIn("pip install -r requirements.txt", install["run"])
+        # apt-get update は 1 回やり直し、失敗しても install を試す（FUT-09）
+        self.assertRegex(install["run"], r"sudo apt-get update \|\| \{ sleep \d+; sudo apt-get update; \} \|\| echo")
         run = steps[names.index("Run tests with the clock moved forward")]
         self.assertEqual(run["id"], "future")
         self.assertEqual(run["run"], 'bash scripts/future_tests.sh "${RUNNER_TEMP}/future"')
         self.assertLess(names.index("Install dependencies"), names.index("Run tests with the clock moved forward"))
+        # 試験の段はジョブより短く打ち切り、報告の段の時間を残す（FUT-06）
+        self.assertLess(run["timeout-minutes"] + 10, job["timeout-minutes"])
+        # 段ごとの打ち切りの合計（3 日数）が、試験の段の打ち切りに収まる
+        script = (ROOT / "scripts" / "future_tests.sh").read_text(encoding="utf-8")
+        limits = [int(value) for value in re.findall(r"^\s*stage [\w-]+ \w+ (\d+) ", script, re.M)]
+        self.assertEqual(len(limits), 6, limits)
+        per_day = sum(limits) + 10 * len(limits) + 2 * 65
+        self.assertLessEqual(3 * per_day, run["timeout-minutes"] * 60)
         # data-safety.yml と同じ版
         data_safety = load_workflow("data-safety.yml")["jobs"]["validate"]["steps"]
         for key in ("actions/setup-python@v5", "actions/setup-node@v4"):
@@ -1231,9 +1245,15 @@ class FutureTestsWorkflowTests(unittest.TestCase):
         self.assertIn("node scripts/convert.mjs", script)
         self.assertIn("V3_GATE=1", script)
         self.assertIn('-p "test_v3_*.py"', script)
-        self.assertIn("stage v3-convert node scripts/v3/convert_v3.mjs", script)
+        # v3 の関門は、実データの無い写しで python と node の両方（push_data.sh・data-safety.yml と同じ）
+        self.assertIn("node --test --test-timeout=120000 tests/v3_*.test.mjs", script)
+        self.assertIn("node scripts/v3/convert_v3.mjs", script)
         self.assertIn("::stop-commands::", script)
         self.assertIn("JANKARA_TESTING=1", script)
+        # 時計の確かめも打ち切りで包む。ログの切り方は文字数（cut -c はバイトで切る）
+        self.assertEqual(script.count("timeout -k 5 60 "), 2)
+        self.assertNotIn("cut -c", script)
+        self.assertIn('errors="replace"', script)
 
     def test_issue_is_written_updated_and_closed_like_the_other_workflows(self):
         script = step_script(self.NAME, "Report failures and recovery")
@@ -1242,22 +1262,25 @@ class FutureTestsWorkflowTests(unittest.TestCase):
         self.assertIn("if: always()", block)
         self.assertIn("FUTURE_OUTCOME: ${{ steps.future.outcome }}", block)
         self.assertIn(f"title='{self.TITLE}'", script)
-        self.assertIn("gh issue create --title", script)
-        self.assertIn("gh issue comment", script)
-        self.assertIn('gh issue close "$current" --reason completed', script)
+        self.assertIn('gh_retry issue create --title "$title"', script)
+        self.assertIn('gh_retry issue comment "$current"', script)
+        self.assertIn('gh issue close "$number" --reason completed', script)
         # 通った週に閉じるのは、試験の手順が成功したとき（流せなかった週は通ったとは扱わない）
-        self.assertIn('elif [[ "$FUTURE_OUTCOME" == "success" ]]', script)
+        self.assertIn('"$FUTURE_OUTCOME" == "success"', script)
         self.assertIn("README", workflow_text(self.NAME))
 
-        self.assertIn("README", workflow_text(self.NAME))
+    # ---- 報告の段（gh の代わりの記録するだけの gh で流す） ----
 
-    def run_report(self, outcome: str, *, summary: str | None, open_issue: str = "") -> str:
-        """「Report failures and recovery」の手順を、gh の代わりの記録するだけの gh で流して、呼ばれ方を返す。"""
+    def run_report(self, outcome: str, *, summary: str | None, open_issue: str = "", incomplete: bool = False,
+                   gh_fail: str = "", gh_fail_once: str = "") -> tuple[int, str, str]:
+        """「Report failures and recovery」の手順を、ワークフローと同じ bash -eo pipefail で流す。(終了コード, gh の呼ばれ方と本文, 出力) を返す。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "future").mkdir()
             if summary is not None:
                 (root / "future" / "summary.md").write_text(summary, encoding="utf-8", newline="\n")
+            if incomplete:
+                (root / "future" / "incomplete").write_text("", encoding="utf-8")
             log, listing = root / "gh.log", root / "list.txt"
             listing.write_text(open_issue + ("\n" if open_issue else ""), encoding="utf-8", newline="\n")
             fake = root / "bin"
@@ -1265,44 +1288,292 @@ class FutureTestsWorkflowTests(unittest.TestCase):
             (fake / "gh").write_text(
                 "#!/bin/bash\n"
                 f'echo "gh $*" >> "{log.as_posix()}"\n'
+                'key="$2"\n'
+                f'if [[ " ${{FAKE_GH_FAIL:-}} " == *" $key "* ]]; then exit 1; fi\n'
+                f'if [[ " ${{FAKE_GH_FAIL_ONCE:-}} " == *" $key "* && ! -f "{root.as_posix()}/once_$key" ]]; then touch "{root.as_posix()}/once_$key"; exit 1; fi\n'
                 f'if [[ "$1 $2" == "issue list" ]]; then cat "{listing.as_posix()}"; fi\n'
                 'for ((i = 1; i <= $#; i++)); do if [[ "${!i}" == "--body-file" ]]; then j=$((i + 1)); '
                 f'cat "${{!j}}" >> "{log.as_posix()}"; fi; done\n', encoding="utf-8", newline="\n")
             (fake / "gh").chmod(0o755)
             env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": root.as_posix(),
-                   "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7", "FUTURE_OUTCOME": outcome}
-            proc = subprocess.run([BASH, "-c", step_script(self.NAME, "Report failures and recovery")], capture_output=True,
-                                  text=True, encoding="utf-8", errors="replace", timeout=60, env=env)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            return log.read_text(encoding="utf-8") if log.exists() else ""
+                   "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7", "FUTURE_OUTCOME": outcome, "GH_RETRY_WAIT": "0",
+                   "FAKE_GH_FAIL": gh_fail, "FAKE_GH_FAIL_ONCE": gh_fail_once}
+            proc = subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", step_script(self.NAME, "Report failures and recovery")],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env)
+            return proc.returncode, (log.read_text(encoding="utf-8") if log.exists() else ""), proc.stdout + proc.stderr
+
+    FAILED_SUMMARY = ("## 日数ごとの結果\n\n- +7 日（2026-12-17 ごろ）: 落ちた試験の段: python（1）。\n\n## 落ちた試験\n\n"
+                      "### +7 日（2026-12-17 ごろ）: python（終了コード 1）\n\n落ちた試験:\n\n- `FAIL: test_x (t.T.test_x)`\n")
+    UNRUN_SUMMARY = ("## 日数ごとの結果\n\n- +7 日（2026-12-17 ごろ）: 流せなかった: clock。\n\n## 流せなかったもの\n\n"
+                     "### +7 日（2026-12-17 ごろ）: clock\n\n流せませんでした: 時計がずれていません\n")
 
     def test_failure_creates_the_issue_and_a_second_week_adds_to_it(self):
-        summary = "### +7 日（2026-12-17 ごろ）: python（終了コード 1）\n\n落ちた試験:\n\n- `FAIL: test_x (t.T.test_x)`\n"
-        sent = self.run_report("failure", summary=summary)
+        code, sent, _ = self.run_report("failure", summary=self.FAILED_SUMMARY)
+        self.assertEqual(code, 0)
         self.assertIn("gh issue create --title [Data CI] 先の日付で落ちる試験 --body-file", sent)
         self.assertIn("FAIL: test_x (t.T.test_x)", sent)
         self.assertIn("https://github.com/o/r/actions/runs/7", sent)
+        self.assertIn("落ちた試験があります", sent)
         self.assertNotIn("issue close", sent)
-        sent = self.run_report("failure", summary=summary, open_issue="12")
+        code, sent, _ = self.run_report("failure", summary=self.FAILED_SUMMARY, open_issue="12")
         self.assertIn("gh issue comment 12 --body-file", sent)
         self.assertNotIn("issue create", sent)
+        # 開いた issue が 2 つあるとき、追記は最初の 1 つだけ
+        code, sent, _ = self.run_report("failure", summary=self.FAILED_SUMMARY, open_issue="30\n12")
+        self.assertIn("gh issue comment 30 --body-file", sent)
+        self.assertNotIn("comment 12", sent)
 
-    def test_a_clean_week_closes_the_open_issue_and_otherwise_does_nothing(self):
-        sent = self.run_report("success", summary=None, open_issue="12")
+    def test_a_week_with_only_unrun_things_is_worded_differently_and_does_not_close(self):
+        code, sent, _ = self.run_report("failure", summary=self.UNRUN_SUMMARY, open_issue="12")
+        self.assertEqual(code, 0)
+        self.assertIn("gh issue comment 12 --body-file", sent)
+        self.assertIn("流せなかったものがあります（落ちた試験は見つかっていません）", sent)
+        self.assertNotIn("落ちた試験があります", sent)
+        self.assertNotIn("落ちる可能性", sent)
+        self.assertNotIn("issue close", sent)
+        # 両方あるとき: 落ちた試験の前書きに、流せなかったものがあることを足す
+        both = self.FAILED_SUMMARY + "\n## 流せなかったもの\n\n### x\n"
+        _, sent, _ = self.run_report("failure", summary=both)
+        self.assertIn("落ちた試験があります", sent)
+        self.assertIn("流せなかった日数・段もあります", sent)
+
+    def test_the_list_of_days_comes_first_and_survives_the_size_limit(self):
+        summary = self.FAILED_SUMMARY + "x" * 30000 + "\n"
+        _, sent, _ = self.run_report("failure", summary=summary)
+        self.assertIn("## 日数ごとの結果", sent)
+        self.assertLess(len(sent), 20000 + 5000)
+
+    def test_a_week_that_stopped_halfway_says_so(self):
+        _, sent, _ = self.run_report("failure", summary=self.FAILED_SUMMARY, incomplete=True)
+        self.assertIn("全部の日数を流し終えていません", sent)
+        _, sent, _ = self.run_report("failure", summary=None, incomplete=True)
+        self.assertIn("全部の日数を流し終えていません", sent)
+        self.assertIn("流せませんでした", sent)
+
+    def test_a_clean_week_closes_every_open_issue_and_otherwise_does_nothing(self):
+        code, sent, _ = self.run_report("success", summary=None, open_issue="12")
+        self.assertEqual(code, 0)
         self.assertIn("gh issue comment 12 --body 先の日付（7・35・100 日後）でも、全部の試験が通りました", sent)
         self.assertIn("gh issue close 12 --reason completed", sent)
-        sent = self.run_report("success", summary=None)
+        # 同じ題の開いた issue が 2 つあれば、2 つとも閉じる（追記は最初の 1 つ）
+        _, sent, _ = self.run_report("success", summary=None, open_issue="30\n12")
+        self.assertIn("gh issue close 30 --reason completed", sent)
+        self.assertIn("gh issue close 12 --reason completed", sent)
+        self.assertEqual(sent.count("gh issue comment"), 1)
+        _, sent, _ = self.run_report("success", summary=None)
         self.assertNotIn("issue create", sent)
         self.assertNotIn("issue close", sent)
+
+    def test_a_clean_week_does_not_turn_red_when_gh_fails(self):
+        for fail in ("list", "comment", "close"):
+            with self.subTest(fail=fail):
+                code, sent, output = self.run_report("success", summary=None, open_issue="12", gh_fail=fail)
+                self.assertEqual(code, 0, output)
+                self.assertIn("::warning::", output)
+        code, sent, _ = self.run_report("success", summary=None, open_issue="12", gh_fail="list")
+        self.assertNotIn("issue close", sent)
+
+    def test_writing_a_failure_is_retried_once_and_then_turns_red(self):
+        code, sent, output = self.run_report("failure", summary=self.FAILED_SUMMARY, gh_fail_once="create")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(sent.count("gh issue create"), 2)
+        code, sent, output = self.run_report("failure", summary=self.FAILED_SUMMARY, open_issue="12", gh_fail_once="comment")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(sent.count("gh issue comment 12"), 2)
+        for fail in ("create", "list"):
+            with self.subTest(fail=fail):
+                code, sent, output = self.run_report("failure", summary=self.FAILED_SUMMARY, gh_fail=fail)
+                self.assertNotEqual(code, 0)
+                self.assertIn("::error::", output)
+        code, _, _ = self.run_report("failure", summary=self.FAILED_SUMMARY, open_issue="12", gh_fail="comment")
+        self.assertNotEqual(code, 0)
 
     def test_a_week_that_could_not_run_is_not_counted_as_passed(self):
         for outcome in ("failure", "skipped", "cancelled"):
             with self.subTest(outcome=outcome):
-                sent = self.run_report(outcome, summary=None, open_issue="12")
+                _, sent, _ = self.run_report(outcome, summary=None, open_issue="12")
                 self.assertIn("gh issue comment 12 --body-file", sent)
                 self.assertIn("流せませんでした", sent)
                 self.assertNotIn("issue close", sent)
-        self.assertIn("gh issue create", self.run_report("skipped", summary=None))
+        self.assertIn("gh issue create", self.run_report("skipped", summary=None)[1])
+
+    # ---- scripts/future_tests.sh 自身（小さな写しと偽の faketime で流す） ----
+
+    FAKE_SOURCES = {
+        "scripts/convert.mjs": (
+            "const fail = (process.env.FAKE_FAIL || '').split(/\\s+/);\n"
+            "console.log(`convert (+${process.env.FUTURE_D})`);\n"
+            "if (fail.includes(`convert@${process.env.FUTURE_D}`)) { console.log('convert failed'); process.exit(1); }\n"),
+        "scripts/v3/convert_v3.mjs": (
+            "const fail = (process.env.FAKE_FAIL || '').split(/\\s+/);\n"
+            "console.log(`v3 convert (+${process.env.FUTURE_D})`);\n"
+            "if (fail.includes(`v3-convert@${process.env.FUTURE_D}`)) { console.log('::error::v3 convert failed'); process.exit(2); }\n"),
+        "tests/test_a.py": (
+            "import os\nimport unittest\n\nFAIL = os.environ.get('FAKE_FAIL', '').split()\nDAYS = os.environ.get('FUTURE_D')\n\n\n"
+            "class A(unittest.TestCase):\n    def test_a(self):\n"
+            "        if f'python@{DAYS}' in FAIL:\n"
+            "            noise = ['~~~~~~ six tildes', '@octocat should not be pinged', '長い日本語の行' * 120]\n"
+            "            self.fail('\\n'.join(noise if os.environ.get('FAKE_NOISE') else ['python failed']))\n"),
+        "tests/test_v3_a.py": (
+            "import os\nimport unittest\n\nFAIL = os.environ.get('FAKE_FAIL', '').split()\nDAYS = os.environ.get('FUTURE_D')\n\n\n"
+            "class V(unittest.TestCase):\n    def test_gate(self):\n"
+            "        self.assertEqual(os.environ.get('V3_GATE'), '1')\n"
+            "        self.assertNotIn(f'v3-python@{DAYS}', FAIL)\n"),
+        "tests/a.test.mjs": (
+            "import test from 'node:test';\nimport assert from 'node:assert';\n"
+            "const fail = (process.env.FAKE_FAIL || '').split(/\\s+/);\n"
+            "test('a fails on a chosen day', () => {\n"
+            "  assert.ok(!fail.includes(`node@${process.env.FUTURE_D}`), 'NODE_FAILURE_DETAIL_LINE');\n"
+            "});\n"
+            "for (let i = 0; i < 80; i += 1) test(`padding ${i}`, () => {});\n"),
+        "tests/v3_a.test.mjs": (
+            "import test from 'node:test';\nimport assert from 'node:assert';\n"
+            "const fail = (process.env.FAKE_FAIL || '').split(/\\s+/);\n"
+            "test('v3 a', () => {\n"
+            "  if (process.env.V3_GATE === '1') assert.ok(!fail.includes(`v3-node@${process.env.FUTURE_D}`), 'V3_NODE_FAILURE');\n"
+            "});\n"),
+    }
+
+    def run_future(self, *, faketime: str = "shift", days: str | None = "7", fail: str = "", noise: bool = False,
+                   drop: tuple[str, ...] = ()) -> SimpleNamespace:
+        """scripts/future_tests.sh を、小さな写し（偽の段）と偽の faketime で流す。faketime は shift（python と node の時計だけずらす）・
+        noop（ずらさない）・exit0（何も流さず 0）・absent（無い）。drop は写しから外す偽の段のファイル。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            for name, text in self.FAKE_SOURCES.items():
+                if name in drop:
+                    continue
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8", newline="\n")
+            for name in ("data", "schema"):
+                (repo / name).mkdir()
+                (repo / name / "x.txt").write_text("x\n", encoding="utf-8")
+            script = (ROOT / "scripts" / "future_tests.sh").read_text(encoding="utf-8")
+            (repo / "scripts" / "future_tests.sh").write_text(script, encoding="utf-8", newline="\n")
+            fake = tmp_path / "fake"
+            fake.mkdir()
+            shifts = {
+                "shift": '[ "$1" = "-f" ] || exit 2\nspec=$2; shift 2\ndays=${spec#+}; days=${days%d}\nexport FAKE_SHIFT_DAYS=$days\nexec "$@"\n',
+                "noop": "shift 2\nexec \"$@\"\n",
+                "exit0": "exit 0\n",
+            }
+            if faketime in shifts:
+                (fake / "faketime").write_text("#!/bin/bash\n" + shifts[faketime], encoding="utf-8", newline="\n")
+                (fake / "faketime").chmod(0o755)
+            (fake / "sitecustomize.py").write_text(
+                "import os, time\n_real = time.time\n"
+                "time.time = lambda: _real() + float(os.environ.get('FAKE_SHIFT_DAYS', '0')) * 86400\n", encoding="utf-8", newline="\n")
+            (fake / "shift.mjs").write_text(
+                "const real = Date.now;\nconst days = Number(process.env.FAKE_SHIFT_DAYS || '0');\n"
+                "Date.now = () => real() + days * 86400 * 1000;\n", encoding="utf-8", newline="\n")
+            out = tmp_path / "out"
+            env = {key: value for key, value in os.environ.items() if key not in ("GITHUB_ACTIONS", "V3_GATE", "FUTURE_DAYS")}
+            env.update({
+                "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}",
+                "PYTHONPATH": str(fake), "NODE_OPTIONS": f"--import {(fake / 'shift.mjs').as_uri()}",
+                "PYTHONIOENCODING": "utf-8", "FAKE_FAIL": fail, "FAKE_NOISE": "1" if noise else "",
+                "FUTURE_FAKETIME": "no-such-faketime-for-the-test" if faketime == "absent" else "faketime",
+            })
+            if days is not None:
+                env["FUTURE_DAYS"] = days
+            proc = subprocess.run([BASH, "scripts/future_tests.sh", out.as_posix()], cwd=repo, capture_output=True, timeout=600,
+                                  env=env)
+            result = SimpleNamespace(code=proc.returncode, output=proc.stdout.decode("utf-8", errors="replace") + proc.stderr.decode("utf-8", errors="replace"),
+                                     summary=None, status={}, incomplete=(out / "incomplete").exists())
+            if (out / "summary.md").exists():
+                result.summary = (out / "summary.md").read_bytes().decode("utf-8")  # 厳密に読む（壊れた UTF-8 なら落ちる）
+            for day_dir in sorted(out.glob("d[0-9]*")):
+                lines = (day_dir / "status").read_text(encoding="utf-8").splitlines() if (day_dir / "status").exists() else []
+                result.status[day_dir.name] = {line.split()[0]: line.split(maxsplit=1)[1] for line in lines if line.strip()}
+            return result
+
+    def test_script_all_green_exits_0_without_a_summary(self):
+        result = self.run_future(days="7")
+        self.assertEqual(result.code, 0, result.output)
+        self.assertIsNone(result.summary)
+        self.assertFalse(result.incomplete)
+        self.assertEqual(result.status["d7"], {name: "0" for name in ("convert", "python", "node", "v3-python", "v3-node", "v3-convert")})
+
+    def test_script_a_failing_stage_exits_1_and_the_other_stages_and_days_still_run(self):
+        result = self.run_future(days="7 35", fail="python@35 node@35 v3-python@35 v3-convert@7", noise=True)
+        self.assertEqual(result.code, 1, result.output)
+        self.assertEqual(result.status["d35"]["python"], "1")
+        self.assertEqual(result.status["d35"]["node"], "1")
+        self.assertEqual(result.status["d35"]["v3-python"], "1")
+        self.assertEqual(result.status["d35"]["convert"], "0")
+        self.assertEqual(result.status["d35"]["v3-convert"], "0")
+        self.assertEqual(result.status["d7"]["v3-convert"], "2")
+        self.assertEqual(result.status["d7"]["python"], "0")
+        summary = result.summary
+        self.assertTrue(summary.startswith("## 日数ごとの結果"), summary[:80])
+        head = summary.split("## 落ちた試験", 1)[0]
+        self.assertIn("+35 日", head)
+        self.assertIn("python（1）", head)
+        self.assertIn("v3-convert（2）", head)
+        self.assertNotIn("## 流せなかったもの", summary)
+        # node の失敗の中身（not ok の直後）が載る（後ろに通った試験が 80 件続いても）
+        self.assertIn("NODE_FAILURE_DETAIL_LINE", summary)
+        # 出力に ~~~~~~・@名前・長い日本語の行があっても、囲みが壊れず（行頭が ~ の行が無い）、@名前が通知にならず、UTF-8 として正しい
+        self.assertNotRegex(summary, r"(?m)^\s*~~~")
+        self.assertIn("six tildes", summary)
+        self.assertNotIn("@octocat", summary)
+        self.assertIn("@\u200boctocat", summary)
+        self.assertLessEqual(max(len(line) for line in summary.splitlines()), 4 + 400 + 2)
+        self.assertNotIn("\ufffd", summary)
+
+    def test_script_a_clock_that_does_not_move_exits_2_as_not_run(self):
+        result = self.run_future(faketime="noop", days="7")
+        self.assertEqual(result.code, 2, result.output)
+        self.assertEqual(list(result.status["d7"]), ["clock"])
+        self.assertTrue(result.status["d7"]["clock"].startswith("NA "))
+        self.assertIn("## 流せなかったもの", result.summary)
+        self.assertNotIn("## 落ちた試験", result.summary)
+        self.assertIn("流せなかった", result.summary.split("## 流せなかったもの")[0])
+
+    def test_script_a_faketime_that_runs_nothing_and_exits_0_is_not_counted_as_passed(self):
+        result = self.run_future(faketime="exit0", days="7 35")
+        self.assertEqual(result.code, 2, result.output)
+        for day in ("d7", "d35"):
+            self.assertEqual(list(result.status[day]), ["run"])
+            self.assertTrue(result.status[day]["run"].startswith("NA "))
+        self.assertIn("## 流せなかったもの", result.summary)
+
+    def test_script_without_faketime_or_days_exits_2(self):
+        result = self.run_future(faketime="absent", days="7")
+        self.assertEqual(result.code, 2, result.output)
+        self.assertIsNone(result.summary)
+        result = self.run_future(days="  ")
+        self.assertEqual(result.code, 2, result.output)
+        self.assertIsNone(result.summary)
+        self.assertEqual(result.status, {})
+        result = self.run_future(days="7x")
+        self.assertEqual(result.code, 2, result.output)
+
+    def test_script_does_not_count_zero_tests_as_passed(self):
+        # python の関門の集合が 0 件（unittest は 0 件でも成功で終わる）
+        result = self.run_future(days="7", drop=("tests/test_a.py",))
+        self.assertEqual(result.code, 2, result.output)
+        self.assertTrue(result.status["d7"]["python"].startswith("NA "), result.status)
+        self.assertIn("0 件", result.status["d7"]["python"])
+        self.assertEqual(result.status["d7"]["node"], "0")
+        # node の試験が 0 件（node:test は 0 件でも成功で終わる。v3 の写しの中の node も同じ）
+        result = self.run_future(days="7", drop=("tests/a.test.mjs", "tests/v3_a.test.mjs"))
+        self.assertEqual(result.code, 2, result.output)
+        self.assertTrue(result.status["d7"]["node"].startswith("NA "), result.status)
+        self.assertTrue(result.status["d7"]["v3-node"].startswith("NA "), result.status)
+        self.assertEqual(result.status["d7"]["python"], "0")
+        # v3 の python の試験が 0 件
+        result = self.run_future(days="7", drop=("tests/test_v3_a.py",))
+        self.assertIn(result.code, (1, 2), result.output)
+        self.assertNotEqual(result.status["d7"]["v3-python"], "0")
+
+    def test_script_a_failure_and_something_not_run_in_the_same_week_exits_1(self):
+        result = self.run_future(days="7", fail="node@7", drop=("tests/test_a.py",))
+        self.assertEqual(result.code, 1, result.output)
+        self.assertIn("## 落ちた試験", result.summary)
+        self.assertIn("## 流せなかったもの", result.summary)
 
 
 if __name__ == "__main__":
