@@ -17,22 +17,31 @@ verified_at に移す（画像が読んだものと同じなら verified_at を�
 見せていた（3 店で確認）。scripts/web/ocr.js と scripts/v3/kan.mjs は、タブがちょうど 3 つで、30 分料金のタブ（tabs[0]）の画像が、
 読み取った画像（番号 0）だと確かめられた店だけ金額を配る。
 - ページは、HTML のコメント・script・style・noscript を除いてから読む。次を全部満たすときだけ tabs を書く: 入れ物 id="tabPriceCont1"〜n が
-  順に 1 つずつ（2 ≦ n ≦ 8）／タブ 1 の見出しのボタン（data-bs-target="#tabPriceCont1"）の文字が「30分料金」／各タブに <img> がちょうど 1 つで、
-  その src が https://karaokekan.net/shop2price/image/<その店の番号>/<番号> と全体で一致／ページ全体でもこの形の URL が n 回／
-  タブ 1 に srcset・source・picture・iframe・object・embed・video・canvas・svg・style=・data-src が無い／タブ 1 に文字が無い
-  （文字で期間の告知を出した店を配らないため）。タブが 3 つでない店は読めたことにして tabs の長さで残し、変換の側で配らない
+  順に 1 つずつ（2 ≦ n ≦ 8）／各タブの見出しのボタン（data-bs-target="#tabPriceContN"、N は 1〜n）が 1 つずつで、タブがちょうど 3 つなら見出しが
+  順に「30分料金」「フリータイム料金」「店舗限定」、3 つでないなら、タブ 1 の見出しが「30分料金」／料金表の区画（class に shop-card-tab-container を
+  持つ最後の開始タグから、入れ物 1 の手前まで）の、タブの入れ物の外の文字が「料金表」と見出しだけ／最後の入れ物が閉じてから次の <div までに文字が無い
+  （タブの外に期間の告知を出した店を配らないため）／各タブに <img> がちょうど 1 つで、その src が
+  https://karaokekan.net/shop2price/image/<その店の番号>/<番号> と全体で一致／ページ全体でもこの形の URL が n 回／
+  タブ 1 に srcset・source・picture・iframe・object・embed・video・canvas・svg・style=・data-src・input・hidden・d-none・invisible・
+  visually-hidden・collapse が無い／タブ 1 に文字が無い（文字で期間の告知を出した店を配らないため）。タブが 3 つでない店は読めたことにして
+  tabs の長さで残し、変換の側で配らない
 - ページが取れない・形が想定と違う・画像の URL の店番号が違うなど、読めなかった店は、page に error を書く
   （tabs が無い記録＝読めなかった。前回の成功の記録を新しい成功として延ばさない）。ページがない（404・410）も同じ。理由の文は 200 字で切る
 - ページの取得の通信の失敗（タイムアウトなど）は書かない。前回の記録が残り、14 日で配られなくなる
-- ページの形の失敗（404・410 を含む）が続けて MASS_GONE 店あれば、サイトの作りが変わったとみなして、取るのをやめ、この回に確かめる予定だった
-  残りの店のページに、通信せずに error を書く（前回の成功の記録を残さない＝その日から配らない）。通信の失敗が続けて MASS_GONE 店あれば、
-  取るのをやめるが、何も書かない（前回の記録が残り、14 日で配られなくなる）
+- 「サイトの作りが変わった」の印は、保存してある page が成功の記録（tabs がある）の店が、今回は形の失敗（読めない・404・410）になったときだけ数える
+  （保存してある記録が無い店・error の店の失敗は、数えもせず、数えを 0 に戻しもしない。持続して読めない店が並ぶだけで止まらないため）。
+  読めた店・通信の失敗があれば 0 に戻す。続けて MASS_GONE 店になったら取るのをやめ、この回に確かめる予定だった残りの店のうち、
+  保存してある page が成功の記録の店にだけ、通信せずに error を書く（前回の成功の記録を残さない＝その日から配らない）。
+  記録の無い店・error の店には書かない（守るべき前回の成功が無い。次の回に普通に取りに行く）。
+  通信の失敗が続けて MASS_GONE 店あれば、取るのをやめるが、何も書かない（前回の記録が残り、14 日で配られなくなる）
 - 403・429・503 は断られているので、karaokekan.net（画像）と karaokekan.jp（店ページ）を 1 つのサイトとして、残りのページも画像も取らない
   （別の経路では試さない。前回の記録は残る）
 - 30 分料金のタブの画像が番号 0 でない店（その店のページの記録は、この回に読めたものか保存してあるもの）は、その回の画像を取らない
   （配らない店の画像を確かめても意味が無く、公式への通信も減る）。ページが読めなかった店・記録の無い店の画像は取る
-- 店は、確かめた時刻の古い順（min(画像を確かめた時刻, ページを確かめた時刻)。記録の無い店が先、ページが読めなかった店は後ろ）に回す。
-  締め切りで届かなかった店は、次の回の先頭になる
+- 店は、確かめた時刻の古い順に回す（記録の無い店が先）。時刻は、保存してあるページの記録が別の画像（タブ 1 が番号 0 でない）の店は
+  ページを確かめた時刻（画像は確かめないので、画像の時刻は見ない。進まない画像の時刻で毎回先頭になり、後ろの店が届かなくなるのを防ぐ）、
+  それ以外は min(画像を確かめた時刻, ページを確かめた時刻)。ページが読めなかった店も、同じ鍵で普通に回る（後ろに固めない。
+  固めると、締め切りが続く間、毎回取られない）。締め切りで届かなかった店は、次の回の先頭になる
 - 1 回の実行で増える通信は、店の数（195）回まで（画像の取得と同じ間隔 DELAY。通信の失敗の読み直し、最大 3 回を除く。
   ページを確かめてから MIN_AGE 以内の店は取らない）
 - 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx など）の店は書かない。前回の記録が残り、14 日で配られなくなる
@@ -85,10 +94,20 @@ BUTTON = re.compile(r"<button\b(" + TAG_BODY + ")>", re.I)
 PAGE_IMAGE = re.compile(r"https?://karaokekan\.net/shop2price/image/([0-9]+)/([0-9]+)(?![0-9/])")
 PAGE_IMAGE_SRC = re.compile(r"https?://karaokekan\.net/shop2price/image/([0-9]+)/(0|[1-9][0-9]*)")
 # 30 分料金のタブ（タブ 1）に、画像以外の見せ方や背景の画像があれば読まない
-PAGE_FIRST_TAB_FORBIDDEN = re.compile(r"srcset|<source|<picture|<iframe|<object|<embed|<video|<canvas|<svg|style\s*=|data-src", re.I)
+# （<input type="image"> や、hidden・class で隠した画像も読まない。class の語は、前後が文字・- でないものだけ）
+PAGE_FIRST_TAB_FORBIDDEN = re.compile(
+    r"srcset|<source|<picture|<iframe|<object|<embed|<video|<canvas|<svg|style\s*=|data-src|<input"
+    r"|(?<![\w-])(?:hidden|d-(?:[a-z]+-)?none|invisible|visually-hidden|collapse)(?![\w-])", re.I)
+ATTR_CLASS = re.compile(r"""(?<![\w-])class\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+PAGE_OUTSIDE_MEDIA = re.compile(r"<(?:img|picture|source|iframe|object|embed|video|canvas|svg|input)\b", re.I)  # タブの外にある画像の部品（文字でなくても告知かもしれない）
+PAGE_OPEN_TAG = re.compile(r"<[A-Za-z]" + TAG_BODY + ">")
 PAGE_TAB_MIN, PAGE_TAB_MAX = 2, 8  # タブの数。3 つでない店は、読めたことにして変換の側で配らない
+PAGE_STALE_DAYS = 14  # 店ページの記録で配る日数（scripts/web/ocr.js の STALE_DAYS と同じ）
 PAGE_ERROR_LIMIT = 200  # error の文の長さ（merge.py の valid_page の上限）
 FIRST_TAB_LABEL = "30分料金"
+THREE_TAB_LABELS = ("30分料金", "フリータイム料金", "店舗限定")  # タブがちょうど 3 つのときの見出し（順）
+SECTION_CLASS = "shop-card-tab-container"  # 料金表の区画。「料金表」の見出しとタブの入れ物を含む
+SECTION_HEADING = "料金表"
 # 文字の読めない PDF は確かめる手段が OCR しかないので、2 通りに読んで一致を確かめる
 TWICE = {"no-text", "covered-number"}
 # 画像がもうないとき。ocr.json の key（sha256）とは一致しないので、その店は配られなくなる
@@ -212,9 +231,12 @@ def read_kan_page(text: str, number: str) -> list[int]:
     """店ページの料金のタブの画像の番号を、タブの順に返す（2〜8 個。3 個でない店の扱いは変換の側）。形が想定と違えば PageShape。
 
     HTML のコメント・script・style・noscript を除いてから読む。入れ物 id="tabPriceCont1"〜n が 1 つずつこの順にあり、
-    タブ 1 の見出しのボタンの文字が「30分料金」で、各タブの中に <img> が 1 つだけあってその src が店番号 number の画像の URL と
-    全体で一致し、ページ全体でもこの形の URL が n 回のときだけ読む。タブ 1 に、画像以外の見せ方（srcset・iframe・背景の画像など）や
-    文字があれば読まない（文字で期間の告知を出した店を配らないため）。"""
+    各タブの見出しのボタン（data-bs-target="#tabPriceContN"）が 1 つずつで、タブがちょうど 3 つなら見出しが順に
+    「30分料金」「フリータイム料金」「店舗限定」、3 つでないならタブ 1 の見出しが「30分料金」であること、
+    料金表の区画の、タブの入れ物の外の文字が「料金表」と見出しだけで、最後の入れ物が閉じた後も次の <div までに文字が無いこと
+    （タブの外の文字で期間の告知を出した店を配らないため）、各タブの中に <img> が 1 つだけあってその src が店番号 number の画像の URL と
+    全体で一致し、ページ全体でもこの形の URL が n 回のときだけ読む。タブ 1 に、画像以外の見せ方（srcset・iframe・背景の画像・input・
+    隠す class など）や文字があれば読まない（文字で期間の告知を出した店を配らないため）。"""
     text = PAGE_HIDDEN.sub("", text)
     if re.search(r"<!--|<(?:script|style|noscript)\b", text, re.I):
         raise PageShape("閉じていないコメントか script があります")
@@ -227,33 +249,62 @@ def read_kan_page(text: str, number: str) -> list[int]:
     count = len(containers)
     if not (PAGE_TAB_MIN <= count <= PAGE_TAB_MAX and [name for name, _, _ in containers] == [str(n) for n in range(1, count + 1)]):
         raise PageShape(f"料金のタブの入れ物が 1 から順に {PAGE_TAB_MIN}〜{PAGE_TAB_MAX} 個ありません（{count} 個）")
-    # タブ 1 の見出し（ボタン）が「30分料金」。位置だけで 30 分料金と決めない
-    headings = []
+    # 各タブの見出し（ボタン）。N 番のタブにちょうど 1 つ。位置だけで 30 分料金と決めない
+    headings = {str(n): [] for n in range(1, count + 1)}
     for match in BUTTON.finditer(text):
         target = ATTR_TARGET.search(match.group(1))
-        if target and (target.group(1) if target.group(1) is not None else target.group(2)) == "#tabPriceCont1":
-            headings.append(match)
-    if len(headings) != 1:
-        raise PageShape(f"タブ 1 の見出しのボタンが 1 つではありません（{len(headings)} 個）")
-    close = re.search(r"</button\s*>", text[headings[0].end():], re.I)
-    label = _plain(text[headings[0].end():headings[0].end() + close.start()]) if close else ""
-    if label != FIRST_TAB_LABEL:
-        raise PageShape(f"タブ 1 の見出しが「{FIRST_TAB_LABEL}」ではありません（{label[:30]}）")
+        value = (target.group(1) if target.group(1) is not None else target.group(2)) if target else ""
+        if value.startswith("#tabPriceCont") and value[len("#tabPriceCont"):] in headings:
+            headings[value[len("#tabPriceCont"):]].append(match)
+    labels, first_button = [], len(text)
+    for position in range(1, count + 1):
+        found = headings[str(position)]
+        if len(found) != 1:
+            raise PageShape(f"タブ {position} の見出しのボタンが 1 つではありません（{len(found)} 個）")
+        close = re.search(r"</button\s*>", text[found[0].end():], re.I)
+        labels.append(_plain(text[found[0].end():found[0].end() + close.start()]) if close else "")
+        first_button = min(first_button, found[0].start())
+    if count == len(THREE_TAB_LABELS):
+        if labels != [_plain(label) for label in THREE_TAB_LABELS]:
+            raise PageShape(f"3 つのタブの見出しが「{'・'.join(THREE_TAB_LABELS)}」ではありません（{'・'.join(labels)[:60]}）")
+    elif labels[0] != _plain(FIRST_TAB_LABEL):
+        raise PageShape(f"タブ 1 の見出しが「{FIRST_TAB_LABEL}」ではありません（{labels[0][:30]}）")
+    # 料金表の区画の、タブの入れ物の外の文字は「料金表」と見出しだけ。区画は、最初の見出しのボタンより前で最後に現れる、
+    # class に shop-card-tab-container を持つ開始タグから、入れ物 1 の開始タグの手前まで
+    section_end = None
+    for tag in PAGE_OPEN_TAG.finditer(text, 0, first_button):
+        found = ATTR_CLASS.search(tag.group(0))
+        classes = ((found.group(1) if found.group(1) is not None else found.group(2)) if found else "").split()
+        if SECTION_CLASS in classes:
+            section_end = tag.end()
+    if section_end is None:
+        raise PageShape(f"料金表の区画（class に {SECTION_CLASS} を持つタグ）がありません")
+    outside = _plain(text[section_end:containers[0][1]]) if section_end <= containers[0][1] else None
+    if outside != _plain(SECTION_HEADING) + "".join(labels) or PAGE_OUTSIDE_MEDIA.search(text[section_end:containers[0][1]]):
+        raise PageShape(f"料金表の区画に、見出し以外の文字か画像の部品があります（{(outside or '')[:60]}）")
     # 各タブの範囲: 入れ物の開始タグの終わりから、次の入れ物の開始タグの手前まで。最後のタブは、入れ物の div が閉じるまで
-    ranges = []
+    ranges, after = [], 0
     for index, (_, _, begin) in enumerate(containers):
         if index + 1 < count:
             end = containers[index + 1][1]
         else:
-            depth, end = 1, len(text)
+            depth, end = 1, None
             for tag in re.finditer(r"<(/?)div\b", text[begin:], re.I):
                 depth += -1 if tag.group(1) else 1
                 if depth == 0:
                     end = begin + tag.start()
+                    after = text.find(">", begin + tag.end()) + 1
                     break
+            if end is None or after <= 0:
+                raise PageShape("最後のタブの入れ物が閉じていません")
         ranges.append(text[begin:end])
+    # 最後の入れ物が閉じてから、次の <div の開始タグ（閉じタグは飛ばす）までに文字があれば、タブの外の告知かもしれない
+    following = re.compile(r"<div\b", re.I).search(text, after)
+    trailing = _plain(text[after:following.start() if following else len(text)])
+    if trailing or PAGE_OUTSIDE_MEDIA.search(text[after:following.start() if following else len(text)]):
+        raise PageShape(f"最後のタブの後ろに文字か画像の部品があります: {trailing[:60]}")
     first = ranges[0]
-    forbidden = PAGE_FIRST_TAB_FORBIDDEN.search(first)
+    forbidden = PAGE_FIRST_TAB_FORBIDDEN.search(text[containers[0][1]:containers[0][2]] + first)
     if forbidden:
         raise PageShape(f"30 分料金のタブに画像の見せ方が想定と違う部品があります（{forbidden.group(0)[:20]}）")
     letters = _plain(first)
@@ -301,27 +352,36 @@ def check_page(fetcher: net.Fetcher, shop_id: str, pages: dict) -> bool:
     try:
         pages[shop_id] = {"checked_at": now, "tabs": read_kan_page(data.decode("utf-8", errors="replace"), number)}
     except PageShape as error:
-        pages[shop_id] = {"checked_at": now, "error": str(error)}
+        pages[shop_id] = {"checked_at": now, "error": str(error)[:PAGE_ERROR_LIMIT]}
         print(f"::warning::{shop_id}: 店のページを読めません ({error})", flush=True)
         return False
     return True
 
 
-def kan_order(record: dict | None) -> tuple:
-    """回す順番の鍵。記録の無い店が先、確かめた時刻（画像かページの古いほう）の古い店が先、ページが読めなかった店は後ろ"""
+def kan_order(record: dict | None) -> int:
+    """回す順番の鍵（小さいほうが先）。記録の無い店が先、確かめた時刻の古い店が先。ページが読めなかった店も同じ鍵で普通に回る。
+    保存してあるページの記録が別の画像（タブ 1 が番号 0 でない）の店は、画像を確かめないので、ページを確かめた時刻だけを見る
+    （進まない画像の確かめた時刻で毎回先頭になり、後ろの店が締め切りで届かなくなるのを防ぐ）。それ以外は、画像とページの古いほう"""
     record = record if isinstance(record, dict) else {}
     page = record.get("page") if isinstance(record.get("page"), dict) else {}
 
     def at(value) -> int:
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
-    return (1 if "error" in page else 0, min(at(record.get("verified_at")), at(page.get("checked_at"))))
+    if shows_other_image(page):
+        return at(page.get("checked_at"))
+    return min(at(record.get("verified_at")), at(page.get("checked_at")))
 
 
 def shows_other_image(page) -> bool:
     """店ページの記録が、30 分料金のタブ（tabs[0]）に読み取る画像（番号 0）とは別の画像を見せているか"""
     tabs = page.get("tabs") if isinstance(page, dict) else None
     return isinstance(tabs, list) and bool(tabs) and isinstance(tabs[0], int) and not isinstance(tabs[0], bool) and tabs[0] != 0
+
+
+def has_page_success(page) -> bool:
+    """保存してある page が、成功の記録（tabs がある）か。読めなかった記録（error）・記録の無い店は、守るべき前回の成功が無い"""
+    return isinstance(page, dict) and isinstance(page.get("tabs"), list)
 
 
 def check_kan(fetcher: net.Fetcher, target: dict, stored: dict, checks: dict, work: Path) -> bool:
@@ -385,15 +445,18 @@ def main() -> None:
                 continue
             if need_page:
                 # 公式の店ページが 30 分料金のタブに見せている画像の番号を確かめる（画像より先に）
+                had_success = has_page_success(stored_page(target))
                 try:
                     if check_page(fetcher, target["id"], pages):
                         page_streak = page_net_streak = 0
                     else:
-                        page_streak += 1
                         page_net_streak = 0
-                except FetchFailed as error:  # 通信の失敗。前回の記録を残す
+                        if had_success:  # 前回は読めた店が読めなくなった＝作りが変わった印。記録の無い店・前回も読めなかった店は数えない
+                            page_streak += 1
+                except FetchFailed as error:  # 通信の失敗。前回の記録を残す。「続けて」の形の失敗の数えは戻す
                     failed += 1
                     page_net_streak += 1
+                    page_streak = 0
                     print(f"::warning::{target['id']}: 店のページ: {error}", flush=True)
                 except Refused as error:  # 前回の記録は残る。残りのページも画像も取らない
                     failed += 1
@@ -403,10 +466,12 @@ def main() -> None:
                 if max(page_streak, page_net_streak) >= MASS_GONE and not pages_stopped:
                     pages_stopped = True
                     if page_streak >= MASS_GONE:
-                        # 形の失敗が続いた＝サイトの作りが変わった印。この回に確かめる予定だった残りの店は、前回の成功の記録を残さない
+                        # 前回は読めた店の形の失敗が続いた＝サイトの作りが変わった印。この回に確かめる予定だった残りの店のうち、
+                        # 前回の成功の記録がある店だけ、その記録を残さない。記録の無い店・error の店には書かない（次の回に普通に取りに行く）
                         stamp = int(time.time())
                         later = [other for other in targets[position + 1:]
                                  if other["chain"] == "カラオケ館" and other["id"] not in pages
+                                 and has_page_success(stored_page(other))
                                  and not recently_page_checked(stored.get(other["id"]), now)]
                         for other in later:
                             pages[other["id"]] = {"checked_at": stamp, "error": SHAPE_STOPPED}
@@ -474,12 +539,16 @@ def main() -> None:
     (work / "kan_checks.json").write_text(json.dumps(checks, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     reads = sum(target["reads"] for target in chosen)
     unread = sum(1 for page in pages.values() if "tabs" not in page)
-    # 30 分料金のタブが読み取る画像（番号 0）の店（この回に読めたページか、保存してあるページ。配るかは変換が決める）
+    # 30 分料金のタブが読み取る画像（番号 0）の店。この回に読めたページか保存してあるページで、タブがちょうど 3 つ、確かめてから 14 日以内
+    # （配る条件 kanPageProblem と同じ。変換が決める画像の確かめの古さなどは見ない）
     ready = 0
     for target in targets:
         page = pages.get(target["id"]) or stored_page(target)
         tabs = page.get("tabs") if isinstance(page, dict) else None
-        ready += isinstance(tabs, list) and bool(tabs) and tabs[0] == 0 and not isinstance(tabs[0], bool)
+        checked = page.get("checked_at") if isinstance(page, dict) else None
+        fresh = isinstance(checked, int) and not isinstance(checked, bool) and -86400 <= now - checked <= PAGE_STALE_DAYS * 86400
+        ready += bool(fresh and isinstance(tabs, list) and len(tabs) == 3 and isinstance(tabs[0], int) and not isinstance(tabs[0], bool)
+                      and tabs[0] == 0 and "error" not in page)
     print(f"targets: {len(chosen)} images, {reads} reads, {failed} failed, {kan_checked} kan images checked, "
           f"{skipped} kan shops skipped (checked recently), {notice_skipped} kan images skipped (tab 1 is not the read image), "
           f"{len(pages)} kan pages checked ({unread} unreadable), {ready} kan shops with the read image in tab 1, "

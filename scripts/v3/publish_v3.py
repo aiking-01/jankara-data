@@ -88,7 +88,7 @@ HISTORY_FILE = "history.json"
 DELTA_BASES = 7                   # 差分を作る前の版の数
 HISTORY_KEEP = DELTA_BASES + 1
 
-# カラオケ館の確認日時。scripts/web/ocr.js の convertKanShop（438-445 行）と同じ読み方で、定数も同じ
+# カラオケ館の確認日時。scripts/web/ocr.js の convertKanShop の中の、verified_at を読む所（LEGACY_VERIFIED_AT・LEGACY_UNCHECKED）と同じ読み方で、定数も同じ
 # （同じことを tests/test_v3_publish.py が ocr.js を読んで確かめる）
 KAN_LEGACY_VERIFIED_AT = int(datetime(2026, 11, 25, 22, 10, tzinfo=timezone.utc).timestamp())
 KAN_LEGACY_UNCHECKED = frozenset({"123", "167", "205", "24", "63", "84"})

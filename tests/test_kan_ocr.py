@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,16 +47,23 @@ def pane(position: int, number, tab) -> str:
             f'<div class="mt-3"></div></div></div>')
 
 
-def page_html(number, tabs=(0, 3, 6), *, panes=None, extra="", label1="30分料金") -> str:
-    """公式の店ページ（karaokekan.jp/shop/detail/<番号>）の料金のタブの部分の形（2026-12-10 に 139・66・1 の 3 店で確かめた）。
-    見出しのボタンの文字は 30分料金・フリータイム料金・店舗限定（UTF-8 で正しく読める）。タブ 1 の見出しは label1 で変えられる"""
-    labels = {1: label1, 2: "フリータイム料金", 3: "店舗限定"}
+def page_html(number, tabs=(0, 3, 6), *, panes=None, extra="", label1="30分料金", labels=None, heading="料金表", head_extra="",
+              mid="", trail="", trail2="", section="shop-card-item-block shop-card-tab-container") -> str:
+    """公式の店ページ（karaokekan.jp/shop/detail/<番号>）の料金表の区画の形（2026-12-10 に 139・66・1 の 3 店で確かめた）。
+    区画（class に shop-card-tab-container）に「料金表」の見出し・見出しのボタン（タブの数だけ。30分料金・フリータイム料金・店舗限定。
+    UTF-8 で正しく読める）・タブの入れ物があり、その後ろに別の区画（キャンペーン）の div が続く。extra はその後ろ。
+    label1 はタブ 1 の見出し、labels は {番号: 見出し} の差し替え。head_extra は見出しの後ろ、mid は見出しのボタンの後ろ、
+    trail は最後のタブの後ろ（タブの入れ物の中）、trail2 はタブの入れ物の後ろ（区画の中）に入れる"""
+    body = "".join(panes if panes is not None else [pane(n, number, tab) for n, tab in enumerate(tabs, 1)])
+    count = len(re.findall(r'id="tabPriceCont\d+"', re.sub(r"<!--.*?-->", "", body, flags=re.S)))
+    names = {1: label1, 2: "フリータイム料金", 3: "店舗限定", **(labels or {})}
     buttons = "".join(f'<li class="nav-item" role="presentation"><button class="nav-link" id="tabPrice{n}" data-bs-toggle="tab" '
                       f'data-bs-target="#tabPriceCont{n}" type="button" role="tab" aria-controls="tabPriceCont{n}" '
-                      f'aria-selected="true">{labels[n]}</button></li>' for n in (1, 2, 3))
-    body = "".join(panes if panes is not None else [pane(n, number, tab) for n, tab in enumerate(tabs, 1)])
-    return (f'<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body><h4>料金表</h4><ul class="nav nav-tabs" id="myTab" role="tablist">'
-            f'{buttons}</ul><div class="tab-content" id="myTabContent">{body}</div>{extra}</body></html>')
+                      f'aria-selected="true">{names.get(n, f"タブ{n}")}</button></li>' for n in range(1, count + 1))
+    return (f'<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body><div class="shop-card-item-block"><p>店の情報</p></div>'
+            f'<div class="{section}"><h4>{heading}</h4>{head_extra}<ul class="nav nav-tabs" id="myTab" role="tablist">'
+            f'{buttons}</ul>{mid}<div class="tab-content" id="myTabContent">{body}{trail}</div>{trail2}</div>'
+            f'<div class="shop-card-item-block shop-card-campaign"><div class="shop-card-campaign-heads">キャンペーン</div></div>{extra}</body></html>')
 
 
 def shop_page(number, tabs=(0, 3, 6), **kwargs) -> requests.Response:
@@ -304,10 +312,16 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(checks["kan-1"]["page"]["tabs"], [0, 3, 6])  # 断られる前に読めたページの記録は残る
                 self.assertEqual(sorted(checks), ["kan-1"])
 
+    def success(self, days=5):
+        """保存してある、成功の記録（ページを読めて days 日たった）だけの店の記録"""
+        return {"page": {"checked_at": int(time.time()) - days * 86400, "tabs": [0, 3, 6]}}
+
     def test_many_unreadable_pages_in_a_row_are_a_site_change_and_the_rest_get_an_error_without_fetching(self):
-        asked, checks = self.run_main([response(jpeg())] * 10, page=lambda number: shop_page(number, panes=[]))
+        # 前回は読めた店が続けて読めなくなったときだけ、サイトの作りが変わった印
+        before = {f"kan-{n}": self.success() for n in range(1, 11)}
+        asked, checks = self.run_main([response(jpeg())] * 10, stored=before, page=lambda number: shop_page(number, panes=[]))
         self.assertEqual(len(self.page_urls), plan.MASS_GONE)  # 5 店で取るのをやめる
-        # この回に確かめる予定だった残りの店にも、通信せずに error を書く（前回の成功の記録を残さない）
+        # この回に確かめる予定だった残りの店（前回の成功の記録がある店）にも、通信せずに error を書く（前回の成功の記録を残さない）
         self.assertEqual(sorted(checks), sorted(f"kan-{n}" for n in range(1, 11)))
         for check in checks.values():
             self.assertEqual(set(check["page"]), {"checked_at", "error"})
@@ -315,13 +329,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(checks["kan-10"]["page"]["error"], plan.SHAPE_STOPPED)
         self.assertEqual(asked, 10)  # 画像は取る（ページが読めなかった店の画像は今までどおり）
         # 404・410 も形の失敗に数える
-        _, checks = self.run_main([response(jpeg())] * 7, page=lambda number: response(b"", 404))
+        _, checks = self.run_main([response(jpeg())] * 7, stored={f"kan-{n}": self.success() for n in range(1, 8)},
+                                  page=lambda number: response(b"", 404))
         self.assertEqual(len(self.page_urls), plan.MASS_GONE)
         self.assertTrue(all("error" in check["page"] for check in checks.values()) and len(checks) == 7)
         # 保存してある記録が新しい店（ページを確かめて間もない）には書かない。前回の成功が残る
         now = int(time.time())
         fresh = {"key": "a" * 64, "latest_key": "a" * 64, "verified_at": now - 60, "page": {"checked_at": now - 60, "tabs": [0, 3, 6]}}
-        _, checks = self.run_main([response(jpeg())] * 10, stored={"kan-9": fresh}, page=lambda number: shop_page(number, panes=[]))
+        _, checks = self.run_main([response(jpeg())] * 10, stored={**before, "kan-9": fresh}, page=lambda number: shop_page(number, panes=[]))
         self.assertNotIn("kan-9", checks)
         self.assertEqual(len(self.page_urls), plan.MASS_GONE)
         # 通信の失敗が続いたときは、取るのをやめるが何も書かない（前回の記録が残り、14 日で配られなくなる）
@@ -330,14 +345,136 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(all("page" not in check for check in checks.values()))
         # 続かなければ止めない
         pages = {str(n): shop_page(n, panes=[]) for n in (1, 3, 5, 7, 9)}
-        _, checks = self.run_main([response(jpeg())] * 10, page=lambda number: pages.get(number, shop_page(number)))
+        _, checks = self.run_main([response(jpeg())] * 10, stored=before, page=lambda number: pages.get(number, shop_page(number)))
         self.assertEqual(len(self.page_urls), 10)
         self.assertEqual(sum("tabs" in check["page"] for check in checks.values()), 5)
+
+    def test_shops_that_have_never_been_read_do_not_count_as_a_site_change_and_the_shops_behind_them_are_fetched(self):
+        # ずっと読めない店（記録が無い・error）が 5 店以上あっても、その後ろの店は取られ、確かめていない error は書かれない
+        for failing in ({1, 2, 3, 4, 5}, {1, 2, 3, 4, 5, 6}, {2, 4, 6, 8, 10}, {1, 3, 4, 7, 9, 10, 11}):
+            broken = lambda number: response(b"", 404) if int(number) in failing else shop_page(number)  # noqa: E731, B023
+            for stored_page in ({}, {"page": {"checked_at": int(time.time()) - 5 * 86400, "error": "x"}}):
+                with self.subTest(failing=sorted(failing), stored=bool(stored_page)):
+                    stored = {f"kan-{n}": dict(stored_page) for n in failing}
+                    self.run_main([response(jpeg())] * 14, stored=stored, page=broken, shops=14)
+                    checks = json.loads((self.work / "kan_checks.json").read_text(encoding="utf-8"))
+                    self.assertEqual(len(self.page_urls), 14)  # 取るのをやめない
+                    for n in range(1, 15):
+                        page = checks[f"kan-{n}"]["page"]
+                        if n in failing:
+                            self.assertIn("404", page["error"])  # その店自身の失敗の理由
+                        else:
+                            self.assertEqual(page["tabs"], [0, 3, 6])
+                    self.assertNotIn(plan.SHAPE_STOPPED, json.dumps(checks, ensure_ascii=False))
+
+    def test_after_a_site_change_only_the_shops_with_a_previous_success_get_the_error(self):
+        # kan-1〜5 は前回読めた店が読めなくなった（5 店続けて）。残りのうち、前回の成功がある店（6・9）にだけ error を書く。
+        # 記録の無い店（8）・error の店（7）には書かない（守るべき前回の成功が無い。次の回に普通に取りに行く）
+        stored = {f"kan-{n}": self.success() for n in (1, 2, 3, 4, 5, 6, 9)}
+        stored["kan-7"] = {"page": {"checked_at": int(time.time()) - 5 * 86400, "error": "x"}}
+        _, checks = self.run_main([response(jpeg())] * 9, stored=stored, page=lambda number: shop_page(number, panes=[]), shops=9)
+        self.assertEqual(len(self.page_urls), plan.MASS_GONE)
+        self.assertEqual({n for n in range(1, 10) if checks.get(f"kan-{n}", {}).get("page", {}).get("error") == plan.SHAPE_STOPPED}, {6, 9})
+        for n in (7, 8):  # 画像の記録はあるが、ページの記録は書かない
+            self.assertNotIn("page", checks.get(f"kan-{n}", {}))
+        self.assertIn("2 店に確かめていない印", self.output)
+
+    def test_a_network_failure_between_shape_failures_restarts_the_count(self):
+        # 前回は読めた店 8 店。1〜3 が形の失敗、4 が通信の失敗、5・6 が形の失敗: 通信の失敗が無ければ 5 店続いて止まるが、数え直すので止まらない
+        stored = {f"kan-{n}": self.success() for n in range(1, 9)}
+        timeout = requests.ReadTimeout("slow")
+        page = lambda number: timeout if number == "4" else shop_page(number, panes=[] if int(number) <= 6 else None)  # noqa: E731
+        _, checks = self.run_main([response(jpeg())] * 8, stored=stored, page=page, shops=8)
+        self.assertEqual(len(self.page_urls), 8)
+        self.assertEqual([checks[f"kan-{n}"]["page"]["tabs"] for n in (7, 8)], [[0, 3, 6]] * 2)
+        self.assertNotIn(plan.SHAPE_STOPPED, json.dumps(checks, ensure_ascii=False))
+        self.assertNotIn("page", checks["kan-4"])  # 通信の失敗は書かない
+        # 記録の無い店（kan-4）の失敗は、数えない（5 店目の kan-6 で止まる）・数えを戻さない
+        stored = {f"kan-{n}": self.success() for n in (1, 2, 3, 5, 6, 7)}
+        _, checks = self.run_main([response(jpeg())] * 8, stored=stored, page=lambda number: shop_page(number, panes=[]), shops=8)
+        self.assertEqual(len(self.page_urls), 6)
+        self.assertEqual(checks["kan-7"]["page"]["error"], plan.SHAPE_STOPPED)
+        self.assertNotIn("page", checks["kan-8"])
+
+    def run_round(self, stored, now, shops, budget, page_of):
+        """plan.main を 1 回流す。時計は now から進み、budget 回（None なら無制限）の通信で締め切りになる。
+        merge.apply_checks で stored に積み、取った店ページの店番号を返す（締め切りが続くときの順番を見るため）"""
+        targets = [dict(TARGET, id=f"kan-{n}", url=f"https://karaokekan.net/shop2price/image/{n}/0") for n in range(1, shops + 1)]
+        fetched, gets = [], []
+        data = jpeg()
+
+        class Fetcher:
+            bytes = 0
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get(self, url, **kwargs):
+                if budget is not None and len(gets) >= budget:
+                    raise net.OutOfTime("late")
+                gets.append(url)
+                if "/shop/detail/" in url:
+                    fetched.append(url.rsplit("/", 1)[1])
+                    return page_of(fetched[-1])
+                return response(data)
+
+        clock = iter(range(now, now + 100000))
+        with mock.patch.object(plan, "maneki_targets", return_value=[]),                 mock.patch.object(plan, "kan_targets", return_value=targets),                 mock.patch.object(plan, "load_stored", return_value=json.loads(json.dumps(stored))),                 mock.patch.object(plan.net, "Fetcher", Fetcher),                 mock.patch.object(plan.time, "time", side_effect=lambda: next(clock)),                 mock.patch.object(sys, "argv", ["plan.py", str(self.work)]):
+            with contextlib.redirect_stdout(io.StringIO()):
+                plan.main()
+        merge.apply_checks(stored, merge.load_checks(self.work / "kan_checks.json"))
+        return fetched
+
+    def test_a_shop_that_could_not_be_read_comes_round_again_when_every_run_ends_at_the_deadline(self):
+        day, t0, key = 86400, 1_900_000_000, hashlib.sha256(jpeg()).hexdigest()
+        stored = {f"kan-{n}": {"chain": "カラオケ館", "key": key, "latest_key": key, "verified_at": t0 - 3 * day} for n in range(1, 9)}
+        # 1 回目: サイトの一時的な異常（200 で返るメンテナンスのページ）で、全店のページが読めない
+        self.run_round(stored, t0, 8, None, lambda number: response(b"<html><body>maintenance</body></html>"))
+        self.assertTrue(all("error" in shop["page"] for shop in stored.values()))
+        # 以後は、サイトは直り、毎回 3 店分（6 回）の通信で締め切りになる。3 回で、8 店が全部取り直される
+        order = []
+        for run in (1, 2, 3):
+            order += self.run_round(stored, t0 + run * 3 * day, 8, 6, shop_page)
+        self.assertEqual(len(order), 9)  # 3 回 × 3 店。8 店が全部入る
+        self.assertEqual(set(order), {str(n) for n in range(1, 9)})
+        self.assertTrue(all("tabs" in shop["page"] for shop in stored.values()), {key: shop["page"] for key, shop in stored.items()})
+
+    def test_shops_whose_tab_1_is_another_image_do_not_take_the_front_of_the_order_every_run(self):
+        # 別の画像の店（kan-1・2）は画像を確かめないので、画像を確かめた時刻は進まない。それを見ると毎回先頭になり、後ろの店が届かなくなる
+        day, t0, key = 86400, 1_900_000_000, hashlib.sha256(jpeg()).hexdigest()
+        stored = {}
+        for n in range(1, 7):
+            stored[f"kan-{n}"] = {"chain": "カラオケ館", "key": key, "latest_key": key, "verified_at": t0 - (30 if n <= 2 else 3) * day,
+                                  "page": {"checked_at": t0 - 3 * day, "tabs": [1, 4, 7] if n <= 2 else [0, 3, 6]}}
+        page_of = lambda number: shop_page(number, (1, 4, 7) if int(number) <= 2 else (0, 3, 6))  # noqa: E731
+        for run in range(3):  # 別の画像の店は 1 回、ほかの店は 2 回の通信。毎回 4 回で締め切り
+            self.run_round(stored, t0 + run * 3 * day, 6, 4, page_of)
+        self.assertTrue(all(stored[f"kan-{n}"]["page"]["checked_at"] >= t0 for n in range(3, 7)),
+                        {key: shop["page"]["checked_at"] - t0 for key, shop in stored.items()})
+
+    def test_the_shops_with_the_read_image_are_counted_like_the_delivery_condition(self):
+        # 保存してあるページの記録で数える店（この回は通信の失敗で読めなかった）: 14 日を過ぎた・タブが 3 つでない・error は数えない
+        now = int(time.time())
+        stored = {"kan-1": {"page": {"checked_at": now - 20 * 86400, "tabs": [0, 3, 6]}},      # 14 日を過ぎた
+                  "kan-2": {"page": {"checked_at": now - 5 * 86400, "tabs": [0, 3, 6, 9]}},   # タブが 3 つでない
+                  "kan-3": {"page": {"checked_at": now - 5 * 86400, "tabs": [0, 3, 6]}},      # 数える
+                  "kan-5": {"page": {"checked_at": now - 5 * 86400, "error": "x"}}}           # 読めなかった
+        page = lambda number: shop_page(number) if number == "4" else requests.ReadTimeout("slow")  # noqa: E731
+        self.run_main([response(jpeg())] * 5, stored=stored, page=page, shops=5)
+        self.assertIn("2 kan shops with the read image in tab 1", self.output.splitlines()[-1])  # kan-3 とこの回に読めた kan-4
+
+    def test_the_error_text_is_cut_by_check_page_itself(self):
+        pages = {}
+        with mock.patch.object(plan, "read_kan_page", side_effect=plan.PageShape("あ" * 500)):
+            self.assertFalse(plan.check_page(FakeFetcher(shop_page(9)), "kan-9", pages))
+        self.assertEqual(len(pages["kan-9"]["error"]), plan.PAGE_ERROR_LIMIT)
+        self.assertTrue(merge.valid_page(pages["kan-9"]))  # merge が捨てない
 
     def test_the_stopped_shops_are_not_delivered_by_the_converter(self):
         """形の失敗で書いた error の記録（と、通信の失敗で書かなかった店の前回の成功の記録）を、変換がどう扱うか（node の ocr.js）"""
         now = int(time.time())
-        _, checks = self.run_main([response(jpeg())] * 8, page=lambda number: shop_page(number, panes=[]))
+        _, checks = self.run_main([response(jpeg())] * 8, stored={f"kan-{n}": self.success() for n in range(1, 9)},
+                                  page=lambda number: shop_page(number, panes=[]))
         problems = {}
         for key, check in checks.items():
             script = ("import {kanPageProblem} from '" + (ROOT / "scripts" / "web" / "ocr.js").as_uri() + "';"
@@ -395,15 +532,19 @@ class PlanTests(unittest.TestCase):
         stored = {"kan-1": record(now - 20 * day, now - 20 * day, error=True),  # ページを読めなかった店は後ろ
                   "kan-3": record(now - 10 * day, now - 5 * day),              # 画像の確かめがいちばん古い
                   "kan-4": record(now - 4 * day, now - 3 * day)}
-        # kan-2・kan-5 は記録が無い（先頭。同じ鍵の店は chains.json の順）
+        # kan-2・kan-5 は記録が無い（先頭。同じ鍵の店は chains.json の順）。ページを読めなかった kan-1 も、確かめた時刻が古ければ先に回る
         self.run_main([response(jpeg())] * 5, stored=stored, shops=5)
-        self.assertEqual([url.rsplit("/", 1)[1] for url in self.page_urls], ["2", "5", "3", "4", "1"])
-        self.assertEqual([url.rsplit("/", 2)[1] for url in self.image_urls], ["2", "5", "3", "4", "1"])
-        self.assertEqual(plan.kan_order(None), (0, 0))
-        self.assertEqual(plan.kan_order({"verified_at": 50, "page": {"checked_at": 70, "tabs": [0, 3, 6]}}), (0, 50))
-        self.assertEqual(plan.kan_order({"verified_at": 90, "page": {"checked_at": 70, "tabs": [0, 3, 6]}}), (0, 70))
-        self.assertEqual(plan.kan_order({"verified_at": 90, "page": {"checked_at": 70, "error": "x"}}), (1, 70))
-        self.assertEqual(plan.kan_order({"verified_at": True, "page": "x"}), (0, 0))
+        self.assertEqual([url.rsplit("/", 1)[1] for url in self.page_urls], ["2", "5", "1", "3", "4"])
+        self.assertEqual([url.rsplit("/", 2)[1] for url in self.image_urls], ["2", "5", "1", "3", "4"])
+        self.assertEqual(plan.kan_order(None), 0)
+        self.assertEqual(plan.kan_order({"verified_at": 50, "page": {"checked_at": 70, "tabs": [0, 3, 6]}}), 50)
+        self.assertEqual(plan.kan_order({"verified_at": 90, "page": {"checked_at": 70, "tabs": [0, 3, 6]}}), 70)
+        # ページが読めなかった店も、同じ鍵（後ろに固めない）
+        self.assertEqual(plan.kan_order({"verified_at": 90, "page": {"checked_at": 70, "error": "x"}}), 70)
+        self.assertEqual(plan.kan_order({"verified_at": True, "page": "x"}), 0)
+        # タブ 1 が番号 0 でない店は、画像を確かめないので、画像を確かめた時刻を見ない
+        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [1, 4, 7]}}), 70)
+        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [0, 4, 7]}}), 10)
 
     def test_after_a_deadline_the_next_run_starts_with_the_shops_that_were_not_reached(self):
         answers = [response(jpeg()), response(jpeg()), net.OutOfTime("late")]
@@ -532,6 +673,41 @@ class PageReadTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(plan.PageShape):
                 self.read(page_html(9, panes=[self.GOOD[0].replace("https://karaokekan.net/shop2price/image/9/1", url), self.GOOD[1], self.GOOD[2]]))
 
+    def test_headings_of_all_tabs_and_the_text_around_the_tabs_are_checked(self):
+        # 実物 3 店の形（見出しは 30分料金・フリータイム料金・店舗限定、区画は「料金表」と見出しとタブだけ）は読める
+        self.assertEqual(self.read(page_html(9, (1, 4, 7), trail="\n  ", trail2="\n  ", head_extra="\n  ")), [1, 4, 7])
+        # タブが 3 つでないときは、タブ 1 の見出しだけを見る（ほかの見出しは自由）。区画の文字は、その見出しを足したものと一致する
+        self.assertEqual(self.read(page_html(9, (1, 4), labels={2: "年末年始料金"})), [1, 4])
+        self.assertEqual(self.read(page_html(9, (1, 4, 7, 8), labels={3: "A", 4: "B"})), [1, 4, 7, 8])
+        sentence = "<p>12/4〜1/3 の料金は店舗へお問い合わせください</p>"
+        cases = {
+            "2 つめの見出しが年末年始料金": page_html(9, labels={2: "年末年始料金"}),
+            "3 つめの見出しが違う": page_html(9, labels={3: "期間限定"}),
+            "見出しの順番が違う": page_html(9, labels={2: "店舗限定", 3: "フリータイム料金"}),
+            "3 つめの見出しが空": page_html(9, labels={3: ""}),
+            "区画の見出しが違う": page_html(9, heading="料金表（12/4〜1/3 は店舗へお問い合わせください）"),
+            "区画の見出しが無い": page_html(9, heading=""),
+            "区画の見出しの後ろに文": page_html(9, head_extra=sentence),
+            "区画の中でタブの前に文": page_html(9, mid=sentence),
+            "区画の中でタブの前に画像": page_html(9, mid='<img src="/img/notice.png">'),
+            "最後のタブの後ろ（入れ物の中）に文": page_html(9, trail=sentence),
+            "最後のタブの後ろ（区画の中）に文": page_html(9, trail2=sentence),
+            "最後のタブの後ろに画像": page_html(9, trail='<img src="/img/notice.png">'),
+            "区画の class が無い": page_html(9, section="shop-card-item-block"),
+            "区画の class が別の語": page_html(9, section="shop-card-item-block shop-card-tab-container-x"),
+            "タブが 4 つで 4 つめの見出しが無い": page_html(9, panes=[pane(n, 9, n) for n in range(1, 5)]).replace(
+                '<li class="nav-item" role="presentation"><button class="nav-link" id="tabPrice4" data-bs-toggle="tab" '
+                'data-bs-target="#tabPriceCont4" type="button" role="tab" aria-controls="tabPriceCont4" aria-selected="true">タブ4</button></li>', ""),
+            "見出しのボタンが 1 つ多い（タブ 3 つ）": page_html(9).replace(
+                "</ul>", '<li><button data-bs-target="#tabPriceCont2">フリータイム料金</button></li></ul>'),
+            "最後の入れ物が閉じない（ページが途中で切れた）": page_html(9)[:page_html(9).index('image/9/3"')],
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(plan.PageShape):
+                self.read(text)
+        # 区画の外のキャンペーンなどの文字は見ない（実物の店にある）
+        self.assertEqual(self.read(page_html(9, (1, 4, 7), extra="<p>12/4〜1/3 の料金は店舗へ</p>")), [1, 4, 7])
+
     def test_things_hidden_in_comments_scripts_and_noscript_are_not_read(self):
         # 本物の画像の前の古い部品（コメントの中）は、無いものとして読む
         old = "<!-- " + "".join(pane(n, 9, 0) for n in (1, 2, 3)) + " -->"
@@ -561,12 +737,26 @@ class PageReadTests(unittest.TestCase):
             "背景の画像（style）": pane1.replace('<div class="mt-3">', '<div style="background-image:url(/x.png)" class="mt-3">'),
             "style の空白": pane1.replace('<div class="mt-3">', '<div style ="color:red" class="mt-3">'),
             "data-src": pane1.replace('<img ', '<img data-src="/x.png" '),
+            "input type=image": pane1.replace('<div class="mt-3">', '<input type="image" src="/notice.png"><div class="mt-3">'),
+            "input": pane1.replace('<div class="mt-3">', '<INPUT value="x"><div class="mt-3">'),
+            "d-none（画像を隠す）": pane1.replace('<img ', '<img class="d-none" '),
+            "d-none（ほかの class と並べる）": pane1.replace('<img ', "<img class='w-100 d-none' "),
+            "d-md-none": pane1.replace('<img ', '<img class="d-md-none" '),
+            "hidden 属性": pane1.replace('<img ', '<img hidden '),
+            "hidden 属性（div）": pane1.replace('<div class="mt-3">', '<div hidden class="mt-3">'),
+            "invisible": pane1.replace('<img ', '<img class="invisible" '),
+            "visually-hidden": pane1.replace('<img ', '<img class="visually-hidden" '),
+            "collapse": pane1.replace('<div class="mt-3">', '<div class="collapse mt-3">'),
+            "入れ物そのものに hidden": pane1.replace(' role="tabpanel"', ' hidden role="tabpanel"'),
+            "入れ物そのものに d-none": pane1.replace('class="tab-pane fade"', 'class="tab-pane fade d-none"'),
         }.items():
             with self.subTest(name), self.assertRaises(plan.PageShape):
                 self.read(page_html(9, panes=[bad, self.GOOD[1], self.GOOD[2]]))
-        # ほかのタブの背景の画像などは、タブ 1 の読み取りに関わらない
-        other = self.GOOD[1].replace('<div class="mt-3">', '<div style="background-image:url(/x.png)" class="mt-3">')
+        # ほかのタブの背景の画像・隠す class などは、タブ 1 の読み取りに関わらない。語の一部（aria-hidden・my-d-none）も禁止ではない
+        other = self.GOOD[1].replace('<div class="mt-3">', '<div style="background-image:url(/x.png)" class="mt-3 d-none">')
         self.assertEqual(self.read(page_html(9, panes=[self.GOOD[0], other, self.GOOD[2]])), [1, 4, 7])
+        near = self.GOOD[0].replace('<img ', '<img aria-hidden="true" class="img-fluid my-d-none" ')
+        self.assertEqual(self.read(page_html(9, panes=[near, self.GOOD[1], self.GOOD[2]])), [1, 4, 7])
 
     def test_text_in_the_first_tab_is_not_read_so_that_a_notice_by_text_is_not_missed(self):
         for text in ("12/4〜1/3 の料金は店舗へお問い合わせください", "<b>休止</b>", "&#x4E2D;", "×", "<p>料</p><p>金</p>"):
