@@ -9,7 +9,8 @@
 - 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx、429 など）だけは前回の記録を残す。
   確認日時が進まないので、続けば publish.py が 14 日で配らなくなる。
 - 公式サイトに止められたとき（429・503、または別々の店のページで 403 が 3 店続いたとき。1 店だけの 403 は店ごとの失敗で、あいだに
-  ページの応答が 1 回でも取れれば数え直す）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は JOYJOY を取りに行かない
+  ページの応答（403・429・503・5xx 以外）が 1 回でも取れれば数え直す。前から失敗している店の 403 は、その回にページの応答が 1 回でも
+  取れた後は数えも数え直しもしない。1 回の実行で 403 が 10 回に達したら、止めの記録は書かずに残りを取らない）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は JOYJOY を取りに行かない
   （site_stop.py。記録は source/joyjoy_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。待ちが明けた後も、
   最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 - ページは取れたのに料金表がない・読めない・知らない文がある・開店前の店、別のページや別のホストへ転送された店は、
@@ -531,11 +532,15 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
     # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。記録の URL が店の一覧と違う店は毎回取る。
     # 検査で外された店も、隔離された記録の確認日時で間隔を決める（毎日は取らない）。止められてから日の浅いあいだ
     # （site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
+    # 前から失敗している店は、取る順の後ろに回し、その回にページが 1 回取れた後の 403 は数えない（1 店・数店だけがずっと 403 でも
+    # チェーン全体を止めない）。数える前に読む（due が今回の店を tried に書くため）
+    failing = crawl_plan.failing("source/joyjoy_prices.json")
     limit = site_stop.quota(site, now, len(joyjoy))
     due = crawl_plan.due(list(joyjoy), last_record, "source/joyjoy_prices.json", now,
                          force=lambda key: last_record(key) is not None
                          and last_record(key).get("page") != joyjoy[key].get("url"),
                          **({} if limit is None else {"limit": limit}))
+    due = crawl_plan.put_failing_last(due, failing)
     # 通信の失敗は crawl_plan.py が 1、2、4、7 日あけて取り直すので、その場での読み直しは 1 回まで
     fetcher = fetcher or net.Fetcher(USER_AGENT, label="JOYJOY", attempts=ATTEMPTS)
 
@@ -545,8 +550,10 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
     failed = fetched = dropped = in_a_row = 0
     stopped = ""
     blocked = False  # 今回、公式サイトに止められた
-    forbidden = site_stop.Streak()
+    forbidden = site_stop.Streak(failing=failing)
+    reached = 0  # 取りに行った店の数（打ち切った回に取らなかった店は、失敗に数えない。crawl_plan.release）
     for index, key in enumerate(due):
+        reached = index + 1
         url = joyjoy[key].get("url", "")
         if not url.startswith(f"https://{ALLOWED_HOST}/store/view/"):
             log(f"  取得失敗 {key} (店舗URLがJOYJOY公式ドメインではありません)")
@@ -557,6 +564,7 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
         try:
             record = fetch_shop(fetcher, url, int(time.time()), forbidden)
         except net.OutOfTime:
+            reached = index
             stopped = f"締め切りを過ぎたので残り {len(due) - index} 店は取りません"
             break
         except Throttled as error:
@@ -575,6 +583,10 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
                 stopped = f"別々の店で 403 が {forbidden.count} 店続いたので、公式サイトに止められたとみなし、残り {len(due) - index - 1} 店は取りません"
                 site = site_stop.after_stop(site, str(error), now)
                 blocked = True
+                break
+            if forbidden.exceeded:
+                log(f"::warning::JOYJOY: この回の 403 が {forbidden.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
+                stopped = f"403 が {forbidden.total} 回に達したので、残り {len(due) - index - 1} 店は取りません"
                 break
             if in_a_row >= FAILURES_IN_A_ROW:
                 stopped = f"通信の失敗が {in_a_row} 店続いたので、残り {len(due) - index - 1} 店は取りません"
@@ -598,6 +610,7 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
         if fetched % SAVE_EVERY == 0:
             save(keep(), previous_updated_at, site)
 
+    crawl_plan.release("source/joyjoy_prices.json", due[reached:])
     if stopped:
         log(f"  {stopped}")
         if blocked:

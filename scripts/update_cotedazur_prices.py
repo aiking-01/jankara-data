@@ -12,10 +12,12 @@
   それでもだめなとき、5xx、途中で切れた JSON は通信の失敗として前回の記録を残す
   （確かめた日時は進まないので、14 日で publish.py が配らなくなる）。通信の失敗が 5 店続いたら残りは取らない。
 - 料金JSONがない（404）、または取れたのに読めないときは、前回の金額を残さず「料金なし」の記録にする。
-- 403 / 429 / 503 は公式サイトの制限とみなして、残りの店は取らず、そのあと 2 日（続けば 7 日・30 日）はコート・ダジュールを
-  取りに行かない（site_stop.py。記録は source/cotedazur_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。
-  待ちが明けた後も、最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分。料金表が変わったときの
-  「通常料金の店の取り直し」も含めて）まで。
+- 429 / 503、または 403 が別々の 3 店続いたとき（前から失敗している店の 403 は、その回に料金 JSON が 1 回でも取れた後は数えない）は
+  公式サイトの制限とみなして、残りの店は取らず、そのあと 2 日（続けば 7 日・30 日）はコート・ダジュールを取りに行かない
+  （site_stop.py。記録は source/cotedazur_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。1 店だけの 403 は、
+  その店の失敗（前回の記録を残す）。1 回の実行で 403 が 10 回に達したら、残りは取らない。
+  待ちが明けた後も、最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。ただし料金表が
+  変わったときの「通常料金の店の取り直し」は、この絞りの外（前の通常料金を配り続けない。料金の正確さを優先する）。
 - 締め切り（CRAWL_DEADLINE）を過ぎたら、残りの店は取らずに、取れた分を保存して終わる。
 """
 from __future__ import annotations
@@ -53,6 +55,10 @@ class Throttled(Exception):
     def __init__(self, message: str = "", status: str = ""):
         super().__init__(message)
         self.status = status or message.split(" (")[0]
+
+
+class Forbidden(Exception):
+    """店の料金 JSON が 403。その店の失敗にするか、別々の店で続いたとき止められたとみなす（site_stop.Streak）。"""
 
 
 def load_shops() -> dict[str, dict]:
@@ -178,6 +184,8 @@ def fetch_one(fetcher: net.Fetcher, shop_id: str, shop: dict, previous: dict | N
     time.sleep(DELAY)
     response = fetcher.get(url, headers=headers)
     status = response.status_code
+    if status == 403:
+        raise Forbidden("HTTP 403")
     if status in THROTTLED_CODES:
         raise Throttled(f"HTTP {status}", f"HTTP {status}")
     if status >= 500:
@@ -229,23 +237,30 @@ def update(log=print) -> bool:
     # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても
     # 1 回に取る店（料金表が変わったときの取り直しも含む）は普段の割り当てまで
     limit = site_stop.quota(site, now, len(shops))
-    queue = crawl_plan.due(list(shops), previous.get, SOURCE, now, limit=limit)
+    # 前から失敗している店は、取る順の後ろに回し、その回に料金 JSON が 1 回取れた後の 403 は数えない（1 店・数店だけがずっと 403 でも
+    # チェーン全体を止めない）。数える前に読む（due が今回の店を tried に書くため）
+    forbidden = site_stop.Streak(failing=crawl_plan.failing(SOURCE))
+    queue = crawl_plan.due(list(shops), previous.get, SOURCE, now, limit=limit, failing_last=True)
     fetcher = net.Fetcher(USER_AGENT, label="コート・ダジュール")
     verified = unsupported = failures = streak = 0
     stopped = ""
     blocked = False  # 今回、公式サイトに止められた
     rechecked = False
     index = 0
+    reached = 0  # 取りに行った店の数（打ち切った回に取らなかった店は、失敗に数えない。crawl_plan.release）
     while index < len(queue):
         shop_id = queue[index]
+        reached = index
         if streak >= MAX_STREAK:
             stopped = f"通信の失敗が {streak} 店続いたので、残りの {len(queue) - index} 店は今回は取りません"
             failures += len(queue) - index
             break
         old = previous.get(shop_id)
+        reached = index + 1
         try:
             record = fetch_one(fetcher, shop_id, shops[shop_id], old)
         except net.OutOfTime:
+            reached = index
             stopped = f"締め切りを過ぎたので、残りの {len(queue) - index} 店は今回は取りません"
             break
         except Throttled as error:
@@ -254,6 +269,22 @@ def update(log=print) -> bool:
             blocked = True
             failures += len(queue) - index
             break
+        except Forbidden as error:
+            failures += 1
+            index += 1
+            log(f"  403 のため前回の記録を残します {shop_id} ({error})")
+            if forbidden.forbidden(shop_id):
+                stopped = f"別々の店が続けて 403 なので停止。残りの {len(queue) - index} 店は今回は取りません"
+                site = site_stop.after_stop(site, "HTTP 403", now)
+                blocked = True
+                failures += len(queue) - index
+                break
+            if forbidden.exceeded:
+                log(f"::warning::コート・ダジュール: この回の 403 が {forbidden.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
+                stopped = f"403 が {forbidden.total} 回に達したので、残りの {len(queue) - index} 店は今回は取りません"
+                failures += len(queue) - index
+                break
+            continue
         except requests.RequestException as error:
             failures += 1
             streak += 1
@@ -261,6 +292,7 @@ def update(log=print) -> bool:
             log(f"  取得失敗、前回の記録を残します {shop_id} ({type(error).__name__}: {error})")
             continue
         streak = 0
+        forbidden.ok()
         index += 1
         current[shop_id] = record
         if record.get("no_price"):
@@ -274,11 +306,12 @@ def update(log=print) -> bool:
             # 失敗が続いて間をあけている店は crawl_plan.py が外す
             rechecked = True
             rest = [key for key in shops if key not in queue and deliverable(current.get(key))]
-            more = crawl_plan.due(rest, previous.get, SOURCE, now, force=lambda key: True,
-                                  limit=None if limit is None else max(0, limit - len(queue))) if rest else []
+            # 止められた後の数の絞り（limit）の外。前の通常料金を配り続けない（料金の正確さを優先する）
+            more = crawl_plan.due(rest, previous.get, SOURCE, now, force=lambda key: True) if rest else []
             if more:
                 log(f"  {shop_id} の料金表が変わったので、通常料金の {len(more)} 店も今回確かめます")
                 queue = queue + [key for key in more if key not in queue]
+    crawl_plan.release(SOURCE, queue[reached:])
     if stopped:
         log(f"  {stopped}")
         if blocked:

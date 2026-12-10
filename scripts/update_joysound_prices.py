@@ -15,7 +15,8 @@
 通信の失敗（タイムアウト、接続エラー、5xx、429、公式の店舗ページではない応答）のときだけ前回の記録を残す。
 seen.json の日時が進まないので、14 日確かめられなければ publish.py が配らなくなる。
 公式サイトに止められたとき（429・503、または別々の店のページで 403 が 3 店続いたとき。1 店だけの 403 は店ごとの失敗で、あいだに
-ページの応答が 1 回でも取れれば数え直す）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は JOYSOUND を取りに行かない
+ページの応答（403・429・503・5xx 以外）が 1 回でも取れれば数え直す。前から失敗している店の 403 は、その回にページの応答が 1 回でも
+取れた後は数えも数え直しもしない。1 回の実行で 403 が 10 回に達したら、止めの記録は書かずに残りを取らない）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は JOYSOUND を取りに行かない
 （site_stop.py。記録は source/joysound_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。待ちが明けた後も、
 最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 """
@@ -481,16 +482,20 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
     selected = {key: previous[key] for key in listed if key in previous}
     # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。旧形式・URL の変更・期間告知の終わった店は毎回取る。
     # 止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
+    # 前から失敗している店は、取る順の後ろに回し、その回にページが 1 回取れた後の 403 は数えない（1 店・数店だけがずっと 403 でも
+    # チェーン全体を止めない）。数える前に読む（due が今回の店を tried に書くため）
+    forbidden = site_stop.Streak(failing=crawl_plan.failing("source/joysound_prices.json"))
     due = crawl_plan.due(list(listed), selected.get, "source/joysound_prices.json", now,
                          force=lambda key: needs_refresh(selected.get(key), listed[key], now),
-                         limit=site_stop.quota(site, now, len(listed)))
+                         limit=site_stop.quota(site, now, len(listed)), failing_last=True)
     fetcher = fetcher or net.Fetcher(USER_AGENT, label="JOYSOUND")
     failures, streak = [], 0
-    forbidden = site_stop.Streak()
+    reached = 0  # 取りに行った店の数（打ち切った回に取らなかった店は、失敗に数えない。crawl_plan.release）
     try:
         for index, key in enumerate(due):
             if index:
                 time.sleep(DELAY)
+            reached = index + 1
             try:
                 html = fetch_html(fetcher, listed[key], forbidden)
                 selected[key] = parse_page(html, listed[key], now)
@@ -511,6 +516,9 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
                     log(f"JOYSOUND: {site_stop.describe(site)}")
                     break
                 log(f"JOYSOUND {key}: 店のページが 403 でした。前回の記録を残します（{forbidden.count} 店続いています）")
+                if forbidden.exceeded:
+                    log(f"::warning::JOYSOUND: この回の 403 が {forbidden.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
+                    break
                 if streak >= STOP_AFTER:
                     log(f"JOYSOUND: {STOP_AFTER} 店続けて取得に失敗したので、残りの店は今回は取りません")
                     break
@@ -529,7 +537,9 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
                 streak = 0
                 log(f"JOYSOUND {key}: 料金表を読めないので料金なしにします ({type(exc).__name__}: {exc})")
     except net.OutOfTime:
+        reached = max(reached - 1, 0)
         log("JOYSOUND: 締め切りを過ぎたので、残りの店は取らずに取れた分を保存します")
+    crawl_plan.release("source/joysound_prices.json", due[reached:])
 
     # 旧形式の記録（期間告知や問い合わせを確かめていない表）は、取り直せなくても料金として残さない
     for key, record in list(selected.items()):

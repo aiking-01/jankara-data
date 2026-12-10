@@ -39,19 +39,6 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.parse_jankara(2, "<html><title>Maintenance</title></html>")
 
-    def test_big_echo_30_min_only(self):
-        markup = """<dl><dt>営業時間</dt><dd>10:00-翌5:00</dd></dl>
-          <div id="price"><h3>通常料金</h3><h4>30分料金</h4>
-          <table><tr><th>区分</th><th>会員</th></tr>
-          <tr><td>月〜金</td><td>180円</td></tr></table>
-          <h4>フリータイム</h4><table>
-          <tr><th>区分</th><th>会員</th></tr>
-          <tr><td>月〜金</td><td>900円</td></tr></table></div>"""
-        parsed = module.parse_be_price(markup)
-        self.assertEqual(len(parsed["sections"]), 1)
-        self.assertEqual(parsed["sections"][0]["rows"][0][1], "180円")
-        self.assertIn("10:00", parsed["hours"])
-
     def test_address_and_big_echo_name_are_normalized(self):
         shop = module.shop_data("x", "x-1", "店", "〒100-0001 東京都千代田区１−２ センタービル", 35, 139, "https://example.test/")
         self.assertEqual("東京都千代田区1-2センタービル", shop["address"])
@@ -73,13 +60,6 @@ class ParsingTests(unittest.TestCase):
             module.shop_data("ビッグエコー", "be-1", "店", "大阪府大阪市", 34.7, 135.5, "https://shop.big-echo.jp/map/1")["prefecture"],
             "大阪府",
         )
-
-    def test_big_echo_url_host_block(self):
-        class Fake:
-            pass
-        with self.assertRaises(ValueError):
-            module.be_page_url(Fake(), "be-1", {"page": "https://malicious.example/"}, 0.5)
-
 
     def test_parallel_jankara_preserves_shop_order_and_stopping_rule(self):
         import tempfile
@@ -374,98 +354,6 @@ class ParsingTests(unittest.TestCase):
             module.request.side_effect = [Page(200, '<a href="/shops/detail/1">'), Page(404)]
             module.utahiroba_shops(object(), [], 4)
             module.RequestPacer.assert_called_once_with(4)
-
-
-
-BE_PAGE = """<dl><dt>営業時間</dt><dd>10:00-翌5:00</dd></dl>
-  <div id="price"><h3>通常料金</h3><h4>30分料金</h4>
-  <table><tr><th>区分</th><th>会員</th></tr>
-  <tr><td>月〜金</td><td>{price}</td></tr></table></div>"""
-
-
-class FakeResponse:
-    # requests.Response のうち使う所だけ。history は転送の途中の応答（最初の要求の URL から順に）
-    def __init__(self, url, text="", history=(), payload=None):
-        self.url, self.text, self.history, self.payload = url, text, list(history), payload
-        self.status_code = 200
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self.payload
-
-
-class BigEchoHttpsTests(unittest.TestCase):
-    """転送のどの段かが https でなければ、その取得は失敗として扱い、中身を使わない（平文の区間で書き換えられうる）"""
-
-    def run_update(self, responses):
-        import json
-        import tempfile
-        old = {key: {"hours": "", "page": f"https://big-echo.jp/?p={key[3:]}", "checked_at": 100,
-                     "sections": [{"heading": "通常料金", "time": "", "title": "30分料金", "note": "",
-                                   "header": ["区分", "会員"], "rows": [["月〜金", "100円"]]}]}
-               for key in responses}
-        calls = []
-
-        def fake_request(session, url, *, redirect=True):
-            key = "be-" + url.rsplit("=", 1)[1]
-            calls.append(key)
-            return responses[key](url)
-
-        with tempfile.TemporaryDirectory() as folder:
-            data = Path(folder)
-            (data / "chains.json").write_text(json.dumps(
-                {"shops": [{"id": key, "chain": "ビッグエコー"} for key in responses]}), encoding="utf-8")
-            (data / "chain_prices.json").write_text(json.dumps({"updated_at": 50, "shops": old}), encoding="utf-8")
-            with mock.patch.object(module, "DATA", data), mock.patch.object(module, "request", side_effect=fake_request), \
-                    mock.patch.object(module.time, "sleep"):
-                ok = module.update_be_prices(delay=0.125)
-            saved = json.loads((data / "chain_prices.json").read_text(encoding="utf-8"))
-        return ok, saved, calls
-
-    def test_https_redirects_are_used(self):
-        page = BE_PAGE.format(price="180円")
-        ok, saved, _ = self.run_update({"be-1": lambda url: FakeResponse(
-            "https://big-echo.jp/shop_info/a", page, [FakeResponse(url)])})
-        self.assertTrue(ok)
-        shop = saved["shops"]["be-1"]
-        self.assertEqual(shop["sections"][0]["rows"][0][1], "180円")
-        self.assertEqual(shop["page"], "https://big-echo.jp/shop_info/a")
-        self.assertGreater(shop["checked_at"], 100)
-
-    def test_any_plain_http_hop_discards_the_page(self):
-        page = BE_PAGE.format(price="1円")
-        good = BE_PAGE.format(price="180円")
-        ok, saved, calls = self.run_update({
-            # 最後が http（以前は https に書き換えて使っていた）
-            "be-1": lambda url: FakeResponse("http://big-echo.jp/shop_info/a", page, [FakeResponse(url)]),
-            # 途中だけ http で、最後は https に戻る
-            "be-2": lambda url: FakeResponse("https://big-echo.jp/shop_info/b", page,
-                                             [FakeResponse(url), FakeResponse("http://big-echo.jp/shop_info/b")]),
-            "be-3": lambda url: FakeResponse("https://big-echo.jp/shop_info/c", good, [FakeResponse(url)]),
-        })
-        self.assertFalse(ok)
-        self.assertEqual(saved["updated_at"], 50)
-        for key in ("be-1", "be-2"):
-            shop = saved["shops"][key]
-            self.assertEqual(shop["sections"][0]["rows"][0][1], "100円", key)
-            self.assertEqual(shop["checked_at"], 100, key)
-            self.assertEqual(shop["page"], f"https://big-echo.jp/?p={key[3:]}", key)
-            # 毎回同じ転送になるので、やり直して要求を増やさない
-            self.assertEqual(calls.count(key), 1, key)
-        self.assertEqual(saved["shops"]["be-3"]["sections"][0]["rows"][0][1], "180円")
-
-    def test_shop_api_over_plain_http_is_rejected(self):
-        api = module.BIGECHO_API + "/0001"
-        responses = [FakeResponse("http://shop.big-echo.jp/api/point/0001", history=[FakeResponse(api)],
-                                  payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"})]
-        with mock.patch.object(module, "request", side_effect=responses), mock.patch.object(module.time, "sleep"):
-            with self.assertRaises(module.InsecureRedirect):
-                module.be_page_url(object(), "be-0001", None, 0.125)
-        ok = [FakeResponse(api, payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"})]
-        with mock.patch.object(module, "request", side_effect=ok), mock.patch.object(module.time, "sleep"):
-            self.assertEqual(module.be_page_url(object(), "be-0001", None, 0.125), "https://big-echo.jp/?p=1")
 
 
 if __name__ == "__main__":

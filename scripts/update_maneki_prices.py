@@ -17,10 +17,12 @@ robots.txt は PDF の置き場所 /wp-content/uploads/ を巡回の対象外と
 古い順に PDF を取り直して埋める（全店を一度に取り直さない）。パターンごと料金の表のページを料金表として残していない記録
 （料金表の判定を広げる前に取り出したもの。2026-12-02 の元データで 22 店）も同じ割り当てで取り直す（PDF の置き場所は今までと同じ）。
 
-公式サイトに止められたとき（店のページが 403・429・503、PDF の置き場所が 429・503。PDF の置き場所の 403 は「PDF がない」で、
+公式サイトに止められたとき（店のページが 429・503、PDF の置き場所が 429・503、店のページの 403 が別々の 3 店続いたとき。
+前から失敗している店の 403 は、その回に店のページが 1 回でも取れた後は数えない。PDF の置き場所の 403 は「PDF がない」で、
 止められたに数えない）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）はまねきねこを取りに行かない（site_stop.py。
-記録は source/maneki_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。待ちが明けた後も、最後に止められてから
-60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
+記録は source/maneki_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。1 店だけの 403 は、その店の失敗（前回の
+記録を残す）。1 回の実行で 403 が 10 回に達したら、残りは取らない。待ちが明けた後も、最後に止められてから 60 日のあいだは、
+1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 
 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx）の店は前回の記録を残す（確かめた日時は進まないので、
 14 日たてば publish.py が配らなくなる）。ただし、店のページが変わった（PDF の URL か更新日時が変わった）と分かった後に
@@ -120,6 +122,10 @@ class Throttled(Exception):
     pass
 
 
+class Forbidden(Exception):
+    """店のページが 403。その店の失敗にするか、別々の店で続いたとき止められたとみなす（site_stop.Streak）。"""
+
+
 class PdfUnfetched(Exception):
     """店のページが変わったと分かった後に、PDF を通信の失敗で取れなかった。
 
@@ -151,6 +157,8 @@ class PageFetcher(net.Fetcher):
             session = self.session()
             try:
                 with session.get(url, timeout=self.timeout, stream=True) as response:
+                    if response.status_code == 403:
+                        raise Forbidden("HTTP 403")
                     if response.status_code in THROTTLED_CODES:
                         raise Throttled(f"HTTP {response.status_code}")
                     if response.status_code in GONE:
@@ -611,21 +619,37 @@ def update(log=print) -> bool:
     refresh = backfill(pages, shops, seen.load())
     # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。古い版の記録の取り直しは割り当ての中で先に取る。
     # 止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
+    # 前から失敗している店は、取る順の後ろに回し、その回に店のページが 1 回取れた後の 403 は数えない（1 店・数店だけがずっと 403 でも
+    # チェーン全体を止めない）。数える前に読む（due が今回の店を tried に書くため）
+    forbidden = site_stop.Streak(failing=crawl_plan.failing(SOURCE))
     due = crawl_plan.due(list(pages), shops.get, SOURCE, now, force=refresh.__contains__,
-                         limit=site_stop.quota(site, now, len(pages)))
+                         limit=site_stop.quota(site, now, len(pages)), failing_last=True)
     failed = closed = 0
     total = 0
     finished = True
+    reached = 0  # 取りに行った店の数（打ち切った回に取らなかった店は、失敗に数えない。crawl_plan.release）
     try:
         for number, shop_id in enumerate(due, 1):
+            reached = number
             try:
                 shops[shop_id], size = fetch_shop(fetcher, reader, pages[shop_id], shops.get(shop_id, {}),
                                                   refresh=shop_id in refresh)
                 total += size
                 closed += shops[shop_id].get("status") == "closed"
+                forbidden.ok()
             except (Throttled, net.OutOfTime):
                 raise
+            except Forbidden as error:  # その店の失敗。別々の店で続いたときだけ、止められたとみなす
+                log(f"  店のページが 403 のため前回の記録を残します {shop_id} ({error})")
+                failed += 1
+                if forbidden.forbidden(shop_id):
+                    raise Throttled("HTTP 403") from error
+                if forbidden.exceeded:
+                    log(f"::warning::まねきねこ: この回の 403 が {forbidden.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
+                    finished = False
+                    break
             except PdfUnfetched as unfetched:  # 料金なしの記録を残し、失敗として数える（次の回に取り直す）
+                forbidden.ok()  # 店のページは取れている
                 shops[shop_id] = unfetched.record
                 total += unfetched.size
                 log(f"  PDF を取れないので今回は料金なし {shop_id} ({unfetched})")
@@ -636,6 +660,7 @@ def update(log=print) -> bool:
             if number % SAVE_EVERY == 0 and accept(previous, shops):
                 save(shops, last_updated(), site)
     except Throttled as stop:
+        crawl_plan.release(SOURCE, due[reached:])
         log(f"公式サイトに制限されたので中止します ({stop})")
         site = site_stop.after_stop(site, str(stop), now)
         log(f"まねきねこ: {site_stop.describe(site)}")
@@ -644,8 +669,10 @@ def update(log=print) -> bool:
         save(shops if accept(previous, shops) else previous, last_updated(), site)
         return False
     except net.OutOfTime:
+        reached -= 1
         log("締め切りを過ぎたので、残りの店は次の回に取ります")
         finished = False
+    crawl_plan.release(SOURCE, due[reached:])
     shops = {shop_id: shops[shop_id] for shop_id in pages if shop_id in shops}
     if not accept(previous, shops):
         log(f"料金表を読めた店が理由の分からないまま異常に減ったので前回の値を残します ({readable(previous)} → {readable(shops)})")

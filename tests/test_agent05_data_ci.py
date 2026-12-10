@@ -71,12 +71,14 @@ class ManifestMonitorTests(unittest.TestCase):
         # 記録が無い・元データが無いときは、今までどおり失敗
         self.assertTrue(stale())
         self.assertTrue([issue for issue in monitor.inspect(self.path, NOW) if "utahiro" in issue])
-        # 待っているあいだと、明けてから 36 時間は失敗にしない
+        # 待っているあいだと、明けて最初の巡回まで（明ける時刻の 4 時間前 + 28 時間）は失敗にしない
         stop({"at": NOW - 5 * 86400, "until": NOW + 2 * 86400, "count": 2, "status": "HTTP 403"})
         self.assertEqual(stale(), [])
-        stop({"at": NOW - 8 * 86400, "until": NOW - 86400, "count": 2, "status": "HTTP 403"})
+        stop({"at": NOW - 8 * 86400, "until": NOW - 20 * 3600, "count": 2, "status": "HTTP 403"})
         self.assertEqual(stale(), [])
-        # 明けて 36 時間を過ぎても進んでいなければ失敗。値のおかしい記録では待たない
+        # 明けて最初の巡回を過ぎても進んでいなければ失敗（until が 1 日前なら、猶予は過ぎている）。値のおかしい記録では待たない
+        stop({"at": NOW - 8 * 86400, "until": NOW - 86400, "count": 2, "status": "HTTP 403"})
+        self.assertTrue(stale())
         stop({"at": NOW - 9 * 86400, "until": NOW - 2 * 86400, "count": 2, "status": "HTTP 403"})
         self.assertTrue(stale())
         stop({"at": NOW - 86400, "until": NOW * 1000, "count": 1, "status": "HTTP 403"})

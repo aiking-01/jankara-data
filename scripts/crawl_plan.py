@@ -35,17 +35,62 @@ def backing_off(state: dict, source: str, key: str, now: int) -> bool:
     return now - attempt < wait - SLACK
 
 
+def failing(source: str, state: dict | None = None) -> set[str]:
+    """前の回までに取りに行って確かめられず、失敗の回数が 1 以上の店（seen.json の tried）の ID（文字列）。
+    その回の due を呼ぶ前に読むこと（due は今回取る店を「数える前」の負の値で tried に書く）。
+    「前から失敗している店」の 403 を、サイト全体が止めている印にしないために、取得の側が使う（site_stop.Streak）。"""
+    try:
+        state = seen.load() if state is None else state
+        return {key for key, (_, failures) in state.get("tried", {}).get(source, {}).items() if failures > 0}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return set()
+
+
+def release(source: str, keys: Iterable, state: dict | None = None) -> None:
+    """今回取る店に選んだが、その回を途中で打ち切って取らなかった店を、「試した」に数えない（失敗の回数を増やさない）。
+    止められた回・締め切りの回に、選んだだけの店が失敗に数えられて「前から失敗している店」になると、待ちが明けた回に選ぶ店が
+    全部そうなり、サイトが開いているか確かめる前に止められてしまう。実際の巡回（recording）でだけ書く。"""
+    keys = [str(key) for key in keys]
+    if not keys or not recording():
+        return
+    state = seen.load() if state is None else state
+    block = state.get("tried", {}).get(source, {})
+    changed = False
+    for key in keys:
+        entry = block.get(key)
+        if entry and entry[1] < 0:  # 今回の「数える前」の試し。前の回までの失敗の回数に戻す
+            before = -entry[1] - 1
+            if before > 0:
+                block[key] = [entry[0], before]
+            else:
+                del block[key]
+            changed = True
+    if changed:
+        if not block:
+            state["tried"].pop(source, None)
+        seen.save(state)
+
+
+def put_failing_last(chosen: list, bad: set) -> list:
+    """取る順のうち、前から失敗している店（bad。文字列の ID）を後ろに回す（並べ替えだけ。順序は保つ）。
+    先に前回は取れた店で、サイトが開いていることを確かめてから、失敗の続く店を試すため。"""
+    return [key for key in chosen if str(key) not in bad] + [key for key in chosen if str(key) in bad]
+
+
 def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: int | None = None, *,
         force: Callable[[str], bool] = lambda key: False, every_days: int = EVERY_DAYS,
         state: dict | None = None, prefer_before: Callable[[str], int | None] = lambda key: None,
-        limit: int | None = None) -> list:
+        limit: int | None = None, failing_last: bool = False) -> list:
     """今回取り直す店の ID を、取る順に返す。ids の要素の型（int / str）はそのまま返す。
 
     prefer_before(key) が時刻（UNIX 秒）を返す店は、最後に確かめたのがその時刻より前なら、割り当ての中で古い順より先に取る
     （割り当ての数は変えない。超えた分は次の回。ジャンカラの期間タブの境。FIXCONV-02）。その時刻の後に一度確かめれば先にしない
     ので、同じ店が割り当てを使い続けて、ほかの店が後回しになり続けることは無い。先にした店どうしは古い順。
     ジャンカラの期間タブの境は全店が同時に当たる（全店が先にする店になる）ので、この順は境の後に全店がそろう日を早めない
-    （割り当ての数ずつ、3 日かかる。G1-conv-02）。効くのは、先にする店とそうでない店が混ざるときだけ。"""
+    （割り当ての数ずつ、3 日かかる。G1-conv-02）。効くのは、先にする店とそうでない店が混ざるときだけ。
+
+    failing_last=True なら、選んだ店のうち前から失敗している店（failing）を、そうでない店の後ろに回す（並べ替えだけで、店の集合と数は
+    変えない。site_stop.py の 7 チェーンが使う。ジャンカラ・歌広場は使わず、順番は変わらない）。"""
     ids = list(ids)
     now = int(time.time()) if now is None else now
     loaded = state is None
@@ -69,8 +114,11 @@ def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: i
         chosen = first + rest[:max(quota - len(first), late, 0)]
     if limit is not None:
         # 取る数の上限（全店の回・7〜14 日の店を割り当てを超えて取る枠にも効く）。超えた分は「試した」に数えず、次の回に回る。
-        # 公式サイトに止められた後の歌広場が使う（update_utahiro_prices.py）
+        # 公式サイトに止められた後の歌広場と 7 チェーンが使う（site_stop.quota）
         chosen = chosen[:max(0, limit)]
+    if failing_last:
+        # 選んだ店のうち、前から失敗している店を後ろに回す（店の集合と数は変えない。歌広場・ジャンカラは使わない）
+        chosen = put_failing_last(chosen, failing(source, state))
     seen.attempted(state, source, chosen, now)
     if loaded and recording():
         seen.save(state)

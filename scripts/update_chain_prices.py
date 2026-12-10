@@ -5,8 +5,10 @@
 表のほかに、店舗からのお知らせと、料金欄の中の表のない見出し（「12/1～1/5は特別料金となります」など）も残す。
 変換はこれを読んで、料金が変わる期間の告知がある店の金額を出さない。
 
-公式サイトに止められたとき（429・503、または別々の店のページで 403 が 3 店続いたとき。1 店だけの 403 は店ごとの失敗で、
-あいだに成功が 1 回でもあれば数え直す。403 は読み直さない）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は
+公式サイトに止められたとき（429・503、または別々の店で 403 が 3 店続いたとき。数えるのは店のページと店舗 API（POINT_API）の
+403。1 店だけの 403 は店ごとの失敗で、あいだに店のページの応答（403・429・503 以外。店のページと確かめられなかった応答も含む）が
+1 回でも取れれば数え直す。前から失敗している店の 403 は、その回に応答が 1 回でも取れた後は数えも数え直しもしない。403 は読み直さない。
+1 回の実行で 403 が 10 回に達したら、止めの記録は書かずに残りを取らない）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は
 ビッグエコーを取りに行かない（site_stop.py。記録は source/chain_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。
 待ちが明けた後も、最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 
@@ -462,12 +464,14 @@ def update(log=print) -> bool:
     # 新しい店は seen にも無いので crawl_plan が先に取り、検査が隔離した店（記録を外し、seen の日時は残す）は 3 日に 1 回に
     # なる（FIXOPS-02。記録の無い店を「範囲が違う」として毎回取っていた）。止められてから日の浅いあいだ（site_stop.FORGET）は、
     # 待ちが明けても 1 回に取る店は普段の割り当てまで
+    # 前から失敗している店は、取る順の後ろに回し、その回に店のページが 1 回取れた後の 403 は数えない（1 店・数店だけがずっと 403 でも
+    # チェーン全体を止めない）。数える前に読む（due が今回の店を tried に書くため）
+    forbidden = site_stop.Streak(failing=crawl_plan.failing("source/chain_prices.json"))
     due = crawl_plan.due(ids, shops.get, "source/chain_prices.json", now,
                          force=lambda shop_id: shop_id in shops and shops[shop_id].get("scope") != SCOPE,
-                         limit=site_stop.quota(site, now, len(ids)))
+                         limit=site_stop.quota(site, now, len(ids)), failing_last=True)
     stop = threading.Event()
     late = threading.Event()
-    forbidden = site_stop.Streak()
     blocks: list[str] = []  # 今回止められた理由（HTTP 429 など）。最初の 1 つを記録する
 
     def fetch(shop_id: str) -> tuple[str, dict | None, str]:
@@ -493,6 +497,9 @@ def update(log=print) -> bool:
                     blocks.append(str(reason))
                     stop.set()
                     return shop_id, None, f"公式サイトに止められたとみなして中止 ({reason}。別々の店で {forbidden.count} 店続きました)"
+                if forbidden.exceeded and not stop.is_set():
+                    stop.set()  # 止めの記録は書かない（前から失敗している店の 403 が続いているだけかもしれない）
+                    log(f"::warning::ビッグエコー: この回の 403 が {forbidden.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
                 return shop_id, None, f"店のページが 403 でした ({forbidden.count} 店続いています。{site_stop.FORBIDDEN_IN_A_ROW} 店続くと止められたとみなします)"
             except SiteChanged as reason:
                 forbidden.ok()
@@ -507,6 +514,7 @@ def update(log=print) -> bool:
 
     before = {shop_id: bool(shops.get(shop_id, {}).get("sections")) for shop_id in due}
     skipped = 0
+    not_fetched = []  # 打ち切った回に取らなかった店（失敗に数えない。crawl_plan.release）
     # 取得だけを同時に行い、結果はこのスレッドで順に反映する
     with ThreadPoolExecutor(PARALLEL) as pool:
         for shop_id, shop, error in pool.map(fetch, due):
@@ -516,11 +524,13 @@ def update(log=print) -> bool:
                     failed += 1
                 else:
                     skipped += 1
+                    not_fetched.append(shop_id)
                 continue
             shops[shop_id] = with_content_at(shop, shops.get(shop_id))
             done += 1
             if done % SAVE_EVERY == 0:
                 save(shops, last_updated(), site)
+    crawl_plan.release("source/chain_prices.json", not_fetched)
     if blocks:
         site = site_stop.after_stop(site, blocks[0], now)
         log(f"ビッグエコー: {site_stop.describe(site)}")

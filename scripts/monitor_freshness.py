@@ -45,11 +45,16 @@ REFRESHED = frozenset({"jankara", "bigecho", "maneki", "megabig",
 
 # 公式サイトに止められて待っているチェーン（site_stop.py）は、待っているあいだ確認日時が進まない。意図した待ちなので、
 # 鮮度の失敗にせず ::warning:: にする（失敗にすると毎日 issue に書かれ、止めの記録を消して取りに行かせる誘因になる）。
-# 待ちが明けた後、次の巡回で確認日時が進むまでの猶予が STOP_GRACE。名前 → 止めの記録のある元データ（source の中）
+# 待ちが明けた後、最初の巡回（until - SLACK から 24 時間後に次の定期実行がある）で確認日時が進むまでの猶予が STOP_GRACE
+# （明けた直後の本当の故障を、長く隠さない）。止めの回数が STOP_ALERT_COUNT 回以上の記録が書かれた直後（STOP_ALERT_HOURS 時間以内）は、
+# 待ちのままにせず失敗にする（人が見る経路。1 店・数店だけが続く 403 や、止められ続けている状態を、warning で埋もれさせない）。
+# 名前 → 止めの記録のある元データ（source の中）
 STOP_FILES = {"utahiro": "utahiro_prices.json", "bigecho": "chain_prices.json", "maneki": "maneki_prices.json",
               "megabig": "megabig_prices.json", "joysound": "joysound_prices.json", "joyjoy": "joyjoy_prices.json",
               "cotedazur": "cotedazur_prices.json"}
-STOP_GRACE = 36 * 3600
+STOP_GRACE = 28 * 3600
+STOP_ALERT_COUNT = 3
+STOP_ALERT_HOURS = 36
 
 
 def waiting_for_site(source: Path | None, name: str, now: int) -> str | None:
@@ -57,7 +62,17 @@ def waiting_for_site(source: Path | None, name: str, now: int) -> str | None:
     if source is None or name not in STOP_FILES:
         return None
     record = site_stop.load_from(source / STOP_FILES[name])
-    if record and record["at"] <= now + site_stop.SLACK and now < record["until"] + STOP_GRACE:
+    if record and record["at"] <= now + site_stop.SLACK and now < record["until"] - site_stop.SLACK + STOP_GRACE:
+        return site_stop.describe(record)
+    return None
+
+
+def repeated_stop(source: Path | None, name: str, now: int) -> str | None:
+    """止めの回数が STOP_ALERT_COUNT 回以上の記録が、書かれた直後（STOP_ALERT_HOURS 時間以内）なら、その説明。"""
+    if source is None or name not in STOP_FILES:
+        return None
+    record = site_stop.load_from(source / STOP_FILES[name])
+    if record and record["count"] >= STOP_ALERT_COUNT and -site_stop.SLACK <= now - record["at"] <= STOP_ALERT_HOURS * 3600:
         return site_stop.describe(record)
     return None
 
@@ -103,6 +118,11 @@ def inspect(dist: Path, now: int, max_age_hours: float = 72, source: Path | None
     for name in files:
         if name not in KNOWN:
             issues.append(f"{name}: 未対応のmanifestファイル名")
+    # 続けて何度も止められているチェーンは、manifest に載っているかどうかにかかわらず失敗にする（待ちは解かない）
+    for name in STOP_FILES:
+        repeated = repeated_stop(source, name, now)
+        if repeated:
+            issues.append(f"{name}: 公式サイトに止められ続けています。{repeated}")
     for name in REQUIRED + tuple(name for name in OPTIONAL if name in files):
         entry = files.get(name)
         if not isinstance(entry, dict):

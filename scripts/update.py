@@ -11,9 +11,9 @@ import sys
 import threading
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import quote, unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -60,7 +60,6 @@ ROUND1_LINK = re.compile(r'href="tenpo/([a-z0-9-]+)\.html')
 ROUND1_ERROR = "ご指定のページは見つかりませんでした"
 SPECIAL = re.compile(r"特別料金|年末年始|お盆|GW|ゴールデンウィーク|繁忙|特定日")
 PREFECTURE = re.compile(r"^(北海道|東京都|大阪府|京都府|.{2,3}県)")
-B_ECHO_HOSTS = {"big-echo.jp", "shop.big-echo.jp"}
 # 店ごとの公式の予約ページ。まねきねこは公式アプリが入っていればアプリの予約画面が開く
 RESERVE = {
     "まねきねこ": re.compile(r"https://reservation\.karaokemanekineko\.jp/\?storeId=\d+"),
@@ -74,18 +73,6 @@ RESERVE = {
 }
 # ROUND1 は店を選ぶ前の共通の予約ページしかない
 ROUND1_RESERVE = "https://www.round1.co.jp/yoyaku/"
-
-
-class InsecureRedirect(requests.RequestException):
-    """転送の途中か最後が https でない（http:// に落ちた）。平文の区間で書き換えられうるので、中身を使わない。
-    その店は前回の値を残す（確認日時は進まない）。scripts/update_chain_prices.py の同名のものと同じ考え"""
-
-
-def require_https(response):
-    """要求から最後の応答まで、どの段も https だったか。requests は https から http への転送もたどるので確かめる"""
-    for hop in (*response.history, response):
-        if urlparse(hop.url).scheme != "https":
-            raise InsecureRedirect(f"https でない転送 ({hop.url})")
 
 
 class FetchStopped(RuntimeError):
@@ -501,8 +488,6 @@ def maneki_page(session, nonce, page, delay):
             }, timeout=(10, 30))
             if response.status_code in (429, 503):
                 raise FetchStopped(f"Manekineko HTTP {response.status_code}", f"HTTP {response.status_code}")
-            if response.status_code == 403:
-                raise ListBlocked(f"Manekineko HTTP 403 (page {page})")
             if response.status_code in (500, 502, 504):
                 raise requests.HTTPError(f"Manekineko HTTP {response.status_code} (page {page})")
             response.raise_for_status()
@@ -539,9 +524,9 @@ def maneki_urls(session, delay):
     raise ValueError("Manekineko exceeded pagination limit")
 
 
-def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pacer=None, stop_on_403=False):
+def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pacer=None):
     """Skip known shop pages, fetch only new shops concurrently, preserve order.
-    stop_on_403 は、店のページの 403 を公式サイトに止められたとみなす（まねきねこ。site_stop.py）。"""
+    店のページの 429・503 だけが「公式サイトに止められた」（FetchStopped）。403 は、その店の失敗（一覧は前回のまま）。"""
     urls = list(dict.fromkeys(urls))
     # 予約ページを読む前に保存した店は、1 回だけ読み直す。
     # ただし古いパーサーで郵便マークが混入した店は、reserveの有無にかかわらず
@@ -569,8 +554,6 @@ def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pac
             return url, None, "stopped"
         try:
             resp = request(worker_session(), url)
-            if stop_on_403 and resp.status_code == 403:
-                raise ListBlocked(f"403 {url}")
             # The site's sitemap can contain retired stores. A genuine 404/410
             # is not a parser/network failure; only skip this individual URL.
             if resp.status_code in (404, 410):
@@ -671,7 +654,7 @@ def cotedazur_shops(session, delay, previous=()):
             shop["reserve"] = old[shop["id"]]["reserve"]
             continue
         pacer.wait()
-        page = request(session, shop["url"], entry=True)  # コート・ダジュールは 403 を店のページでも止められたとみなす
+        page = request(session, shop["url"])  # 新しい店のページの 403 は一覧の失敗（前回の一覧を使う）。止めの記録は書かない
         if page.status_code in (404, 410):
             continue
         page.raise_for_status()
@@ -818,7 +801,7 @@ def joyjoy_shops(session, previous, delay):
     slugs = {}
     for area in dict.fromkeys(re.findall(r'href="/store/index/(\d+)"', top.text)):
         pacer.wait()
-        resp = request(session, f"{JOYJOY_BASE}/store/index/{area}", entry=True)
+        resp = request(session, f"{JOYJOY_BASE}/store/index/{area}")  # 地域ページの 403 は一覧の失敗（止めの記録は書かない）
         resp.raise_for_status()
         slugs.update(dict.fromkeys(JOYJOY_LINK.findall(resp.text)))
     if not slugs:
@@ -946,7 +929,7 @@ def update_chains(delay=DELAY):
                 current = details(urls, parse_kan, previous, session, delay)
             elif chain == "まねきねこ":
                 current = details(maneki_urls(session, delay), parse_maneki, previous, session, delay,
-                                  allow_unlisted=True, stop_on_403=True)
+                                  allow_unlisted=True)
             elif chain == "JOYSOUND":
                 current = joysound_shops(session, previous, delay)
             elif chain == "コート・ダジュール":
@@ -985,130 +968,9 @@ def update_chains(delay=DELAY):
     return not failures
 
 
-# 手で動かす `update.py bigecho`（定期の巡回は使わない。料金は update_chain_prices.py が取る）の入口。短縮 URL をそのまま返すので、
-# 2026-12 からの http への転送では InsecureRedirect で失敗する（update_chain_prices.fetch_url の置き換えは、ここには無い）
-def be_page_url(session, ident, old, delay, limiter=None):
-    if old and old.get("page"):
-        candidate = old["page"]
-    else:
-        if limiter:
-            limiter.wait()
-        else:
-            time.sleep(delay)
-        response = request(session, BIGECHO_API + "/" + ident.removeprefix("be-"))
-        require_https(response)
-        response.raise_for_status()
-        candidate = response.json()["短縮ＵＲＬ"]
-    parsed = urlparse(candidate)
-    if parsed.scheme != "https" or parsed.hostname not in B_ECHO_HOSTS:
-        raise ValueError(f"Disallowed Big Echo URL: {candidate}")
-    return candidate
-
-
-def parse_be_price(markup):
-    soup = BeautifulSoup(markup, "html.parser")
-    main = soup.select_one("#price")
-    if main is None:
-        return None
-    sections = []
-    heading, time_band = "", ""
-    for item in main.select("h3,h4,table"):
-        if item.name == "h3":
-            heading, time_band = normalize(item.get_text(" ", strip=True)), ""
-        elif item.name == "h4":
-            time_band = normalize(item.get_text(" ", strip=True))
-        else:
-            rows = [[normalize(cell.get_text(" ", strip=True)) for cell in tr.select("th,td")]
-                    for tr in item.select("tr")]
-            data_rows = [row for row in rows if len(row) > 1]
-            if not data_rows:
-                continue
-            singles = [r[0] for r in rows if len(r) == 1 and r[0]]
-            label = singles[0] if singles else ""
-            normalized = unicodedata.normalize("NFKC", heading + time_band + label).replace(" ", "")
-            if "30分" not in normalized:
-                continue
-            sections.append({
-                "heading": heading, "time": time_band, "title": label,
-                "note": " ".join(singles[1:]), "header": data_rows[0], "rows": data_rows[1:],
-            })
-    dt = next((node for node in soup.select("dt") if "営業時間" in node.get_text(" ", strip=True)), None)
-    hours = dt.find_next_sibling("dd") if dt else None
-    return {"hours": normalize(hours.get_text(" ", strip=True)) if hours else "", "sections": sections}
-
-
-def update_be_prices(delay=DELAY):
-    # 手で動かす入口。料金の取得が公式サイトに止められて待っているあいだ（site_stop.py）は、取りに行かない
-    stopped = site_stop.load_from(ROOT / "source" / STOP_FILES["ビッグエコー"])
-    if site_stop.active(stopped, int(time.time())):
-        print(f"ビッグエコー: {site_stop.describe(stopped)}", flush=True)
-        return True
-    chains = read_json(DATA / "chains.json", {"shops": []})["shops"]
-    ids = sorted(s["id"] for s in chains if s["chain"] == "ビッグエコー")
-    if not ids:
-        raise ValueError("Big Echo shops are missing from chains.json")
-    old_doc = read_json(DATA / "chain_prices.json", {"updated_at": 0, "shops": {}})
-    previous = old_doc["shops"]
-    selected = {key: previous[key] for key in ids if key in previous}
-    due = ids  # Refresh each Big Echo shop on every daily run.
-    throttle = threading.Event()
-    limiter = RequestPacer(delay)
-    errors = []
-    def worker(key):
-        if throttle.is_set():
-            return key, None, "stopped"
-        session = worker_session()
-        for attempt in range(2):
-            try:
-                target = be_page_url(session, key, selected.get(key), delay, limiter=limiter)
-                limiter.wait()
-                if throttle.is_set():
-                    return key, None, "stopped"
-                response = request(session, target)
-                require_https(response)
-                response.raise_for_status()
-                parsed = parse_be_price(response.text)
-                if parsed is None:
-                    return key, None, "no price section"
-                landing = response.url
-                host = urlparse(landing).hostname
-                if host not in B_ECHO_HOSTS:
-                    landing = target
-                return key, {**parsed, "page": landing, "checked_at": int(time.time())}, ""
-            except FetchStopped as exc:
-                throttle.set()
-                return key, None, str(exc)
-            except InsecureRedirect as exc:
-                # 毎回同じ転送になるので、やり直さない（公式サイトへの要求を増やさない）
-                return key, None, str(exc)
-            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-                error = str(exc)
-                if attempt == 0:
-                    time.sleep(2)
-        return key, None, error
-
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        tasks = {pool.submit(worker, key): key for key in due}
-        for future in as_completed(tasks):
-            key, data, error = future.result()
-            if data is None:
-                errors.append(key)
-                print(f"Big Echo {key}: {error}", flush=True)
-            else:
-                selected[key] = data
-    previous_tables = sum(bool(s.get("sections")) for s in previous.values())
-    current_tables = sum(bool(s.get("sections")) for s in selected.values())
-    if current_tables == 0 or current_tables < 0.8 * previous_tables:
-        raise ValueError(f"Big Echo table count unexpectedly decreased: {previous_tables} -> {current_tables}")
-    publish("chain_prices.json", dict(sorted(selected.items())),
-            old_doc["updated_at"] if errors else int(time.time()), site_stop.read(old_doc.get("stopped")))
-    print(f"Big Echo: {current_tables}/{len(ids)} with 30min tables; failed={len(errors)}", flush=True)
-    return not errors
-
-
 def main():
     argp = argparse.ArgumentParser(description="Update karaoke price JSON files from public shop pages")
-    argp.add_argument("target", choices=("all", "jankara", "chains", "bigecho"))
+    argp.add_argument("target", choices=("all", "jankara", "chains"))
     argp.add_argument("--delay", type=float, default=DELAY, help="Minimum per-source request spacing; default 0.20s")
     args = argp.parse_args()
     if args.delay < 0.125:
@@ -1116,25 +978,16 @@ def main():
     actions = {
         "jankara": lambda: update_jankara(delay=args.delay),
         "chains": lambda: update_chains(delay=args.delay),
-        "bigecho": lambda: update_be_prices(delay=args.delay),
     }
     all_ok = True
     if args.target == "all":
-        # Independent site groups run simultaneously; Big Echo price updates
-        # wait only for the chain directory, not the entire Jankara sweep.
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        # Independent site groups run simultaneously. The Big Echo prices are fetched by update_chain_prices.py.
+        with ThreadPoolExecutor(max_workers=2) as pool:
             chain_future = pool.submit(update_chains, delay=args.delay)
             jankara_future = pool.submit(update_jankara, delay=args.delay)
-
-            def update_be_after_chains():
-                chain_ok = chain_future.result()
-                return update_be_prices(delay=args.delay)
-
-            be_future = pool.submit(update_be_after_chains)
             futures = {
                 "jankara": jankara_future,
                 "chains": chain_future,
-                "bigecho": be_future,
             }
             for name, future in futures.items():
                 try:

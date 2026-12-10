@@ -25,8 +25,10 @@
 2. 待ちが明けた後は、`quota` が返す数まで（recent のあいだ。crawl_plan.due の limit に渡す）。
 3. 止められたら、その回の残りを取らず、`after_stop` の記録を `place` で元データの最上位に書く。止められなかった回も、前の記録は
    消さずに書き続ける（recent・回数のため。FORGET を過ぎた記録は、after_stop が回数を数え直し、recent も使わない）。
-4. 1 店だけの 403 は店ごとの失敗のまま、別々の店のページで 403 が FORBIDDEN_IN_A_ROW 回続いたら止められたとみなす
-   チェーン（ビッグエコー・JOYSOUND・JOYJOY）は `Streak` を使う。
+4. 店のページの 403 は、全チェーンとも `Streak` で数える（歌広場を除く）。1 店だけの 403 は店ごとの失敗のまま、別々の店のページで
+   FORBIDDEN_IN_A_ROW 回続いたときだけ止められたとみなす。さらに、前から失敗している店（crawl_plan.failing）の 403 は、その回に店の
+   ページが 1 回でも取れた後は数えない（1 店・数店だけがずっと 403 を返しても、チェーン全体を止めない）。1 回の実行で 403 が
+   MAX_FORBIDDEN_IN_RUN 回に達したら、その回の残りは取らない（止めの記録は書かない）。429・503 と、一覧・入口のページの 403 は、1 回で止める。
 """
 from __future__ import annotations
 
@@ -44,6 +46,7 @@ MAX_WAIT = max(STOP_HOURS) * 3600
 MAX_TIME = 4102444800  # 2100-01-01。これより後の時刻は壊れた値として扱う（ミリ秒で書かれた値など）
 MAX_COUNT = 1000
 FORBIDDEN_IN_A_ROW = 3  # 別々の店のページで 403 がこの数続いたら、止められたとみなす（成功が 1 回あれば数え直す）
+MAX_FORBIDDEN_IN_RUN = 10  # 1 回の実行で受ける 403 の数の上限（どの店でも。超えたらその回の残りは取らない。止めの記録は書かない）
 _JST = timezone(timedelta(hours=9))
 
 
@@ -96,6 +99,8 @@ def describe(record: dict) -> str:
 def check(raw, now: int, log, label: str) -> tuple[dict | None, bool]:
     """元データの最上位の `stopped`（raw）を読み、(使える記録か None, いまは待つ時期か) を返す。待つ時期なら説明を log に出す。"""
     record = read(raw)
+    if record and record["at"] > now + SLACK:
+        record = None  # 時計の狂い・壊れた値。使わず、書き戻しもしない（place が欄を外す）。そのときが来て本当に待つのを防ぐ
     waiting = active(record, now)
     if waiting:
         log(f"{label}: {describe(record)}")
@@ -142,27 +147,52 @@ def record_into(path: Path, status: str, now: int) -> dict | None:
 
 
 class Streak:
-    """別々の店のページで 403 が続いた数。1 店だけの 403 は店ごとの失敗のままにし、FORBIDDEN_IN_A_ROW 店続いたときだけ
-    止められたとみなす。成功（ページの応答が取れた）が 1 回でもあれば数え直す。同じ店は 1 回しか数えない。複数のスレッドから使ってよい。"""
+    """店のページの 403 の数え方（歌広場を除く 7 チェーンが使う）。複数のスレッドから使ってよい。
 
-    def __init__(self, limit: int = FORBIDDEN_IN_A_ROW):
+    - 別々の店のページで 403 が limit 店続いたときだけ「止められた」（forbidden が True）。1 店だけの 403 は店ごとの失敗。
+      成功（403・429・503 以外のページの応答が取れた。ok）が 1 回でもあれば数え直す。同じ店は 1 回しか数えない。
+    - failing（前から失敗している店。crawl_plan.failing）の 403 は、その回に ok が 1 回でもあった後は、数えも数え直しもしない
+      （1 店・数店だけがずっと 403 を返しても、そのたびにチェーン全体が止まらない）。ok の前は、どの店の 403 も数える
+      （サイト全体が止めているときに、limit 店で止まる）。
+    - 403 を受けた数の合計（数えない店の分も）が max_total に達したら exceeded（その回の残りを取らない）。"""
+
+    def __init__(self, limit: int = FORBIDDEN_IN_A_ROW, failing=(), max_total: int = MAX_FORBIDDEN_IN_RUN):
         self.limit = limit
+        self.max_total = max_total
+        self.failing = {str(key) for key in failing}
         self._shops: list = []
+        self._succeeded = False
+        self._total = 0
         self._lock = threading.Lock()
 
     def forbidden(self, shop) -> bool:
         """その店のページが 403 だった。続けて limit 店になったら True（それ以後も、成功が来るまで True）。"""
         with self._lock:
+            self._total += 1
+            if self._succeeded and str(shop) in self.failing:
+                return len(self._shops) >= self.limit  # 前から失敗している店の 403 は数えない（数え直しもしない）
             if shop not in self._shops:
                 self._shops.append(shop)
             return len(self._shops) >= self.limit
 
     def ok(self) -> None:
-        """403 以外のページの応答が取れた。数え直す。"""
+        """403・429・503 以外のページの応答が取れた。数え直す。"""
         with self._lock:
             self._shops.clear()
+            self._succeeded = True
 
     @property
     def count(self) -> int:
         with self._lock:
             return len(self._shops)
+
+    @property
+    def total(self) -> int:
+        with self._lock:
+            return self._total
+
+    @property
+    def exceeded(self) -> bool:
+        """この回に受けた 403 が上限に達した（止めの記録は書かず、残りを取らない）。"""
+        with self._lock:
+            return self._total >= self.max_total

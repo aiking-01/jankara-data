@@ -4,8 +4,10 @@
 - 店の一覧（/shop/）は毎回 1 回読む。店のページは crawl_plan.py で 3 日に 1 回ずつ、古い順に読む。
   リクエストの間は 1 秒以上あける。閉店の日付を過ぎた店（店名の【YYYY/M/D閉店】）は読まない。
 - 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx、429）では前回の記録を残す。確認日時は進まないので、
-  続けば 14 日で publish.py が配らなくなる。429・403・503 のときは残りの店も取らず、そのあと 2 日（続けば 7 日・30 日）は
-  メガビッグを取りに行かない（site_stop.py。記録は source/megabig_prices.json の最上位の stopped。店の一覧も読まない）。
+  続けば 14 日で publish.py が配らなくなる。429・503 のとき、店の一覧の 403 のとき、店のページの 403 が別々の 3 店続いた
+  とき（前から失敗している店の 403 は、その回に店のページが 1 回でも取れた後は数えない）は、残りの店も取らず、そのあと 2 日
+  （続けば 7 日・30 日）はメガビッグを取りに行かない（site_stop.py。記録は source/megabig_prices.json の最上位の stopped。
+  店の一覧も読まない）。1 店だけの 403 は、その店の失敗（前回の記録を残す）。1 回の実行で 403 が 10 回に達したら、残りは取らない。
   待ちが明けた後も、最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 - ページは読めたのに料金表がない・読めない（404 も含む）ときは、その日のうちに料金なしの記録（missing）にする。
   前回の金額は残さない。記録は残すので、店数の減少として検査に止められない。
@@ -72,6 +74,10 @@ class Stopped(Exception):
         self.status = status or message.split(":")[0]
 
 
+class Forbidden(Exception):
+    """店のページが 403。その店の失敗にするか、別々の店で続いたとき止められたとみなす（site_stop.Streak）。"""
+
+
 class Failed(Exception):
     """通信の失敗（5xx など）。前回の記録を残す。"""
 
@@ -84,11 +90,14 @@ def clean(value: str | None) -> str:
     return " ".join((value or "").replace("\xa0", " ").split())
 
 
-def fetch(fetcher: net.Fetcher, url: str) -> str:
-    """HTML を読む。通信の失敗は requests の例外か Failed、締め切りは net.OutOfTime を投げる。"""
+def fetch(fetcher: net.Fetcher, url: str, entry: bool = False) -> str:
+    """HTML を読む。通信の失敗は requests の例外か Failed、締め切りは net.OutOfTime を投げる。
+    429・503 は Stopped。403 は、入口（店の一覧。entry=True）なら Stopped、店のページなら Forbidden。"""
     response = fetcher.get(url, html=True)
-    if response.status_code in STOP_CODES:
+    if response.status_code in STOP_CODES and (entry or response.status_code != 403):
         raise Stopped(f"HTTP {response.status_code}: {url}", f"HTTP {response.status_code}")
+    if response.status_code == 403:
+        raise Forbidden(f"HTTP 403: {url}")
     if response.status_code in GONE_CODES:
         raise Gone(f"HTTP {response.status_code}: {url}")
     if response.status_code != 200:
@@ -340,7 +349,7 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
     fetcher = fetcher or net.Fetcher(USER_AGENT, label="メガビッグ")
 
     try:
-        listed = shop_urls(fetch(fetcher, INDEX_URL))
+        listed = shop_urls(fetch(fetcher, INDEX_URL, entry=True))
     except net.OutOfTime:
         log("メガビッグ: 締め切りを過ぎたので取りません")
         return True
@@ -381,14 +390,21 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
         return record is not None and "missing" not in record and "notices" not in record
 
     # 止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
-    due = crawl_plan.due(targets, prices.get, SOURCE, now, force=stale_format, limit=site_stop.quota(stopped, now, len(targets)))
+    # 前から失敗している店は、取る順の後ろに回し、その回に店のページが 1 回取れた後の 403 は数えない（1 店・数店だけがずっと 403 でも
+    # チェーン全体を止めない）。数える前に読む（due が今回の店を tried に書くため）
+    streak = site_stop.Streak(failing=crawl_plan.failing(SOURCE))
+    due = crawl_plan.due(targets, prices.get, SOURCE, now, force=stale_format, limit=site_stop.quota(stopped, now, len(targets)),
+                         failing_last=True)
     failed = []
+    reached = 0  # 取りに行った店の数（打ち切った回に取らなかった店は、失敗に数えない。crawl_plan.release）
     for number, key in enumerate(due):
         time.sleep(DELAY)  # 一覧を読んだ直後も含め、リクエストの間を 1 秒以上あける
         url = urls[key]
+        reached = number + 1
         try:
             markup = fetch(fetcher, url)
         except net.OutOfTime:
+            reached = number
             log(f"メガビッグ: 締め切りを過ぎたので残りの {len(due) - number} 店は次回に取ります")
             break
         except Stopped as error:
@@ -397,7 +413,22 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
             log(f"メガビッグ {key}: 公式サイトに断られたので残りの店は前回の記録を残します ({error})")
             log(f"メガビッグ: {site_stop.describe(stopped)}")
             break
+        except Forbidden as error:
+            failed.append(key)
+            if streak.forbidden(key):
+                failed.extend(due[number + 1:])
+                stopped = site_stop.after_stop(stopped, "HTTP 403", now)
+                log(f"メガビッグ {key}: 別々の店のページが続けて 403 なので残りの店は前回の記録を残します ({error})")
+                log(f"メガビッグ: {site_stop.describe(stopped)}")
+                break
+            log(f"メガビッグ {key}: 店のページが 403 のため前回の記録を残します ({error})")
+            if streak.exceeded:
+                failed.extend(due[number + 1:])
+                log(f"::warning::メガビッグ: この回の 403 が {streak.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
+                break
+            continue
         except Gone as error:
+            streak.ok()
             if key in rows:  # 店の一覧にない店の料金の記録は作らない
                 prices[key] = missing_record(url, (prices.get(key) or {}).get("hours", ""), now, "not-found")
             log(f"メガビッグ {key}: ページがないので料金なしにします ({error})")
@@ -406,6 +437,7 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
             failed.append(key)
             log(f"メガビッグ {key}: 通信の失敗のため前回の記録を残します ({type(error).__name__}: {error})")
             continue
+        streak.ok()
         try:
             shop, record = parse_shop(key[len(PREFIX):], url, markup, now)
         except (ValueError, KeyError, AttributeError, TypeError) as error:
@@ -422,6 +454,7 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
         for item in record.get("skipped", []):
             log(f"メガビッグ {key}: 読めない表を捨てました ({item['time'] or item['title']}: {item['reason']})")
 
+    crawl_plan.release(SOURCE, due[reached:])
     chain_rows = [row for row in old_chains.get("shops", []) if row.get("chain") != CHAIN]
     chain_rows.extend(rows.values())
     chain_rows.sort(key=lambda row: (row.get("chain", ""), row.get("id", "")))
