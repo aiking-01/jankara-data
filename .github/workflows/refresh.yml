@@ -26,7 +26,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 巡回の錠（scripts/crawl_lock.py・README「巡回は 6 時間に 1 回まで」）。公式サイトの巡回（このワークフロー）は 6 時間に 1 回しか始められない。
+  # 前の巡回の開始から 6 時間たっていなければ crawl=no を出し、後のジョブは動かない（定期実行・手動・やり直しのどれでも同じ）。
+  # 錠が読めない・壊れているときはこのジョブが失敗し、後のジョブは動かない（安全側）
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # 錠のブランチ（crawl-lock/refresh）に push する
+    permissions:
+      contents: write
+    outputs:
+      crawl: ${{ steps.lock.outputs.crawl }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Take the 6-hour crawl lock
+        id: lock
+        run: python3 -I scripts/crawl_lock.py acquire refresh
+
   update:
+    needs: gate
+    if: needs.gate.outputs.crawl == 'yes'
     runs-on: ubuntu-latest
     # 取得は CRAWL_DEADLINE（開始から 80 分）で打ち切り、残りの時間で必ず公開まで進む
     timeout-minutes: 110
@@ -38,6 +58,10 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # 「失敗したジョブだけやり直す」は gate を流し直さない。錠がこの実行（同じ番号・同じやり直しの回）のものでなければ止める
+      - name: Confirm the crawl lock belongs to this run
+        run: python3 -I scripts/crawl_lock.py confirm refresh
 
       - name: Set up Python
         uses: actions/setup-python@v5

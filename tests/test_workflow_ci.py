@@ -9,21 +9,25 @@
 - FIXWF-03: 形の試験は PyYAML の無い CI でも流す（load_workflow。PyYAML がある所では結果を突き合わせる）
 - FIXWF-05: この試験は refresh.yml の関門（Test parsers）には入れない（data-safety.yml が流す）
 - FIXOPS-06: 隔離した店の知らせは、v2 の失敗とは別の issue に書き、実行を失敗にしない
+- CRAWL-01: 公式サイトを巡回するワークフローは、錠（scripts/crawl_lock.py）で 6 時間に 1 回しか始められない
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 try:
     import yaml
@@ -32,10 +36,14 @@ except ImportError:  # CI（data-safety.yml）には PyYAML が無い。形の�
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
+sys.path.insert(0, str(ROOT / "scripts"))
+import crawl_lock  # noqa: E402
 BASH = shutil.which("bash")
-# main に push するジョブ（scripts/push_data.sh が checkout の残した GITHUB_TOKEN で push する）
+# main に push するジョブ（scripts/push_data.sh が checkout の残した GITHUB_TOKEN で push する）と、
+# 巡回の錠のブランチ（crawl-lock/<名前>）に push する gate ジョブ（scripts/crawl_lock.py。CRAWL-01）
 PUSH_JOBS = {("ocr.yml", "publish"), ("refresh.yml", "update"), ("round1-b30.yml", "update"),
-             ("banban-ocr.yml", "extract-and-publish")}
+             ("banban-ocr.yml", "extract-and-publish"),
+             ("ocr.yml", "gate"), ("refresh.yml", "gate"), ("round1-b30.yml", "gate")}
 # push しないが checkout の token を残すジョブ（読むだけの token。git fetch origin main を使う）
 KEEPS_READ_TOKEN = {("data-safety.yml", "validate")}
 
@@ -279,6 +287,7 @@ class PermissionTests(unittest.TestCase):
         document = load_workflow("ocr.yml")
         self.assertEqual(document["permissions"], {"contents": "read"})
         jobs = document["jobs"]
+        self.assertEqual(jobs["gate"]["permissions"], {"contents": "write"})
         self.assertEqual(jobs["plan"]["permissions"], {"contents": "read"})
         self.assertEqual(jobs["read"]["permissions"], {"contents": "read"})
         self.assertEqual(jobs["publish"]["permissions"], {"contents": "write"})
@@ -742,6 +751,247 @@ class V3NoticeRunTests(unittest.TestCase):
                         names.index("Report quarantined shops"))
         fail = steps[names.index("Fail run when a step failed")]
         self.assertNotIn("quarantine", fail["if"], "隔離の知らせでは実行を失敗にしない")
+
+
+# 公式サイトを巡回するワークフロー: 錠の名前と、公式サイトに通信するジョブ（CRAWL-01）
+GATED = {"refresh.yml": ("refresh", "update"), "ocr.yml": ("ocr", "plan"), "round1-b30.yml": ("round1", "update")}
+# 公式サイトに通信する手順の印（プロキシの設定・取得のスクリプト）
+CRAWL_MARKS = re.compile(r"CRAWL_PROXY|proxy_env\.py|python3? scripts/update|python3? ocr/plan\.py|python3? ocr/run_round1_b30\.py")
+# 巡回ではないので錠を付けないワークフロー: proxy-probe.yml はプロキシがつながるかだけを見る（公式サイトは読まない）。
+# banban-ocr.yml は承認した 4 枚の画像だけを読む（店の巡回ではない。scripts/run_banban_ocr.py）
+NOT_A_CRAWL = {"proxy-probe.yml"}
+
+
+class CrawlGateTests(unittest.TestCase):
+    """CRAWL-01: 公式サイトの巡回は 6 時間に 1 回しか始められない（ワークフローの作り）。"""
+
+    def test_interval_is_six_hours_and_cannot_be_changed_from_outside(self):
+        self.assertEqual(crawl_lock.MIN_INTERVAL, 6 * 60 * 60)
+        text = (ROOT / "scripts" / "crawl_lock.py").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^MIN_INTERVAL\s*=.*$", text, re.M), ["MIN_INTERVAL = 6 * 60 * 60"])
+        self.assertEqual(text.count("MIN_INTERVAL ="), 1)
+        self.assertEqual(set(crawl_lock.NAMES), {lock for lock, _ in GATED.values()})
+
+    def test_gate_job_takes_the_lock_before_anything_else(self):
+        for name, (lock, _) in GATED.items():
+            with self.subTest(workflow=name):
+                job = load_workflow(name)["jobs"]["gate"]
+                self.assertNotIn("needs", job)
+                self.assertNotIn("if", job)
+                self.assertEqual(job["outputs"], {"crawl": "${{ steps.lock.outputs.crawl }}"})
+                self.assertEqual(job["permissions"], {"contents": "write"})
+                self.assertEqual(len(job["steps"]), 2)
+                self.assertEqual(job["steps"][0], {"uses": "actions/checkout@v4"})
+                self.assertEqual(job["steps"][1]["id"], "lock")
+                self.assertEqual(job["steps"][1]["run"], f"python3 -I scripts/crawl_lock.py acquire {lock}")
+                self.assertNotIn("continue-on-error", job["steps"][1])
+
+    def test_crawling_job_waits_for_the_gate_and_confirms_the_lock(self):
+        for name, (lock, crawler) in GATED.items():
+            with self.subTest(workflow=name):
+                job = load_workflow(name)["jobs"][crawler]
+                self.assertEqual(job["needs"], "gate")
+                # always() などの状態の関数を入れない: gate が失敗した・止められた回は動かない
+                self.assertEqual(job["if"], "needs.gate.outputs.crawl == 'yes'")
+                runs = [step.get("run") for step in job["steps"]]
+                confirm = runs.index(f"python3 -I scripts/crawl_lock.py confirm {lock}")
+                self.assertNotIn("continue-on-error", job["steps"][confirm])
+                self.assertNotIn("if", job["steps"][confirm])
+                for step in job["steps"][:confirm]:
+                    self.assertTrue(str(step.get("uses", "")).startswith("actions/checkout@")
+                                    or step.get("name") == "Set crawl deadline", step)
+
+    def test_only_the_gated_jobs_reach_official_sites(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            if path.name in NOT_A_CRAWL:
+                continue
+            for job_name, job in load_workflow(path.name)["jobs"].items():
+                marked = [step for step in job["steps"] if CRAWL_MARKS.search(repr(step))]
+                with self.subTest(workflow=path.name, job=job_name):
+                    self.assertEqual(bool(marked), GATED.get(path.name, (None, None))[1] == job_name)
+
+    def test_other_jobs_do_not_run_when_the_gate_refuses(self):
+        jobs = load_workflow("ocr.yml")["jobs"]
+        # read と publish は plan の結果に従う（plan が動かなければ動かない）
+        self.assertEqual(jobs["read"]["needs"], "plan")
+        self.assertNotIn("always()", jobs["read"]["if"])
+        self.assertEqual(jobs["publish"]["if"], "always() && needs.plan.result == 'success'")
+        self.assertEqual(jobs["monitor"]["needs"], ["gate", "plan", "read", "publish"])
+        self.assertEqual(jobs["monitor"]["if"], "always() && needs.gate.outputs.crawl != 'no'")
+        for name in ("refresh.yml", "round1-b30.yml"):
+            self.assertEqual(set(load_workflow(name)["jobs"]), {"gate", "update"})
+
+
+GIT = shutil.which("git")
+
+
+@unittest.skipUnless(GIT, "git が要ります")
+class CrawlLockTests(unittest.TestCase):
+    """CRAWL-01: 錠そのもの（scripts/crawl_lock.py）。手元の origin（bare）で確かめる。通信はしない。"""
+
+    NOW = 1_800_000_000
+    ME = {"run_id": "111", "run_attempt": "1", "event": "schedule", "workflow": "Refresh shop data"}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.origin = self.tmp / "origin.git"
+        self.run_git(self.tmp, "init", "--quiet", "--bare", str(self.origin))
+        seed = self.tmp / "seed"
+        seed.mkdir()
+        self.run_git(seed, "init", "--quiet")
+        (seed / "a.txt").write_text("a\n", encoding="utf-8")
+        self.run_git(seed, "add", "a.txt")
+        self.run_git(seed, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "seed")
+        self.run_git(seed, "push", "--quiet", str(self.origin), "HEAD:refs/heads/main")
+        self.work = self.clone("work")
+
+    def run_git(self, cwd, *args):
+        return subprocess.run([GIT, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+    def clone(self, name):
+        # Actions の checkout と同じ浅い写し
+        self.run_git(self.tmp, "clone", "--quiet", "--depth", "1", "--branch", "main", self.origin.as_uri(), name)
+        return self.tmp / name
+
+    def lock_on_origin(self, name="refresh"):
+        return json.loads(self.run_git(self.origin, "show", f"refs/heads/crawl-lock/{name}:lock.json"))
+
+    def put_lock(self, body: str, name="refresh"):
+        """origin の錠を、決めた中身に置き換える（壊れた錠の再現）。"""
+        blob = crawl_lock.git(self.origin, "hash-object", "-w", "--stdin", stdin=body).stdout.strip()
+        tree = crawl_lock.git(self.origin, "mktree", stdin=f"100644 blob {blob}\tlock.json\n").stdout.strip()
+        commit = self.run_git(self.origin, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                              "commit-tree", tree, "-m", "x").strip()
+        self.run_git(self.origin, "update-ref", f"refs/heads/crawl-lock/{name}", commit)
+
+    def test_first_run_takes_the_lock_and_the_next_must_wait_six_hours(self):
+        taken, _ = crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
+        self.assertTrue(taken)
+        lock = self.lock_on_origin()
+        self.assertEqual((lock["started_at"], lock["run_id"], lock["run_attempt"], lock["name"]),
+                         (self.NOW, "111", "1", "refresh"))
+        other = {**self.ME, "run_id": "222"}
+        for later in (0, 1, 60, 6 * 3600 - 1):
+            with self.subTest(later=later):
+                taken, message = crawl_lock.acquire(self.clone(f"w{later}"), "origin", "refresh", self.NOW + later, other)
+                self.assertFalse(taken)
+                self.assertIn("6 時間", message)
+                self.assertEqual(self.lock_on_origin()["run_id"], "111", "断られた実行は錠を書き換えない")
+        taken, _ = crawl_lock.acquire(self.clone("w6h"), "origin", "refresh", self.NOW + 6 * 3600, other)
+        self.assertTrue(taken)
+        self.assertEqual(self.lock_on_origin()["run_id"], "222")
+        self.assertEqual(len(self.run_git(self.origin, "rev-list", "refs/heads/crawl-lock/refresh").split()), 2)
+        # 木の中のファイルの名前は lock.json だけ（改行の文字が付いていない）
+        self.assertEqual(self.run_git(self.origin, "ls-tree", "--name-only", "refs/heads/crawl-lock/refresh").split("\n"),
+                         ["lock.json", ""])
+
+    def test_locks_of_different_names_are_separate(self):
+        self.assertTrue(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)[0])
+        self.assertTrue(crawl_lock.acquire(self.work, "origin", "ocr", self.NOW + 1, self.ME)[0])
+        self.assertFalse(crawl_lock.acquire(self.work, "origin", "ocr", self.NOW + 2, self.ME)[0])
+        with self.assertRaises(crawl_lock.LockError):
+            crawl_lock.acquire(self.work, "origin", "main", self.NOW, self.ME)
+
+    def test_two_runs_at_the_same_moment_take_it_only_once(self):
+        # 2 つ目の実行は、1 つ目が取る前の状態（錠なし）を見たまま push する
+        second = self.clone("second")
+        self.assertTrue(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)[0])
+        with mock.patch.object(crawl_lock, "read_lock", return_value=(None, None)):
+            taken, message = crawl_lock.acquire(second, "origin", "refresh", self.NOW, {**self.ME, "run_id": "222"})
+        self.assertFalse(taken)
+        self.assertIn("先に", message)
+        self.assertEqual(self.lock_on_origin()["run_id"], "111")
+        # 錠が既にある場合の同時（どちらも前の錠を見て、6 時間たったと判断した）
+        third, fourth = self.clone("third"), self.clone("fourth")
+        stale = crawl_lock.read_lock(fourth, "origin", "refresh")
+        late = self.NOW + 7 * 3600
+        self.assertTrue(crawl_lock.acquire(third, "origin", "refresh", late, {**self.ME, "run_id": "333"})[0])
+        with mock.patch.object(crawl_lock, "read_lock", return_value=stale):
+            taken, _ = crawl_lock.acquire(fourth, "origin", "refresh", late, {**self.ME, "run_id": "444"})
+        self.assertFalse(taken)
+        self.assertEqual(self.lock_on_origin()["run_id"], "333")
+
+    def test_broken_or_unreadable_lock_never_allows_a_crawl(self):
+        broken = ("not json", "[]", "{}", '{"started_at": "1800000000"}', '{"started_at": true}', '{"started_at": 0}',
+                  '{"started_at": -5}', '{"started_at": 1.5}', json.dumps({"started_at": self.NOW + 301}))
+        for body in broken:
+            with self.subTest(body=body):
+                self.put_lock(body)
+                with self.assertRaises(crawl_lock.LockError):
+                    crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
+                with self.assertRaises(crawl_lock.LockError):
+                    crawl_lock.confirm(self.work, "origin", "refresh", self.NOW, self.ME)
+        # lock.json の無いコミット
+        commit = self.run_git(self.origin, "rev-parse", "refs/heads/main").strip()
+        self.run_git(self.origin, "update-ref", "refs/heads/crawl-lock/refresh", commit)
+        with self.assertRaises(crawl_lock.LockError):
+            crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
+        # origin に届かない
+        with self.assertRaises(crawl_lock.LockError):
+            crawl_lock.acquire(self.work, "nowhere", "refresh", self.NOW, self.ME)
+        # 時計が少し（5 分以内）ずれているだけなら、壊れた錠ではなく「まだ 6 時間たっていない」
+        self.put_lock(json.dumps({"started_at": self.NOW + 300}))
+        self.assertFalse(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)[0])
+
+    def test_push_failure_is_an_error_not_a_permission_to_crawl(self):
+        real = crawl_lock.git
+
+        def failing_push(repo, *args, **kwargs):
+            if args[0] == "push":
+                return subprocess.CompletedProcess(args, 1, "", "network down")
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(crawl_lock, "git", side_effect=failing_push):
+            with self.assertRaises(crawl_lock.LockError):
+                crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
+
+    def test_confirm_accepts_only_the_run_and_attempt_that_took_the_lock(self):
+        with self.assertRaises(crawl_lock.LockError):
+            crawl_lock.confirm(self.work, "origin", "refresh", self.NOW, self.ME)
+        self.assertTrue(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)[0])
+        self.assertIn("この実行", crawl_lock.confirm(self.clone("job"), "origin", "refresh", self.NOW + 30, self.ME))
+        for other in ({**self.ME, "run_attempt": "2"}, {**self.ME, "run_id": "112"}, {**self.ME, "run_id": ""},
+                      {**self.ME, "run_attempt": ""}, {}):
+            with self.subTest(other=other):
+                with self.assertRaises(crawl_lock.LockError):
+                    crawl_lock.confirm(self.work, "origin", "refresh", self.NOW + 30, other)
+
+    def command(self, *args, **environ):
+        output = self.tmp / "github_output"
+        env = {**os.environ, "GITHUB_OUTPUT": str(output), "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1",
+               "PYTHONIOENCODING": "utf-8", **environ}
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "crawl_lock.py"), *args], cwd=self.work,
+                                env=env, capture_output=True, text=True, encoding="utf-8")
+        written = output.read_text(encoding="utf-8") if output.exists() else ""
+        output.unlink(missing_ok=True)
+        return result, written
+
+    def test_command_writes_yes_once_and_no_after_that(self):
+        result, written = self.command("acquire", "refresh")
+        self.assertEqual((result.returncode, written), (0, "crawl=yes\n"), result.stdout + result.stderr)
+        result, written = self.command("confirm", "refresh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result, written = self.command("confirm", "refresh", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::", result.stdout)
+        # すぐ後の実行（手動・定期・やり直し）は断られる。失敗ではない
+        result, written = self.command("acquire", "refresh", GITHUB_RUN_ID="10")
+        self.assertEqual((result.returncode, written), (0, "crawl=no\n"), result.stdout + result.stderr)
+        result, _ = self.command("status", "refresh")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("実行 9", result.stdout)
+
+    def test_command_error_writes_no_output_and_fails(self):
+        self.put_lock("broken")
+        result, written = self.command("acquire", "refresh")
+        self.assertEqual((result.returncode, written), (1, ""))
+        self.assertIn("::error::", result.stdout)
+        for args in (("acquire", "main"), ("acquire",), ("release", "refresh"), ("acquire", "refresh", "0")):
+            with self.subTest(args=args):
+                result, written = self.command(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(written, "")
 
 
 if __name__ == "__main__":

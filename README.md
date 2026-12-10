@@ -58,6 +58,18 @@ GitHub Actions が毎日 04:10（日本時間）に各チェーンの公式サ�
 
 手動検査：`python scripts/validate_data.py --stage sources --baseline HEAD`（ソース更新後）／`python scripts/validate_data.py --stage full --baseline origin/main`（変換後）。実際の移転・料金改定で検出された場合は公式サイトを確認し、必要なら検証ロジックを調整してください。自動的な閾値緩和はしません。
 
+### 巡回は 6 時間に 1 回まで（巡回の錠）
+
+公式サイトを巡回するワークフロー（`refresh.yml`・`ocr.yml`・`round1-b30.yml`）は、それぞれ **前の巡回の開始から 6 時間たつまで、次を始められません**。定期実行・手で動かした実行（`workflow_dispatch`）・やり直し（Re-run）のどれでも同じです。
+
+- 仕組み: 各ワークフローの最初のジョブ `gate` が `scripts/crawl_lock.py acquire <名前>` で錠を取ります。錠は origin のブランチ `crawl-lock/<名前>`（名前は `refresh`・`ocr`・`round1`）の `lock.json` で、最後に巡回を始めた時刻と実行の番号が入っています。巡回を始める前に、新しいコミットを force なしで push して取るので、同時に 2 つの実行が動いても 1 つしか通りません。ブランチの履歴が、巡回を始めた記録になります。
+- 6 時間たっていない実行は、`crawl=no` を出して巡回せずに終わります（失敗にはしません。実行の注記に、次に始められる時刻が出ます）。
+- 錠が読めない・壊れている・時刻が未来・push の結果が分からないときは、`gate` が失敗し、巡回は始まりません（安全側）。
+- 「失敗したジョブだけやり直す」は `gate` を流し直さないので、公式サイトに通信するジョブ（`refresh.yml`・`round1-b30.yml` の `update`、`ocr.yml` の `plan`）は、最初に `scripts/crawl_lock.py confirm <名前>` で、錠が自分の実行（同じ番号・同じやり直しの回）のものかを確かめ、違えば止まります。やり直すときは実行全体をやり直します（6 時間たっていなければ断られます）。
+- 間隔（6 時間）は `scripts/crawl_lock.py` の定数で、入力や環境変数では変えられません。次に始められる時刻は `python3 scripts/crawl_lock.py status refresh` で見られます（読むだけ）。
+- 錠は名前ごとに別です（`refresh.yml` の巡回と `ocr.yml` の画像の確かめは、別々に 6 時間に 1 回）。`banban-ocr.yml`（承認した 4 枚の画像だけを読む）と `proxy-probe.yml`（プロキシの確認）は巡回ではないので、錠はありません。
+- 錠が壊れて巡回が止まったとき: 原因を確かめたうえで、ブランチ `crawl-lock/<名前>` を消すと、次の実行が新しく取り直します（消すのは人の判断で行います。消すと 6 時間の決まりが 1 回外れます）。
+
 ### 知らせ（issue）
 
 - v2 の公開・OCR・配信の鮮度の失敗は、issue「[Data CI] Refresh requires attention」（`refresh.yml`）・「[Data CI] OCR or delivery freshness requires attention」（`ocr.yml`）に書き、実行も失敗（赤）にします。直った回に閉じます。
