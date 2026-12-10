@@ -428,6 +428,14 @@ def _jankara_same_period(item, old) -> bool:
     return ours is not JANKARA_PERIOD_UNDECIDED and theirs is not JANKARA_PERIOD_UNDECIDED and ours == theirs
 
 
+def _unread_plans(tables, kind) -> set:
+    """曜日の欄が空の行を読まなかったプラン（unread_days）の位置 (種類, 表の番号, プランの番号)"""
+    return {(kind, ti, pi)
+            for ti, table in enumerate(tables if isinstance(tables, list) else [])
+            if isinstance(table, dict) and isinstance(table.get("plans"), list)
+            for pi, plan in enumerate(table["plans"]) if isinstance(plan, dict) and plan.get("unread_days")}
+
+
 def _jankara(item, old, key, issues, *, quarantined=False):
     """quarantined: old が、隔離した店の「最後に検査を通った記録」（quarantine.json）のとき True（_validate_doc が決める）"""
     _location(item, key, issues)
@@ -460,7 +468,14 @@ def _jankara(item, old, key, issues, *, quarantined=False):
         if quarantined or _jankara_same_period(item, old):
             if sum(v is not None for v in old_values.values()) >= 5 and count < sum(v is not None for v in old_values.values()) * 0.65:
                 issues.append(f"{key}: 料金セルが大量に欠落")
-            _price_delta(old_values, values, key, issues)
+            # 曜日の欄が空の行を読まなかったプランは、残った行の位置が前後で合わない（1 行目が空なら後ろの行が前に詰まり、
+            # 平日と休日の金額を比べて「急騰」になる。公式の表が直った回は逆に「急落」）。どちらかの記録に印のあるプランは、
+            # 位置ごとの比べから外す（金額の上限などの検査は _price_values が行う。r12 の B-1）
+            skipped = set()
+            for kind in ("regular", "solo"):
+                skipped |= _unread_plans(item.get(kind), kind) | _unread_plans(_unrepeated(old.get(kind)), kind)
+            _price_delta({k: v for k, v in old_values.items() if k[:3] not in skipped},
+                         {k: v for k, v in values.items() if k[:3] not in skipped}, key, issues)
 
 
 def _bigecho_raw(item, old, key, issues):

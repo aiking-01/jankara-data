@@ -495,6 +495,68 @@ class UnreadDayRowsTest(unittest.TestCase):
         self.assertEqual([plan["name"] for plan in out["regular"][0]["plans"]], ["30分", "夕方フリータイム"])
         self.assertEqual([plan["name"] for plan in out["solo"][0]["plans"]], ["30分"])
 
+    def test_position_compare_skips_marked_plans(self):
+        # r12 の B-1: 1 行目の曜日の欄が空だと、後ろの行が前に詰まる。位置ごとの比べが平日と休日の金額を比べて店を外さないこと
+        def shop_with(days, unread=None, other=1000):
+            plan = {"name": "夕方フリータイム", "hours": "16時～21時", "last_entry": "", "days": days}
+            if unread:
+                plan["unread_days"] = unread
+            table = {"band": "昼", "customers": ["会員", "一般"], "note": "", "plans": [
+                {"name": "昼フリータイム", "hours": "10時～19時", "last_entry": "",
+                 "days": [{"day": "平日", "prices": {"会員": other, "一般": other + 50}}]}, plan]}
+            return {**self.shop(), "regular": [table], "solo": []}
+
+        weekday = {"day": "平日", "prices": {"会員": 400, "一般": 450}}
+        holiday = {"day": "金土日祝祝前", "prices": {"会員": 2000, "一般": 2100}}
+        full, shifted = shop_with([weekday, holiday]), shop_with([holiday], unread=1)
+        for new, old in ((shifted, full), (full, shifted)):  # 印が付いた回・公式の表が直った回
+            issues = []
+            validate_data._jankara(new, old, "96", issues)
+            self.assertEqual(issues, [])
+        # 印の無いプランは今までどおり比べる（印のあるプランがあっても、ほかのプランの急騰・急落は止める）
+        for new, old, word in ((shop_with([holiday], unread=1, other=3500), full, "急騰"),
+                               (shop_with([holiday], unread=1), shop_with([weekday, holiday], other=4400), "急落")):
+            issues = []
+            validate_data._jankara(new, old, "96", issues)
+            self.assertTrue(any(word in issue for issue in issues), issues)
+        # 印の無い記録どうしの位置のずれは、今までどおり止める
+        issues = []
+        validate_data._jankara(shop_with([holiday]), full, "96", issues)
+        self.assertTrue(any("急騰" in issue for issue in issues), issues)
+
+    def test_later_period_without_solo_tables_still_drops_the_plan(self):
+        # 12/18 以降: 1 名様のタブが空の期間は、直前の期間の 1 名様の表（印つき）を使う。その日の通常の表からも同じプランを外す
+        tabbed = self.shop()
+        later = [self.table("金日祝祝前")]
+        tabbed["period_tables"] = [{"label": "12/17まで の料金", "from": None, "to": "2026-12-17",
+                                    "regular": tabbed["regular"], "solo": tabbed["solo"]},
+                                   {"label": "12/18〜1/3 の料金", "from": "2026-12-18", "to": "2027-01-03",
+                                    "regular": later, "solo": []}]
+        tabbed["unperiod_tables"] = {"regular": [], "solo": []}
+        dec20 = 1797692400  # 2026-12-20 00:00 JST
+        out = publish.compact(publish.with_todays_periods({"updated_at": 0, "shops": [copy.deepcopy(tabbed)]}, dec20))["shops"][0]
+        self.assertEqual([[plan["name"] for plan in table["plans"]] for table in out["regular"]], [["30分"]])
+        self.assertEqual([[plan["name"] for plan in table["plans"]] for table in out["solo"]], [["30分"]])
+        self.assertIn("一部のプラン未掲載", out["alerts"])
+        # 公開する日の表に印が無ければ（印は後の期間タブにだけある）、その日の出力は印の無い記録と同じ
+        future = self.shop(solo_label="金日祝祝前")
+        future["period_tables"] = [{"label": "12/17まで の料金", "from": None, "to": "2026-12-17",
+                                    "regular": future["regular"], "solo": future["solo"]},
+                                   {"label": "12/18〜1/3 の料金", "from": "2026-12-18", "to": "2027-01-03",
+                                    "regular": [self.table("")], "solo": []}]
+        future["unperiod_tables"] = {"regular": [], "solo": []}
+        dec10 = 1796828400
+        got = publish.compact(publish.with_todays_periods({"updated_at": 0, "shops": [copy.deepcopy(future)]}, dec10))["shops"][0]
+        self.assertEqual(publish.json_bytes(got), publish.json_bytes(publish.compact_shop(
+            jankara_periods.for_publish(copy.deepcopy(future), date(2026, 12, 10)), 0)))
+        self.assertNotIn("一部のプラン未掲載", got["alerts"])
+
+    def test_fetch_lists_the_shops_with_unread_rows(self):
+        marked, plain = self.shop(), self.shop(solo_label="金日祝祝前")
+        deep = self.shop(solo_label="金日祝祝前")
+        deep["period_tables"] = [{"label": "x", "from": None, "to": "2026-12-17", "regular": [self.table("")], "solo": []}]
+        self.assertEqual(u.unread_day_shops({96: marked, 4: plain, 187: deep}), [96, 187])
+
     def test_unmarked_shop_is_returned_as_it_is(self):
         shop = self.shop(solo_label="金日祝祝前")
         self.assertIs(jankara_periods.without_unread_plans(shop), shop)

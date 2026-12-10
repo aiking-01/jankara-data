@@ -134,8 +134,11 @@ class ForcedShopTests(unittest.TestCase):
         ids = {name: f"be-{name}" for name in ("new", "q", "s", "a", "b", "c", "d")}
         records = {ids[name]: {"scope": prices.SCOPE, "sections": []} for name in "abcd"}
         records[ids["s"]] = {"scope": "old", "sections": []}
+        # update は今の時刻を自分で読む。試験の時刻（NOW）に固定する（固定しないと、実際の日付が NOW の 3 日後を過ぎた
+        # 2026-12-09 23:33 UTC から、b が「7 日を超えた店」の枠に入って落ちる）
         with mock.patch.object(prices, "load_previous", return_value=records), \
-                mock.patch.object(prices, "shop_ids", return_value=list(ids.values())):
+                mock.patch.object(prices, "shop_ids", return_value=list(ids.values())), \
+                mock.patch.object(prices.time, "time", return_value=NOW):
             chosen = self.plan("source/chain_prices.json", ids, lambda: prices.update(log=lambda *_: None))
         self.expect(chosen, ids)
 

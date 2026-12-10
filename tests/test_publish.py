@@ -106,8 +106,58 @@ class PublishFileTest(unittest.TestCase):
                 self.assertEqual(stale["checked_at"], 9999)
                 # その店の公式のページを最後に確かめた日時（seen）まで進める。確かめた記録の無い店は数えない
                 seen, _ = publish.publish_file(name, {"updated_at": 8, "shops": {}}, stale, self.dist, trust_count=True,
-                                               seen_at=lambda key: {"mb-0937": 12345}.get(key, 0))
+                                               seen_at=12345)
                 self.assertEqual((seen["checked_at"], seen["sha256"]), (12345, entry["sha256"]))
+
+    def test_zero_is_loud_only_on_the_run_that_loses_the_prices(self):
+        import contextlib
+        import io as _io
+        priced = {"regular": [{"band": "30分"}], "solo": []}
+        old = self.write_previous("megabig", {"mb-0937": priced})
+        out = _io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entry, _ = publish.publish_file("megabig", {"updated_at": 7, "shops": {}}, old, self.dist, trust_count=True)
+        self.assertIn("::error::megabig: 配れる店が 0", out.getvalue())
+        out = _io.StringIO()
+        with contextlib.redirect_stdout(out):
+            publish.publish_file("megabig", {"updated_at": 8, "shops": {}}, entry, self.dist, trust_count=True)
+        self.assertIn("::warning::megabig: 配れる店が 0", out.getvalue())
+        self.assertNotIn("::error::", out.getvalue())
+
+    def test_main_uses_the_latest_seen_time_of_the_whole_chain(self):
+        # 前回配った店（mb-0937）の取得が止まっても、同じチェーンのほかの店を確かめていれば確認日時は進む。先の時刻は使わない
+        import os
+        from unittest import mock
+        root = self.dist.parent / (self.dist.name + "_root")
+        (root / "build").mkdir(parents=True)
+        dist = root / "dist"
+        dist.mkdir()
+        files = {}
+        for name, shops in (("chains", [{"id": "mb-0937"}]), ("jankara", [{"id": 4, "checked_at": 100}]),
+                            ("megabig", {"mb-0937": {"regular": [{"band": "30分"}], "solo": []}})):
+            data = publish.encode({"schema_version": 1, "shops": shops})
+            (dist / f"{name}.json.xz").write_bytes(data)
+            files[name] = {"sha256": __import__("hashlib").sha256(data).hexdigest(), "size": len(data),
+                           "count": len(shops), "checked_at": 5}
+            (root / "build" / f"{name}.json").write_text(json.dumps({"updated_at": 7, "shops": shops}), encoding="utf-8")
+        (root / "build" / "megabig.json").write_text(json.dumps({"updated_at": 7, "shops": {}}), encoding="utf-8")
+        (dist / "manifest.json").write_text(json.dumps({"schema_version": 2, "files": files}), encoding="utf-8")
+        now = int(__import__("time").time())
+        state = {"files": {"source/megabig_prices.json": {"mb-0937": 1000, "mb-1101": now - 3600, "mb-9999": now + 10 ** 6}},
+                 "lists": {}, "tried": {}}
+        sources = {name: root / "build" / f"{name}.json" for name in ("chains", "jankara", "megabig")}
+        real = publish.publish_file  # 既定の出力先（本物の dist）に書かせない
+        with mock.patch.object(publish, "DIST", dist), mock.patch.object(publish, "SOURCES", sources), \
+                mock.patch.object(publish, "publish_file",
+                                  lambda name, document, old, **kw: real(name, document, old, dist, **kw)), \
+                mock.patch.object(publish.seen_state, "load", return_value=state), \
+                mock.patch.dict(os.environ, {"PUBLISH_VALIDATED": "1"}):
+            self.assertEqual(publish.main(), 0)
+        manifest = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))["files"]
+        self.assertEqual(json.loads(lzma.decompress((dist / "megabig.json.xz").read_bytes()))["shops"],
+                         {"mb-0937": {"regular": [], "solo": []}})
+        self.assertGreaterEqual(manifest["megabig"]["checked_at"], now - 3600)
+        self.assertLessEqual(manifest["megabig"]["checked_at"], now + 60)
 
     def test_zero_keeps_the_previous_file_when_it_must(self):
         priced = {"regular": [{"band": "30分"}], "solo": []}

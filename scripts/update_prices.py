@@ -782,6 +782,11 @@ def unread_notices(shops: dict[int, dict]) -> list[int]:
                   if "alert_texts" in shop and shop["alert_texts"] is None and not shop.get("closed"))
 
 
+def unread_day_shops(shops: dict[int, dict]) -> list[int]:
+    """曜日の欄が空の行を読まなかったプラン（UNREAD_DAYS）が、記録のどこか（期間タブの表を含む）にある店の番号"""
+    return sorted(number for number, shop in shops.items() if f'"{UNREAD_DAYS}"' in json.dumps(shop))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ジャンカラ料金表の自動更新")
     parser.add_argument("--start", type=int, default=1, help="開始番号 (既定: 1)")
@@ -814,6 +819,10 @@ def main() -> int:
         # 料金の欄が無い・告知が欄の外に移った店。v3 の変換はこれらの店を不明（period_undatable）にする
         print(f"::warning::特別料金の告知を読めなかった店 {len(unread)} 件（料金の欄が無いか、告知の語が欄の外にある）: "
               f"{unread[:20]}", flush=True)
+    marked = unread_day_shops(shops)
+    if marked:
+        # 配信 v2 はそのプランだけ載せず、v3 の変換は店を不明にする。多くの店で出たら、表の型が変わった疑いがある
+        print(f"::warning::曜日の欄が空の行があって読まなかったプランのある店 {len(marked)} 件: {marked[:20]}", flush=True)
     if failed:
         print(f"取得失敗の番号: {failed}", file=sys.stderr)
     if args.dry_run:

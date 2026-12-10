@@ -30,6 +30,8 @@ import seen  # scripts/ にある（隔離の状態を validate_data.py と同�
 
 REQUIRED = ("chains", "jankara")
 # 料金のファイルは、配れる店がなくなると publish.py が manifest に載せない（期間限定の料金や、長く確かめられない店を外した結果）。
+# ただし bigecho・megabig・maneki・kan は、アプリが manifest に必ず要るので載せ続ける（前回配った店を金額の無い記録にして配る。
+# 確認日時は、そのチェーンの店の公式のページを最後に確かめた日時まで進む）。
 # 載っているときは基本と同じ完全性検証を行う
 OPTIONAL = ("bigecho", "maneki", "kan", "megabig", "joyjoy", "joysound", "cotedazur", "banban", "round1", "utahiro")
 KNOWN = frozenset(REQUIRED + OPTIONAL)
