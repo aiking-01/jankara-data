@@ -4,7 +4,9 @@
 - 店の一覧（/shop/）は毎回 1 回読む。店のページは crawl_plan.py で 3 日に 1 回ずつ、古い順に読む。
   リクエストの間は 1 秒以上あける。閉店の日付を過ぎた店（店名の【YYYY/M/D閉店】）は読まない。
 - 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx、429）では前回の記録を残す。確認日時は進まないので、
-  続けば 14 日で publish.py が配らなくなる。429・403・503 のときは残りの店も取らない。
+  続けば 14 日で publish.py が配らなくなる。429・403・503 のときは残りの店も取らず、そのあと 2 日（続けば 7 日・30 日）は
+  メガビッグを取りに行かない（site_stop.py。記録は source/megabig_prices.json の最上位の stopped。店の一覧も読まない）。
+  待ちが明けた後も、最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 - ページは読めたのに料金表がない・読めない（404 も含む）ときは、その日のうちに料金なしの記録（missing）にする。
   前回の金額は残さない。記録は残すので、店数の減少として検査に止められない。
 - 一覧から消えた店と閉店した店は料金の記録を消す（店の一覧 chains.json の行は残す。理由は MAX_REMOVED を参照）。
@@ -33,6 +35,7 @@ from bs4 import BeautifulSoup, Comment
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import crawl_plan  # noqa: E402
 import net  # noqa: E402
+import site_stop  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CHAIN_FILE = ROOT / "chains.json"
@@ -62,7 +65,11 @@ BLOCKS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "dt", "dd", "caption", 
 
 
 class Stopped(Exception):
-    """公式サイトに断られた（429 など）。残りの店は取らない。"""
+    """公式サイトに断られた（403・429・503）。残りの店は取らない。status は止めの記録（site_stop.py）に書く。"""
+
+    def __init__(self, message: str, status: str = ""):
+        super().__init__(message)
+        self.status = status or message.split(":")[0]
 
 
 class Failed(Exception):
@@ -81,7 +88,7 @@ def fetch(fetcher: net.Fetcher, url: str) -> str:
     """HTML を読む。通信の失敗は requests の例外か Failed、締め切りは net.OutOfTime を投げる。"""
     response = fetcher.get(url, html=True)
     if response.status_code in STOP_CODES:
-        raise Stopped(f"HTTP {response.status_code}: {url}")
+        raise Stopped(f"HTTP {response.status_code}: {url}", f"HTTP {response.status_code}")
     if response.status_code in GONE_CODES:
         raise Gone(f"HTTP {response.status_code}: {url}")
     if response.status_code != 200:
@@ -319,6 +326,10 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
     old_prices = read_json(PRICE_FILE, {"schema_version": 1, "updated_at": 0, "shops": {}})
     previous = {row["id"]: row for row in old_chains.get("shops", []) if row.get("chain") == CHAIN}
     prices = dict(old_prices.get("shops", {}))
+    # 前に止められた記録（site_stop.py）。待っているあいだは、店の一覧も含めて 1 回も通信せず、元データも書き換えない
+    stopped, waiting = site_stop.check(old_prices.get("stopped"), now, log, CHAIN)
+    if waiting:
+        return True
     if not previous and prices:
         # 料金の記録はあるのに一覧の行がない＝ほかの手順が chains.json を書き直して行を落とした。その日に取った店の行だけを
         # 書くと、検査が店の数の減少で chains.json 全体を前回に戻してしまう（ICRITIC-01）
@@ -333,7 +344,14 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
     except net.OutOfTime:
         log("メガビッグ: 締め切りを過ぎたので取りません")
         return True
-    except (Stopped, Failed, Gone, requests.RequestException) as error:
+    except Stopped as error:
+        # 入口（店の一覧）で止められた。残りは取らず、止められた記録だけを書く（店の一覧 chains.json と料金は前回のまま）
+        stopped = site_stop.after_stop(stopped, error.status, now)
+        log(f"メガビッグ: 公式サイトに止められたので店の一覧も取りません ({error})")
+        log(f"メガビッグ: {site_stop.describe(stopped)}")
+        write_json(PRICE_FILE, site_stop.place(old_prices, stopped))
+        return False
+    except (Failed, Gone, requests.RequestException) as error:
         log(f"メガビッグ: 店の一覧を取れないので前回の記録を残します ({error})")
         return False
     earlier = {key: row.get("url") or f"https://megakara.jp/shop/{key[len(PREFIX):]}/"
@@ -362,7 +380,8 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
         record = prices.get(key)
         return record is not None and "missing" not in record and "notices" not in record
 
-    due = crawl_plan.due(targets, prices.get, SOURCE, now, force=stale_format)
+    # 止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
+    due = crawl_plan.due(targets, prices.get, SOURCE, now, force=stale_format, limit=site_stop.quota(stopped, now, len(targets)))
     failed = []
     for number, key in enumerate(due):
         time.sleep(DELAY)  # 一覧を読んだ直後も含め、リクエストの間を 1 秒以上あける
@@ -374,7 +393,9 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
             break
         except Stopped as error:
             failed.extend(due[number:])
+            stopped = site_stop.after_stop(stopped, error.status, now)
             log(f"メガビッグ {key}: 公式サイトに断られたので残りの店は前回の記録を残します ({error})")
+            log(f"メガビッグ: {site_stop.describe(stopped)}")
             break
         except Gone as error:
             if key in rows:  # 店の一覧にない店の料金の記録は作らない
@@ -409,11 +430,11 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
         "updated_at": old_chains.get("updated_at", 0) if failed else now,
         "shops": chain_rows,
     })
-    write_json(PRICE_FILE, {
+    write_json(PRICE_FILE, site_stop.place({
         "schema_version": 1,
         "updated_at": old_prices.get("updated_at", 0) if failed else now,
         "shops": dict(sorted(prices.items())),
-    })
+    }, stopped))
     readable = sum(1 for record in prices.values() if not record.get("missing"))
     log(f"メガビッグ: 今回 {len(due)} 店を確認、料金表 {readable}/{len(prices)} 店 (失敗 {len(failed)})")
     return not failed

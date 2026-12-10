@@ -89,7 +89,18 @@ def require_https(response):
 
 
 class FetchStopped(RuntimeError):
-    """Remote service rate-limited the crawler."""
+    """Remote service rate-limited the crawler. status は止められた理由（"HTTP 429" など。分かるときだけ。site_stop.py の記録に書く）"""
+
+    def __init__(self, message="", status=""):
+        super().__init__(message)
+        self.status = status
+
+
+class ListBlocked(FetchStopped):
+    """店の一覧・入口のページ（update_chains が読む一覧）が HTTP 403 だった。公式サイトに止められたとみなす（site_stop.py）。"""
+
+    def __init__(self, message=""):
+        super().__init__(message, "HTTP 403")
 
 
 def normalize(value):
@@ -113,11 +124,11 @@ def read_json(path, default):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def publish(filename, shops, updated_at):
+def publish(filename, shops, updated_at, stopped=None):
     DATA.mkdir(parents=True, exist_ok=True)
     destination = DATA / filename
     temporary = destination.with_suffix(".json.tmp")
-    payload = {"schema_version": 1, "updated_at": updated_at, "shops": shops}
+    payload = site_stop.place({"schema_version": 1, "updated_at": updated_at, "shops": shops}, stopped)
     temporary.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     os.replace(temporary, destination)
 
@@ -155,13 +166,16 @@ class RequestPacer:
             time.sleep(duration)
 
 
-def request(session, url, *, redirect=True):
+def request(session, url, *, redirect=True, entry=False):
     # Raise on throttling; never interpret blocked pages as deleted stores.
+    # entry=True は店の一覧・入口のページ。403 も止められたとみなして ListBlocked を投げる（読み直さない）
     for attempt in range(3):
         try:
             response = session.get(url, timeout=35, allow_redirects=redirect)
             if response.status_code in (429, 503):
-                raise FetchStopped(f"{response.status_code} {url}")
+                raise FetchStopped(f"{response.status_code} {url}", f"HTTP {response.status_code}")
+            if entry and response.status_code == 403:
+                raise ListBlocked(f"403 {url}")
             if response.status_code in (500, 502, 504):
                 raise requests.HTTPError(f"{response.status_code} {url}")
             # Some shop pages omit the charset; requests otherwise uses Latin-1.
@@ -416,7 +430,7 @@ def be_shops(session, delay, previous=()):
     old = {shop["id"]: shop for shop in previous}
     pacer = RequestPacer(delay)
     time.sleep(delay)
-    response = request(session, BIGECHO_API)
+    response = request(session, BIGECHO_API, entry=True)
     response.raise_for_status()
     items = response.json()["items"]
     output = []
@@ -486,7 +500,9 @@ def maneki_page(session, nonce, page, delay):
                 "paged": page, "per_page": 30, "pref": "", "city": "", "q": "",
             }, timeout=(10, 30))
             if response.status_code in (429, 503):
-                raise FetchStopped(f"Manekineko HTTP {response.status_code}")
+                raise FetchStopped(f"Manekineko HTTP {response.status_code}", f"HTTP {response.status_code}")
+            if response.status_code == 403:
+                raise ListBlocked(f"Manekineko HTTP 403 (page {page})")
             if response.status_code in (500, 502, 504):
                 raise requests.HTTPError(f"Manekineko HTTP {response.status_code} (page {page})")
             response.raise_for_status()
@@ -503,7 +519,7 @@ def maneki_page(session, nonce, page, delay):
 
 def maneki_urls(session, delay):
     time.sleep(max(delay, MANEKI_DELAY))
-    html = request(session, MANEKI_URL).text
+    html = request(session, MANEKI_URL, entry=True).text
     found = re.search(r"LOC_AJAX\s*=\s*(\{.*?\})", html)
     if not found:
         raise ValueError("Manekineko pagination token missing")
@@ -523,8 +539,9 @@ def maneki_urls(session, delay):
     raise ValueError("Manekineko exceeded pagination limit")
 
 
-def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pacer=None):
-    """Skip known shop pages, fetch only new shops concurrently, preserve order."""
+def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pacer=None, stop_on_403=False):
+    """Skip known shop pages, fetch only new shops concurrently, preserve order.
+    stop_on_403 は、店のページの 403 を公式サイトに止められたとみなす（まねきねこ。site_stop.py）。"""
     urls = list(dict.fromkeys(urls))
     # 予約ページを読む前に保存した店は、1 回だけ読み直す。
     # ただし古いパーサーで郵便マークが混入した店は、reserveの有無にかかわらず
@@ -541,6 +558,7 @@ def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pac
     unavailable = []
     unlisted = []
     cancelled = threading.Event()
+    limited = []
     pacer = pacer or RequestPacer(delay)
 
     def fetch_one(url):
@@ -551,6 +569,8 @@ def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pac
             return url, None, "stopped"
         try:
             resp = request(worker_session(), url)
+            if stop_on_403 and resp.status_code == 403:
+                raise ListBlocked(f"403 {url}")
             # The site's sitemap can contain retired stores. A genuine 404/410
             # is not a parser/network failure; only skip this individual URL.
             if resp.status_code in (404, 410):
@@ -563,6 +583,7 @@ def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pac
                 raise ValueError("Shop page format changed")
             return url, result, ""
         except FetchStopped as exc:
+            limited.append(exc)
             cancelled.set()
             return url, None, f"limited: {exc}"
         except (requests.RequestException, ValueError) as exc:
@@ -583,7 +604,7 @@ def details(urls, parser, previous, session, delay, *, allow_unlisted=False, pac
             if index % 50 == 0:
                 print(f"New shop details: {index}/{len(unknown)}", flush=True)
     if cancelled.is_set():
-        raise FetchStopped("Shop detail requests were rate-limited")
+        raise FetchStopped("Shop detail requests were rate-limited", limited[0].status if limited else "")
     if failures:
         raise ValueError(f"{len(failures)} shop details failed; keeping previous chain data")
     # Fail closed if too many URLs disappeared: probable broken sitemap or blocking.
@@ -615,7 +636,7 @@ def parse_joysound(url, markup):
 
 def joysound_shops(session, previous, delay):
     """Recheck newly listed or modified shops, retaining unchanged entries."""
-    resp = request(session, JOYSOUND_SITEMAP)
+    resp = request(session, JOYSOUND_SITEMAP, entry=True)
     resp.raise_for_status()
     modified = dict(JOYSOUND_ENTRY.findall(resp.text))
     if not modified:
@@ -638,7 +659,7 @@ def parse_cotedazur(markup):
 
 def cotedazur_shops(session, delay, previous=()):
     """一覧の XML に予約ページがないので、まだ分からない店だけ店のページを読む。"""
-    resp = request(session, f"{COTE_BASE}/branch/data/branch/shopinfo.xml")
+    resp = request(session, f"{COTE_BASE}/branch/data/branch/shopinfo.xml", entry=True)
     resp.raise_for_status()
     shops = parse_cotedazur(resp.text)
     if not shops:
@@ -650,7 +671,7 @@ def cotedazur_shops(session, delay, previous=()):
             shop["reserve"] = old[shop["id"]]["reserve"]
             continue
         pacer.wait()
-        page = request(session, shop["url"])
+        page = request(session, shop["url"], entry=True)  # コート・ダジュールは 403 を店のページでも止められたとみなす
         if page.status_code in (404, 410):
             continue
         page.raise_for_status()
@@ -792,12 +813,12 @@ def parse_joyjoy(url, markup):
 def joyjoy_shops(session, previous, delay):
     pacer = RequestPacer(delay)
     pacer.wait()
-    top = request(session, f"{JOYJOY_BASE}/")
+    top = request(session, f"{JOYJOY_BASE}/", entry=True)
     top.raise_for_status()
     slugs = {}
     for area in dict.fromkeys(re.findall(r'href="/store/index/(\d+)"', top.text)):
         pacer.wait()
-        resp = request(session, f"{JOYJOY_BASE}/store/index/{area}")
+        resp = request(session, f"{JOYJOY_BASE}/store/index/{area}", entry=True)
         resp.raise_for_status()
         slugs.update(dict.fromkeys(JOYJOY_LINK.findall(resp.text)))
     if not slugs:
@@ -877,6 +898,25 @@ def utahiroba_shops(session, previous, delay):
                    session, delay, pacer=pacer)
 
 
+# 公式サイトに止められたとき（site_stop.py）の記録がある元データ（source の中）。チェーン → ファイル名。
+# 待っているあいだは、そのチェーンの店の一覧も取り直さない
+STOP_FILES = {"ビッグエコー": "chain_prices.json", "まねきねこ": "maneki_prices.json", "JOYSOUND": "joysound_prices.json",
+              "コート・ダジュール": "cotedazur_prices.json", "JOYJOY": "joyjoy_prices.json", "歌広場": "utahiro_prices.json"}
+# 店の一覧の取得が止められたとき、止められた記録を元データに書かないチェーン。歌広場は同じ回の料金の取得が 1 件目で受けて記録する
+NO_STOP_NOTE = ("歌広場",)
+
+
+def note_stop(chain, error):
+    """店の一覧の取得が公式サイトに止められた（429・503、または一覧・入口が 403）。そのチェーンの元データに記録して、
+    同じ回の料金の取得と次の回からの一覧・料金の取得を待たせる（site_stop.py）。ファイルが無い・読めないときは書かない。"""
+    if chain not in STOP_FILES or chain in NO_STOP_NOTE:
+        return
+    record = site_stop.record_into(ROOT / "source" / STOP_FILES[chain], getattr(error, "status", "") or "HTTP 429/503",
+                                   int(time.time()))
+    if record:
+        print(f"{chain}: {site_stop.describe(record)}", flush=True)
+
+
 def update_chains(delay=DELAY):
     old_doc = read_json(DATA / "chains.json", {"updated_at": 0, "shops": []})
     old = old_doc["shops"]
@@ -889,7 +929,12 @@ def update_chains(delay=DELAY):
     for chain in chains:
         previous = [s for s in old if s["chain"] == chain]
         try:
-            if chain == "ビッグエコー":
+            # 料金の取得が公式サイトに止められて待っているあいだ（site_stop.py）は、店の一覧も取り直さない
+            stopped = site_stop.load_from(ROOT / "source" / STOP_FILES[chain]) if chain in STOP_FILES else None
+            if site_stop.active(stopped, int(time.time())):
+                print(f"{chain}: {site_stop.describe(stopped)}。店の一覧も取り直しません", flush=True)
+                current = previous
+            elif chain == "ビッグエコー":
                 current = be_shops(session, delay, previous)
             elif chain == "カラオケ館":
                 time.sleep(delay)
@@ -901,7 +946,7 @@ def update_chains(delay=DELAY):
                 current = details(urls, parse_kan, previous, session, delay)
             elif chain == "まねきねこ":
                 current = details(maneki_urls(session, delay), parse_maneki, previous, session, delay,
-                                  allow_unlisted=True)
+                                  allow_unlisted=True, stop_on_403=True)
             elif chain == "JOYSOUND":
                 current = joysound_shops(session, previous, delay)
             elif chain == "コート・ダジュール":
@@ -915,13 +960,7 @@ def update_chains(delay=DELAY):
             elif chain == "CLUB DAM":
                 current = clubdam_shops(session, previous, delay)
             elif chain == "歌広場":
-                # 料金の取得が公式サイトに止められて待っているあいだ（site_stop.py）は、店の一覧も取り直さない
-                stopped = site_stop.load_from(ROOT / "source" / "utahiro_prices.json")
-                if site_stop.active(stopped, int(time.time())):
-                    print(f"歌広場: {site_stop.describe(stopped)}。店の一覧も取り直しません", flush=True)
-                    current = previous
-                else:
-                    current = utahiroba_shops(session, previous, delay)
+                current = utahiroba_shops(session, previous, delay)
             else:
                 raise AssertionError(f"Unsupported chain {chain}")
             if not current or len(current) < 0.8 * len(previous):
@@ -930,6 +969,8 @@ def update_chains(delay=DELAY):
             failures.append(chain)
             current = previous
             print(f"{chain}: failed ({exc}); old data retained", flush=True)
+            if isinstance(exc, FetchStopped):
+                note_stop(chain, exc)
         print(f"{chain}: {len(current)} shops", flush=True)
         results.extend(current)
     # ここで取り直さないチェーン（メガビッグは update_megabig.py が毎回一覧を読む）の行は前回の一覧から引き継ぐ。
@@ -997,6 +1038,11 @@ def parse_be_price(markup):
 
 
 def update_be_prices(delay=DELAY):
+    # 手で動かす入口。料金の取得が公式サイトに止められて待っているあいだ（site_stop.py）は、取りに行かない
+    stopped = site_stop.load_from(ROOT / "source" / STOP_FILES["ビッグエコー"])
+    if site_stop.active(stopped, int(time.time())):
+        print(f"ビッグエコー: {site_stop.describe(stopped)}", flush=True)
+        return True
     chains = read_json(DATA / "chains.json", {"shops": []})["shops"]
     ids = sorted(s["id"] for s in chains if s["chain"] == "ビッグエコー")
     if not ids:
@@ -1055,7 +1101,7 @@ def update_be_prices(delay=DELAY):
     if current_tables == 0 or current_tables < 0.8 * previous_tables:
         raise ValueError(f"Big Echo table count unexpectedly decreased: {previous_tables} -> {current_tables}")
     publish("chain_prices.json", dict(sorted(selected.items())),
-            old_doc["updated_at"] if errors else int(time.time()))
+            old_doc["updated_at"] if errors else int(time.time()), site_stop.read(old_doc.get("stopped")))
     print(f"Big Echo: {current_tables}/{len(ids)} with 30min tables; failed={len(errors)}", flush=True)
     return not errors
 

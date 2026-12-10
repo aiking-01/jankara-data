@@ -12,7 +12,10 @@
   それでもだめなとき、5xx、途中で切れた JSON は通信の失敗として前回の記録を残す
   （確かめた日時は進まないので、14 日で publish.py が配らなくなる）。通信の失敗が 5 店続いたら残りは取らない。
 - 料金JSONがない（404）、または取れたのに読めないときは、前回の金額を残さず「料金なし」の記録にする。
-- 403 / 429 / 503 は公式サイトの制限とみなして、残りの店は取らない。
+- 403 / 429 / 503 は公式サイトの制限とみなして、残りの店は取らず、そのあと 2 日（続けば 7 日・30 日）はコート・ダジュールを
+  取りに行かない（site_stop.py。記録は source/cotedazur_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。
+  待ちが明けた後も、最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分。料金表が変わったときの
+  「通常料金の店の取り直し」も含めて）まで。
 - 締め切り（CRAWL_DEADLINE）を過ぎたら、残りの店は取らずに、取れた分を保存して終わる。
 """
 from __future__ import annotations
@@ -30,6 +33,7 @@ import requests
 
 import crawl_plan
 import net
+import site_stop
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_FILE = ROOT / "source" / "cotedazur_prices.json"
@@ -46,7 +50,9 @@ PRICE_FIELD = re.compile(r"(?:_30|_tax|_normal|_student|_ordinary)$|^ftfd_")
 
 
 class Throttled(Exception):
-    pass
+    def __init__(self, message: str = "", status: str = ""):
+        super().__init__(message)
+        self.status = status or message.split(" (")[0]
 
 
 def load_shops() -> dict[str, dict]:
@@ -138,9 +144,9 @@ def plan_changed(old: dict | None, record: dict) -> bool:
     return bool(old and old.get("price_plan")) and record.get("price_plan") != old.get("price_plan")
 
 
-def save(shops: dict, updated_at: int) -> None:
-    payload = {"schema_version": SCHEMA_VERSION, "updated_at": updated_at,
-               "shops": dict(sorted(shops.items()))}
+def save(shops: dict, updated_at: int, stopped: dict | None = None) -> None:
+    payload = site_stop.place({"schema_version": SCHEMA_VERSION, "updated_at": updated_at,
+                               "shops": dict(sorted(shops.items()))}, stopped)
     temp = DATA_FILE.with_suffix(".json.tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8", newline="")
     os.replace(temp, DATA_FILE)
@@ -173,7 +179,7 @@ def fetch_one(fetcher: net.Fetcher, shop_id: str, shop: dict, previous: dict | N
     response = fetcher.get(url, headers=headers)
     status = response.status_code
     if status in THROTTLED_CODES:
-        raise Throttled(f"HTTP {status}")
+        raise Throttled(f"HTTP {status}", f"HTTP {status}")
     if status >= 500:
         raise requests.HTTPError(f"HTTP {status}")
     if status == 304:
@@ -216,11 +222,18 @@ def update(log=print) -> bool:
     previous = previous_doc["shops"]
     current = {shop_id: previous[shop_id] for shop_id in shops if shop_id in previous}
     now = int(time.time())
-    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）
-    queue = crawl_plan.due(list(shops), previous.get, SOURCE, now)
+    # 前に止められた記録（site_stop.py）。待っているあいだは、1 回も通信せず、元データも書き換えない
+    site, waiting = site_stop.check(previous_doc.get("stopped"), now, log, "コート・ダジュール")
+    if waiting:
+        return True
+    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても
+    # 1 回に取る店（料金表が変わったときの取り直しも含む）は普段の割り当てまで
+    limit = site_stop.quota(site, now, len(shops))
+    queue = crawl_plan.due(list(shops), previous.get, SOURCE, now, limit=limit)
     fetcher = net.Fetcher(USER_AGENT, label="コート・ダジュール")
     verified = unsupported = failures = streak = 0
     stopped = ""
+    blocked = False  # 今回、公式サイトに止められた
     rechecked = False
     index = 0
     while index < len(queue):
@@ -237,6 +250,8 @@ def update(log=print) -> bool:
             break
         except Throttled as error:
             stopped = f"公式サイトの制限で停止 ({error})。残りの {len(queue) - index} 店は今回は取りません"
+            site = site_stop.after_stop(site, error.status, now)
+            blocked = True
             failures += len(queue) - index
             break
         except requests.RequestException as error:
@@ -259,14 +274,17 @@ def update(log=print) -> bool:
             # 失敗が続いて間をあけている店は crawl_plan.py が外す
             rechecked = True
             rest = [key for key in shops if key not in queue and deliverable(current.get(key))]
-            more = crawl_plan.due(rest, previous.get, SOURCE, now, force=lambda key: True) if rest else []
+            more = crawl_plan.due(rest, previous.get, SOURCE, now, force=lambda key: True,
+                                  limit=None if limit is None else max(0, limit - len(queue))) if rest else []
             if more:
                 log(f"  {shop_id} の料金表が変わったので、通常料金の {len(more)} 店も今回確かめます")
                 queue = queue + [key for key in more if key not in queue]
     if stopped:
         log(f"  {stopped}")
+        if blocked:
+            log(f"コート・ダジュール: {site_stop.describe(site)}")
     complete = not failures and not stopped
-    save(current, int(time.time()) if complete else previous_doc["updated_at"])
+    save(current, int(time.time()) if complete else previous_doc["updated_at"], site)
     log(f"コート・ダジュール: {len(current)}/{len(shops)} 店 (今回 {len(queue)} 店: 確認 {verified}、料金なし {unsupported}、"
         f"失敗 {failures}、通信 {fetcher.bytes / 1e6:.1f}MB)")
     return failures == 0

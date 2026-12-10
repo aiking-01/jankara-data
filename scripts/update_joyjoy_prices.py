@@ -8,6 +8,10 @@
 - 料金行の見出し、時間・曜日、説明、注記は、知っている文言（許可リスト）だけ。知らない文が 1 つでもあれば取り込まない。
 - 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx、429 など）だけは前回の記録を残す。
   確認日時が進まないので、続けば publish.py が 14 日で配らなくなる。
+- 公式サイトに止められたとき（429・503、または別々の店のページで 403 が 3 店続いたとき。1 店だけの 403 は店ごとの失敗で、あいだに
+  ページの応答が 1 回でも取れれば数え直す）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は JOYJOY を取りに行かない
+  （site_stop.py。記録は source/joyjoy_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。待ちが明けた後も、
+  最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 - ページは取れたのに料金表がない・読めない・知らない文がある・開店前の店、別のページや別のホストへ転送された店は、
   その日のうちに料金なしの記録（rates が空で、withdrawn に理由）にする。前回の最低価格は配らない。
 - 前回から倍・半分を超えて変わった最低価格は、その日は料金なしにし、次に同じ値を読んだら受け入れる。
@@ -31,6 +35,7 @@ from bs4 import BeautifulSoup, Comment, NavigableString
 
 import crawl_plan
 import net
+import site_stop
 import update_chains
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,6 +91,10 @@ BLOCKS = ("p", "div", "li", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"
 
 class Throttled(RuntimeError):
     pass
+
+
+class Forbidden(requests.HTTPError):
+    """店のページが HTTP 403。1 店だけなら店ごとの失敗。別々の店で続いたら止められたとみなす（site_stop.Streak）。"""
 
 
 def normalize(value: str) -> str:
@@ -420,12 +429,17 @@ def settle(record: dict, before: dict | None, now: int) -> dict:
     return held
 
 
-def fetch_shop(fetcher: net.Fetcher, url: str, now: int) -> dict:
-    """1 店を取って記録を返す。通信の失敗は例外（requests.RequestException、Throttled、net.OutOfTime）"""
+def fetch_shop(fetcher: net.Fetcher, url: str, now: int, streak: "site_stop.Streak | None" = None) -> dict:
+    """1 店を取って記録を返す。通信の失敗は例外（requests.RequestException、Throttled、net.OutOfTime）。403 は Forbidden。
+    streak は 403 の数え方。403 でも 429・503・5xx でもない応答が取れたら数え直す。"""
     response = fetcher.get(url, html=True)
     status = response.status_code
     if status in (429, 503):
         raise Throttled(f"HTTP {status}")
+    if status == 403:
+        raise Forbidden("HTTP 403")
+    if status < 500 and streak is not None:
+        streak.ok()
     if status in (404, 410):
         return withdrawn(url, f"店舗ページがありません (HTTP {status})", now)
     if status != 200:
@@ -469,9 +483,9 @@ def load_held() -> dict[str, dict]:
     return {key: item for key, item in held.items() if isinstance(item, dict)} if isinstance(held, dict) else {}
 
 
-def save(shops: dict[str, dict], updated_at: int) -> None:
+def save(shops: dict[str, dict], updated_at: int, stopped: dict | None = None) -> None:
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops}
+    payload = site_stop.place({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops}, stopped)
     temporary = DATA_FILE.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
                          encoding="utf-8", newline="")
@@ -494,6 +508,10 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
     previous = {key: value for key, value in stored.items() if key in joyjoy}
     previous_updated_at = document.get("updated_at", 0)
     now = int(time.time())
+    # 前に止められた記録（site_stop.py）。待っているあいだは、1 回も通信せず、元データも書き換えない
+    site, waiting = site_stop.check(document.get("stopped"), now, log, "JOYJOY")
+    if waiting:
+        return True
     shops = dict(previous)
 
     # 店の一覧から外れた（閉店した）店が多いと、元データの店数が減るので、validate_data.py の
@@ -501,7 +519,7 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
     # そうなると今日料金なしにした店の前回の最低価格まで戻るので、その日は取らずに閉店した店を外すだけにする
     closed = len(stored) - len(previous)
     if closed > 2 and len(previous) < len(stored) * 0.95:
-        save(previous, previous_updated_at)
+        save(previous, previous_updated_at, site)
         log(f"JOYJOY: 店の一覧から {closed} 店が外れたので、今回は取らずに外すだけにします (残り {len(previous)} 店)")
         return True
 
@@ -511,10 +529,13 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
         return shops.get(key) or held.get(key)
 
     # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。記録の URL が店の一覧と違う店は毎回取る。
-    # 検査で外された店も、隔離された記録の確認日時で間隔を決める（毎日は取らない）
+    # 検査で外された店も、隔離された記録の確認日時で間隔を決める（毎日は取らない）。止められてから日の浅いあいだ
+    # （site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
+    limit = site_stop.quota(site, now, len(joyjoy))
     due = crawl_plan.due(list(joyjoy), last_record, "source/joyjoy_prices.json", now,
                          force=lambda key: last_record(key) is not None
-                         and last_record(key).get("page") != joyjoy[key].get("url"))
+                         and last_record(key).get("page") != joyjoy[key].get("url"),
+                         **({} if limit is None else {"limit": limit}))
     # 通信の失敗は crawl_plan.py が 1、2、4、7 日あけて取り直すので、その場での読み直しは 1 回まで
     fetcher = fetcher or net.Fetcher(USER_AGENT, label="JOYJOY", attempts=ATTEMPTS)
 
@@ -523,6 +544,8 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
 
     failed = fetched = dropped = in_a_row = 0
     stopped = ""
+    blocked = False  # 今回、公式サイトに止められた
+    forbidden = site_stop.Streak()
     for index, key in enumerate(due):
         url = joyjoy[key].get("url", "")
         if not url.startswith(f"https://{ALLOWED_HOST}/store/view/"):
@@ -532,14 +555,31 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
         if index:
             pause(DELAY)
         try:
-            record = fetch_shop(fetcher, url, int(time.time()))
+            record = fetch_shop(fetcher, url, int(time.time()), forbidden)
         except net.OutOfTime:
             stopped = f"締め切りを過ぎたので残り {len(due) - index} 店は取りません"
             break
         except Throttled as error:
             failed += 1
             stopped = f"公式サイトの制限 ({error}) で残り {len(due) - index - 1} 店は取りません"
+            site = site_stop.after_stop(site, str(error), now)
+            blocked = True
             break
+        except Forbidden as error:
+            # 1 店だけの 403 は店ごとの失敗。別々の店で続けて 403 なら、止められたとみなして残りを取らない
+            blocked_now = forbidden.forbidden(key)
+            log(f"  取得失敗 {key} ({error}。別々の店で {forbidden.count} 店続いています)")
+            failed += 1
+            in_a_row += 1
+            if blocked_now:
+                stopped = f"別々の店で 403 が {forbidden.count} 店続いたので、公式サイトに止められたとみなし、残り {len(due) - index - 1} 店は取りません"
+                site = site_stop.after_stop(site, str(error), now)
+                blocked = True
+                break
+            if in_a_row >= FAILURES_IN_A_ROW:
+                stopped = f"通信の失敗が {in_a_row} 店続いたので、残り {len(due) - index - 1} 店は取りません"
+                break
+            continue
         except requests.RequestException as error:
             log(f"  取得失敗 {key} ({type(error).__name__}: {str(error)[:120]})")
             failed += 1
@@ -556,13 +596,15 @@ def update(log=print, *, fetcher: net.Fetcher | None = None, pause=time.sleep) -
             dropped += 1
             log(f"  料金なし {key} ({record['withdrawn']})")
         if fetched % SAVE_EVERY == 0:
-            save(keep(), previous_updated_at)
+            save(keep(), previous_updated_at, site)
 
     if stopped:
         log(f"  {stopped}")
+        if blocked:
+            log(f"  JOYJOY: {site_stop.describe(site)}")
     shops = keep()
     updated_at = now if not failed and not stopped else previous_updated_at
-    save(shops, updated_at)
+    save(shops, updated_at, site)
     log(f"JOYJOY: 最低料金 {rate_count(shops)}/{len(joyjoy)} 店 (今回取得 {fetched}、料金なし {dropped}、"
         f"失敗 {failed}、通信 {fetcher.bytes // 1024} KB)")
     return not failed

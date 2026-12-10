@@ -46,7 +46,9 @@ REFRESHED = frozenset({"jankara", "bigecho", "maneki", "megabig",
 # 公式サイトに止められて待っているチェーン（site_stop.py）は、待っているあいだ確認日時が進まない。意図した待ちなので、
 # 鮮度の失敗にせず ::warning:: にする（失敗にすると毎日 issue に書かれ、止めの記録を消して取りに行かせる誘因になる）。
 # 待ちが明けた後、次の巡回で確認日時が進むまでの猶予が STOP_GRACE。名前 → 止めの記録のある元データ（source の中）
-STOP_FILES = {"utahiro": "utahiro_prices.json"}
+STOP_FILES = {"utahiro": "utahiro_prices.json", "bigecho": "chain_prices.json", "maneki": "maneki_prices.json",
+              "megabig": "megabig_prices.json", "joysound": "joysound_prices.json", "joyjoy": "joyjoy_prices.json",
+              "cotedazur": "cotedazur_prices.json"}
 STOP_GRACE = 36 * 3600
 
 

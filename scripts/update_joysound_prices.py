@@ -14,6 +14,10 @@
 - unverified: 旧形式の記録で、取り直せなかった（期間告知や問い合わせを確かめていない）
 通信の失敗（タイムアウト、接続エラー、5xx、429、公式の店舗ページではない応答）のときだけ前回の記録を残す。
 seen.json の日時が進まないので、14 日確かめられなければ publish.py が配らなくなる。
+公式サイトに止められたとき（429・503、または別々の店のページで 403 が 3 店続いたとき。1 店だけの 403 は店ごとの失敗で、あいだに
+ページの応答が 1 回でも取れれば数え直す）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は JOYSOUND を取りに行かない
+（site_stop.py。記録は source/joysound_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。待ちが明けた後も、
+最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ import requests
 
 import crawl_plan
 import net
+import site_stop
 from bs4 import BeautifulSoup
 
 import update
@@ -73,6 +78,10 @@ class Throttled(RuntimeError):
 
 class FetchFailed(RuntimeError):
     """通信の失敗。前回の記録を残す。"""
+
+
+class Forbidden(FetchFailed):
+    """店のページが HTTP 403。1 店だけなら店ごとの失敗。別々の店で続いたら止められたとみなす（site_stop.Streak）。"""
 
 
 def clean(text: str | None) -> str:
@@ -395,9 +404,9 @@ def load_json(path: Path, default: dict) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
 
-def save(shops: dict[str, dict], updated_at: int) -> None:
+def save(shops: dict[str, dict], updated_at: int, stopped: dict | None = None) -> None:
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops},
+    payload = json.dumps(site_stop.place({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops}, stopped),
                          ensure_ascii=False, separators=(",", ":"))
     temp = DATA_FILE.with_suffix(".json.tmp")
     temp.write_text(payload + "\n", encoding="utf-8", newline="")
@@ -409,14 +418,19 @@ def official_page(page: str) -> bool:
     return parts.scheme == "https" and parts.hostname == "shop.joysound.com" and parts.path.startswith("/shop/")
 
 
-def fetch_html(fetcher: net.Fetcher, page: str) -> str:
-    """1 店のページを 1 回取る。通信の失敗は FetchFailed / Throttled / requests の例外。
-    ページがない（404・別のページへの転送）ときは ValueError（料金なしにする）。"""
+def fetch_html(fetcher: net.Fetcher, page: str, streak: "site_stop.Streak | None" = None) -> str:
+    """1 店のページを 1 回取る。通信の失敗は FetchFailed / Throttled / requests の例外。403 は Forbidden（読み直さない）。
+    ページがない（404・別のページへの転送）ときは ValueError（料金なしにする）。
+    streak は 403 の数え方。403 でも 429・503・5xx でもない応答が取れたら数え直す。"""
     if not official_page(page):
         raise ValueError(f"公式の JOYSOUND 店舗ページの URL ではありません: {page}")
     response = fetcher.get(page, html=True)  # 通信の失敗は net.Fetcher が新しい接続で読み直す
     if response.status_code in THROTTLED_CODES:
         raise Throttled(f"HTTP {response.status_code}")
+    if response.status_code == 403:
+        raise Forbidden("HTTP 403")
+    if response.status_code < 500 and streak is not None:
+        streak.ok()
     if response.status_code >= 500:
         raise FetchFailed(f"HTTP {response.status_code}")
     if response.status_code in (404, 410):
@@ -460,24 +474,46 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
     old_doc = load_json(DATA_FILE, {"updated_at": 0, "shops": {}})
     previous = old_doc.get("shops", {})
     now = int(time.time()) if now is None else now
+    # 前に止められた記録（site_stop.py）。待っているあいだは、1 回も通信せず、元データも書き換えない
+    site, waiting = site_stop.check(old_doc.get("stopped"), now, log, "JOYSOUND")
+    if waiting:
+        return True
     selected = {key: previous[key] for key in listed if key in previous}
-    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。旧形式・URL の変更・期間告知の終わった店は毎回取る
+    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。旧形式・URL の変更・期間告知の終わった店は毎回取る。
+    # 止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
     due = crawl_plan.due(list(listed), selected.get, "source/joysound_prices.json", now,
-                         force=lambda key: needs_refresh(selected.get(key), listed[key], now))
+                         force=lambda key: needs_refresh(selected.get(key), listed[key], now),
+                         limit=site_stop.quota(site, now, len(listed)))
     fetcher = fetcher or net.Fetcher(USER_AGENT, label="JOYSOUND")
     failures, streak = [], 0
+    forbidden = site_stop.Streak()
     try:
         for index, key in enumerate(due):
             if index:
                 time.sleep(DELAY)
             try:
-                html = fetch_html(fetcher, listed[key])
+                html = fetch_html(fetcher, listed[key], forbidden)
                 selected[key] = parse_page(html, listed[key], now)
                 streak = 0
             except Throttled as exc:
                 failures.append(key)
+                site = site_stop.after_stop(site, str(exc), now)
                 log(f"JOYSOUND {key}: 公式サイトに断られたので、残りの店は今回は取りません ({exc})")
+                log(f"JOYSOUND: {site_stop.describe(site)}")
                 break
+            except Forbidden as exc:
+                # 1 店だけの 403 は店ごとの失敗。別々の店で続けて 403 なら、止められたとみなして残りを取らない
+                failures.append(key)
+                streak += 1
+                if forbidden.forbidden(key):
+                    site = site_stop.after_stop(site, str(exc), now)
+                    log(f"JOYSOUND {key}: 別々の店で 403 が {forbidden.count} 店続いたので、公式サイトに止められたとみなし、残りの店は今回は取りません")
+                    log(f"JOYSOUND: {site_stop.describe(site)}")
+                    break
+                log(f"JOYSOUND {key}: 店のページが 403 でした。前回の記録を残します（{forbidden.count} 店続いています）")
+                if streak >= STOP_AFTER:
+                    log(f"JOYSOUND: {STOP_AFTER} 店続けて取得に失敗したので、残りの店は今回は取りません")
+                    break
             except (requests.RequestException, FetchFailed) as exc:
                 failures.append(key)
                 streak += 1
@@ -501,7 +537,7 @@ def update(log=print, fetcher: net.Fetcher | None = None, now: int | None = None
             selected[key] = no_price(listed[key], "unverified", record.get("checked_at", 0)
                                      if isinstance(record.get("checked_at"), int) else 0)
     selected = {key: selected[key] for key in listed if key in selected}
-    save(selected, old_doc.get("updated_at", 0) if failures else now)
+    save(selected, old_doc.get("updated_at", 0) if failures else now, site)
     states = {state: sum(shop.get("status") == state for shop in selected.values()) for state in STATUSES}
     log(f"JOYSOUND: {len(selected)}/{len(listed)} 店 (料金表 {states['priced']}, 店舗問い合わせ {states['contact']}, "
         f"期間告知中 {states['season']}, 読めない {states['unparsed']}, 未確認 {states['unverified']}, "

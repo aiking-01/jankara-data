@@ -17,6 +17,11 @@ robots.txt は PDF の置き場所 /wp-content/uploads/ を巡回の対象外と
 古い順に PDF を取り直して埋める（全店を一度に取り直さない）。パターンごと料金の表のページを料金表として残していない記録
 （料金表の判定を広げる前に取り出したもの。2026-12-02 の元データで 22 店）も同じ割り当てで取り直す（PDF の置き場所は今までと同じ）。
 
+公式サイトに止められたとき（店のページが 403・429・503、PDF の置き場所が 429・503。PDF の置き場所の 403 は「PDF がない」で、
+止められたに数えない）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）はまねきねこを取りに行かない（site_stop.py。
+記録は source/maneki_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。待ちが明けた後も、最後に止められてから
+60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
+
 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx）の店は前回の記録を残す（確かめた日時は進まないので、
 14 日たてば publish.py が配らなくなる）。ただし、店のページが変わった（PDF の URL か更新日時が変わった）と分かった後に
 PDF を取れなかったときは、前回の金額を残さずに料金なしの記録（pdf-unfetched）にし、確かめた日時は進めずに次の回に取り直す。
@@ -47,6 +52,7 @@ import requests
 import crawl_plan
 import net
 import seen
+import site_stop
 import update_chains
 
 try:
@@ -393,8 +399,8 @@ def load_previous() -> dict[str, dict]:
     return json.loads(DATA_FILE.read_text(encoding="utf-8")).get("shops", {})
 
 
-def save(shops: dict[str, dict], updated_at: int) -> None:
-    payload = json.dumps({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops},
+def save(shops: dict[str, dict], updated_at: int, stopped: dict | None = None) -> None:
+    payload = json.dumps(site_stop.place({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops}, stopped),
                          ensure_ascii=False, separators=(",", ":"))
     temp = DATA_FILE.with_suffix(".json.tmp")
     temp.write_text(payload, encoding="utf-8", newline="")
@@ -405,6 +411,13 @@ def last_updated() -> int:
     if not DATA_FILE.exists():
         return 0
     return json.loads(DATA_FILE.read_text(encoding="utf-8")).get("updated_at", 0)
+
+
+def stored_stop():
+    """元データの最上位の stopped（site_stop.py）。まだ読む前の値（read で形を確かめる）。"""
+    if not DATA_FILE.exists():
+        return None
+    return json.loads(DATA_FILE.read_text(encoding="utf-8")).get("stopped")
 
 
 def shop_pages() -> dict[str, str]:
@@ -585,15 +598,21 @@ def update(log=print) -> bool:
     if pypdfium2 is None:
         log("pypdfium2 がないのでまねきねこの料金を更新できません")
         return False
+    now = int(time.time())
+    # 前に止められた記録（site_stop.py）。待っているあいだは、1 回も通信せず、元データも書き換えない
+    site, waiting = site_stop.check(stored_stop(), now, log, "まねきねこ")
+    if waiting:
+        return True
     previous = load_previous()
     shops = dict(previous)
     fetcher = PageFetcher(USER_AGENT, label="まねきねこ")
     reader = PdfReader(fetcher, log)
     pages = shop_pages()
-    now = int(time.time())
     refresh = backfill(pages, shops, seen.load())
-    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。古い版の記録の取り直しは割り当ての中で先に取る
-    due = crawl_plan.due(list(pages), shops.get, SOURCE, now, force=refresh.__contains__)
+    # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。古い版の記録の取り直しは割り当ての中で先に取る。
+    # 止められてから日の浅いあいだ（site_stop.FORGET）は、待ちが明けても 1 回に取る店は普段の割り当てまで
+    due = crawl_plan.due(list(pages), shops.get, SOURCE, now, force=refresh.__contains__,
+                         limit=site_stop.quota(site, now, len(pages)))
     failed = closed = 0
     total = 0
     finished = True
@@ -615,11 +634,14 @@ def update(log=print) -> bool:
                 log(f"  取得失敗 {shop_id} ({type(failure).__name__}: {failure})")
                 failed += 1
             if number % SAVE_EVERY == 0 and accept(previous, shops):
-                save(shops, last_updated())
+                save(shops, last_updated(), site)
     except Throttled as stop:
         log(f"公式サイトに制限されたので中止します ({stop})")
-        if accept(previous, shops):
-            save(shops, last_updated())
+        site = site_stop.after_stop(site, str(stop), now)
+        log(f"まねきねこ: {site_stop.describe(site)}")
+        # ここまでに取れた店は、いままでどおり（料金表が異常に減っていなければ）保存する。減っていて保存しないときも、
+        # 止められた記録だけは書く（書かないと翌日にまた取りに行く）
+        save(shops if accept(previous, shops) else previous, last_updated(), site)
         return False
     except net.OutOfTime:
         log("締め切りを過ぎたので、残りの店は次の回に取ります")
@@ -628,7 +650,7 @@ def update(log=print) -> bool:
     if not accept(previous, shops):
         log(f"料金表を読めた店が理由の分からないまま異常に減ったので前回の値を残します ({readable(previous)} → {readable(shops)})")
         return False
-    save(shops, int(time.time()) if finished and not failed else last_updated())
+    save(shops, int(time.time()) if finished and not failed else last_updated(), site)
     stale = sum(1 for shop in shops.values() if shop.get("extract") != EXTRACT)
     log(f"まねきねこ: {readable(shops)}/{len(pages)} 店 (確認 {len(due)}, 失敗 {failed}, 閉店 {closed}, "
         f"PDF 取得 {reader.downloads}, 304 {reader.unchanged}, 古い版の記録 {stale}, 通信 {total / 1e6:.1f}MB)")
@@ -664,7 +686,7 @@ def from_cache(directory: Path) -> None:
         shops[shop_id]["pages"] = with_since(shops[shop_id]["pages"], {}, now)
         if len(links) != 1:
             shops[shop_id].update({"status": "several-pdfs" if links else "no-pdf", "tables": []})
-    save(shops, now)
+    save(shops, now, site_stop.read(stored_stop()))
     print(f"{len(shops)} 店を保存しました ({readable(shops)} 店は文字あり)")
 
 

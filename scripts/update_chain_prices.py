@@ -5,6 +5,11 @@
 表のほかに、店舗からのお知らせと、料金欄の中の表のない見出し（「12/1～1/5は特別料金となります」など）も残す。
 変換はこれを読んで、料金が変わる期間の告知がある店の金額を出さない。
 
+公式サイトに止められたとき（429・503、または別々の店のページで 403 が 3 店続いたとき。1 店だけの 403 は店ごとの失敗で、
+あいだに成功が 1 回でもあれば数え直す。403 は読み直さない）は、その回の残りを取らず、そのあと 2 日（続けば 7 日・30 日）は
+ビッグエコーを取りに行かない（site_stop.py。記録は source/chain_prices.json の最上位の stopped。店の一覧 update.py も取り直さない）。
+待ちが明けた後も、最後に止められてから 60 日のあいだは、1 回に取る店は普段の割り当て（3 日に 1 回分）まで。
+
 前回の値を残すのは、通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx、429）と、取れたページがその店の
 店舗ページだと確かめられないとき（トップへの転送、料金欄も店の情報もないページ）だけ。どちらも確認日時が
 進まないので、14 日たつと publish.py が配らなくなる。
@@ -34,6 +39,7 @@ from bs4 import BeautifulSoup
 
 import crawl_plan
 import net
+import site_stop
 import update_chains
 
 DATA_FILE = Path(__file__).resolve().parents[1] / "source" / "chain_prices.json"
@@ -73,6 +79,10 @@ RESOLVE_LIMIT = 5
 
 class Throttled(Exception):
     pass
+
+
+class Forbidden(Exception):
+    """店のページが HTTP 403。1 店だけなら店ごとの失敗（読み直さない）。別々の店で続いたら止められたとみなす（site_stop.Streak）"""
 
 
 class NotShopPage(Exception):
@@ -198,8 +208,8 @@ def load_previous() -> dict[str, dict]:
     return json.loads(DATA_FILE.read_text(encoding="utf-8")).get("shops", {})
 
 
-def save(shops: dict[str, dict], updated_at: int) -> None:
-    payload = json.dumps({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops},
+def save(shops: dict[str, dict], updated_at: int, stopped: dict | None = None) -> None:
+    payload = json.dumps(site_stop.place({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops}, stopped),
                          ensure_ascii=False, separators=(",", ":"))
     temp = DATA_FILE.with_suffix(".json.tmp")
     temp.write_text(payload, encoding="utf-8", newline="")
@@ -210,6 +220,13 @@ def last_updated() -> int:
     if not DATA_FILE.exists():
         return 0
     return json.loads(DATA_FILE.read_text(encoding="utf-8")).get("updated_at", 0)
+
+
+def stored_stop():
+    """元データの最上位の stopped（site_stop.py）。まだ読む前の値（read で形を確かめる）。"""
+    if not DATA_FILE.exists():
+        return None
+    return json.loads(DATA_FILE.read_text(encoding="utf-8")).get("stopped")
 
 
 def shop_ids() -> list[str]:
@@ -262,6 +279,8 @@ class Budget:
 def check(response: requests.Response) -> None:
     if response.status_code in THROTTLED_CODES:
         raise Throttled(f"HTTP {response.status_code}")
+    if response.status_code == 403:
+        raise Forbidden("HTTP 403")
     response.raise_for_status()
 
 
@@ -427,6 +446,11 @@ def update(log=print) -> bool:
 
     締め切り（CRAWL_DEADLINE）を過ぎたら残りの店は取らずに、そこまでに取れた分を保存して終わる。
     """
+    now = int(time.time())
+    # 前に止められた記録（site_stop.py）。待っているあいだは、1 回も通信せず、元データも書き換えない
+    site, waiting = site_stop.check(stored_stop(), now, log, "ビッグエコー")
+    if waiting:
+        return True
     previous = load_previous()
     shops = dict(previous)
     fetcher = PacedFetcher(USER_AGENT, label="ビッグエコー", pause=FETCH_PAUSE)
@@ -436,11 +460,15 @@ def update(log=print) -> bool:
     ids = shop_ids()
     # 店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。表の範囲が古い店は毎回取る。記録の無い店は force にしない:
     # 新しい店は seen にも無いので crawl_plan が先に取り、検査が隔離した店（記録を外し、seen の日時は残す）は 3 日に 1 回に
-    # なる（FIXOPS-02。記録の無い店を「範囲が違う」として毎回取っていた）
-    due = crawl_plan.due(ids, shops.get, "source/chain_prices.json", int(time.time()),
-                         force=lambda shop_id: shop_id in shops and shops[shop_id].get("scope") != SCOPE)
+    # なる（FIXOPS-02。記録の無い店を「範囲が違う」として毎回取っていた）。止められてから日の浅いあいだ（site_stop.FORGET）は、
+    # 待ちが明けても 1 回に取る店は普段の割り当てまで
+    due = crawl_plan.due(ids, shops.get, "source/chain_prices.json", now,
+                         force=lambda shop_id: shop_id in shops and shops[shop_id].get("scope") != SCOPE,
+                         limit=site_stop.quota(site, now, len(ids)))
     stop = threading.Event()
     late = threading.Event()
+    forbidden = site_stop.Streak()
+    blocks: list[str] = []  # 今回止められた理由（HTTP 429 など）。最初の 1 つを記録する
 
     def fetch(shop_id: str) -> tuple[str, dict | None, str]:
         if stop.is_set():
@@ -448,15 +476,26 @@ def update(log=print) -> bool:
         error = ""
         for _ in range(ATTEMPTS):
             try:
-                return shop_id, fetch_shop(fetcher, shop_id, shops.get(shop_id, {}), budget, log), ""
+                record = fetch_shop(fetcher, shop_id, shops.get(shop_id, {}), budget, log)
+                forbidden.ok()
+                return shop_id, record, ""
             except net.OutOfTime:
                 late.set()
                 stop.set()
                 return shop_id, None, ""
             except Throttled as limit:
+                blocks.append(str(limit))
                 stop.set()
                 return shop_id, None, f"公式サイトの制限で中止 ({limit})"
+            except Forbidden as reason:
+                # 1 店だけの 403 は店ごとの失敗（読み直さない）。別々の店で続けて 403 なら、止められたとみなして残りを取らない
+                if forbidden.forbidden(shop_id):
+                    blocks.append(str(reason))
+                    stop.set()
+                    return shop_id, None, f"公式サイトに止められたとみなして中止 ({reason}。別々の店で {forbidden.count} 店続きました)"
+                return shop_id, None, f"店のページが 403 でした ({forbidden.count} 店続いています。{site_stop.FORBIDDEN_IN_A_ROW} 店続くと止められたとみなします)"
             except SiteChanged as reason:
+                forbidden.ok()
                 return shop_id, None, f"店舗ページだと確かめられないので前回の値を残します ({reason})"
             except requests.HTTPError as failure:
                 error = f"HTTP の失敗 ({failure})"  # 一時的な 502 などがあるので取り直す
@@ -481,7 +520,10 @@ def update(log=print) -> bool:
             shops[shop_id] = with_content_at(shop, shops.get(shop_id))
             done += 1
             if done % SAVE_EVERY == 0:
-                save(shops, last_updated())
+                save(shops, last_updated(), site)
+    if blocks:
+        site = site_stop.after_stop(site, blocks[0], now)
+        log(f"ビッグエコー: {site_stop.describe(site)}")
     if late.is_set():
         log(f"締め切りを過ぎたので、残りの {skipped} 店は次の回に取ります")
     elif skipped:
@@ -494,7 +536,7 @@ def update(log=print) -> bool:
         log(f"表がなくなった店 {len(lost)} 店: {', '.join(lost[:20])}")
     # 失敗した店や、締め切りで取れなかった店があれば「成功した更新日時」は進めない
     complete = not failed and not skipped
-    save(shops, int(time.time()) if complete else last_updated())
+    save(shops, int(time.time()) if complete else last_updated(), site)
     log(f"ビッグエコー: {has_tables(shops)}/{len(ids)} 店 (今回 {done} 店、失敗 {failed}、未取得 {skipped})")
     return not failed
 
@@ -511,7 +553,7 @@ def from_cache(directory: Path) -> None:
         if parsed.pop("price_area"):
             shops[shop_id] = {**parsed, **({"short": SHORT_URL.format(found)} if found else {}),
                               "scope": SCOPE, "checked_at": now}
-    save(shops, now)
+    save(shops, now, site_stop.read(stored_stop()))
     print(f"{len(shops)} 店を保存しました")
 
 
