@@ -1290,7 +1290,7 @@ test('段階 A: 表題の「(会員様)」は読む（金額は会員の金額�
   }
 });
 
-// 2026-12-10 の実データの 19 店（tests/fixtures/v3/maneki/shops-20261210.json）。公式の PDF の文字・座標から、変換とは別の組み立て方
+// 2026-12-10 の実データの 19 店（tests/fixtures/v3/maneki/shops-20261210.json）のうち、金額を出す 17 店（出さない 2 店は上の試験）。公式の PDF の文字・座標から、変換とは別の組み立て方
 // （scratchpad の xcheck.py。行は「昼」「夜」の名前から、時刻は行の金額の高さに近い 2 つから）で作った区分 × 時間帯 × 会員の金額と、
 // 全セルが一致した値。第 2 の欄は 1 名様（'?' は注記があり "?"、'-' は 1 名様の欄を作らない）
 const fixture3 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'maneki', 'shops-20261210.json'), 'utf8'));
