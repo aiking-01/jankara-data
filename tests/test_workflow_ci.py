@@ -684,6 +684,40 @@ class V3NoticeRunTests(unittest.TestCase):
                                   FRESHNESS_RESULT="success", V3_RESULT="partial")
         self.assertIn("issue create --title [Data CI] OCR or delivery freshness requires attention", sent)
 
+    def test_a_run_stopped_by_the_crawl_lock_says_so(self):
+        # CRAWL-01: 錠で止まった回は、Refresh・OCR の失敗としか書かないと原因を取り違える
+        refresh = step_script("refresh.yml", "Notify maintainers about refresh failure or recovery")
+        _, sent = self.run_script(refresh, PUBLISH_OUTCOME="skipped", FRESHNESS_OUTCOME="skipped", LOCK_CONFIRM="failure")
+        self.assertIn("issue create --title [Data CI] Refresh requires attention", sent)
+        self.assertIn("lock=failure / publish=skipped", sent)
+        self.assertIn("巡回の錠の確認（Confirm the crawl lock）で止まりました", sent)
+        _, sent = self.run_script(refresh, PUBLISH_OUTCOME="failure", FRESHNESS_OUTCOME="skipped", LOCK_CONFIRM="success")
+        self.assertIn("lock=success / publish=failure", sent)
+        self.assertNotIn("巡回の錠", sent)
+        ocr = step_script("ocr.yml", "Notify maintainers about OCR failure or recovery")
+        _, sent = self.run_script(ocr, GATE_RESULT="failure", PLAN_RESULT="skipped", READ_RESULT="skipped",
+                                  PUBLISH_RESULT="skipped", SHARDS="", FRESHNESS_RESULT="success")
+        self.assertIn("issue create --title [Data CI] OCR or delivery freshness requires attention", sent)
+        self.assertIn("gate=failure / plan=skipped", sent)
+        self.assertIn("巡回の錠を取れませんでした（gate の失敗）", sent)
+        _, sent = self.run_script(ocr, GATE_RESULT="success", PLAN_RESULT="failure", READ_RESULT="skipped",
+                                  PUBLISH_RESULT="skipped", SHARDS="", FRESHNESS_RESULT="success")
+        self.assertIn("Confirm the crawl lock", sent)
+        _, sent = self.run_script(ocr, GATE_RESULT="success", PLAN_RESULT="success", READ_RESULT="failure",
+                                  PUBLISH_RESULT="success", SHARDS="[0]", FRESHNESS_RESULT="success", V3_RESULT="ok")
+        self.assertIn("gate=success / plan=success / read=failure", sent)
+        self.assertNotIn("巡回の錠", sent)
+        self.assertNotIn("Confirm the crawl lock", sent)
+        # refresh.yml の gate が失敗した回の知らせ（lock-alert）。開いている issue があれば書き足す
+        alert = load_workflow("refresh.yml")["jobs"]["lock-alert"]["steps"][0]["run"]
+        _, sent = self.run_script(alert)
+        self.assertIn("issue create --title [Data CI] Refresh requires attention", sent)
+        self.assertIn("巡回の錠を取れませんでした（gate の失敗）", sent)
+        self.list_file.write_text("7\n", encoding="utf-8", newline="\n")
+        _, sent = self.run_script(alert)
+        self.assertIn("issue comment 7 --body", sent)
+        self.assertNotIn("issue create", sent)
+
     # FIXOPS-06: 隔離した店の知らせ（refresh.yml の Report quarantined shops）
 
     def quarantine(self, overdue: str, key: str = "k1", *, open_issue: str = "", last: str | None = None, **env):
@@ -756,6 +790,7 @@ class V3NoticeRunTests(unittest.TestCase):
 # 公式サイトを巡回するワークフロー: 錠の名前と、公式サイトに通信するジョブ（CRAWL-01）
 GATED = {"refresh.yml": ("refresh", "update"), "ocr.yml": ("ocr", "plan"), "round1-b30.yml": ("round1", "update")}
 # 公式サイトに通信する手順の印（プロキシの設定・取得のスクリプト）
+# 公式サイトに通信するジョブの印。新しい取得のスクリプトを足したら、ここにも足す（足さないと、錠なしのジョブを見逃す）
 CRAWL_MARKS = re.compile(r"CRAWL_PROXY|proxy_env\.py|python3? scripts/update|python3? ocr/plan\.py|python3? ocr/run_round1_b30\.py")
 # 巡回ではないので錠を付けないワークフロー: proxy-probe.yml はプロキシがつながるかだけを見る（公式サイトは読まない）。
 # banban-ocr.yml は承認した 4 枚の画像だけを読む（店の巡回ではない。scripts/run_banban_ocr.py）
@@ -818,8 +853,32 @@ class CrawlGateTests(unittest.TestCase):
         self.assertEqual(jobs["publish"]["if"], "always() && needs.plan.result == 'success'")
         self.assertEqual(jobs["monitor"]["needs"], ["gate", "plan", "read", "publish"])
         self.assertEqual(jobs["monitor"]["if"], "always() && needs.gate.outputs.crawl != 'no'")
-        for name in ("refresh.yml", "round1-b30.yml"):
-            self.assertEqual(set(load_workflow(name)["jobs"]), {"gate", "update"})
+        self.assertEqual(set(load_workflow("round1-b30.yml")["jobs"]), {"gate", "update"})
+        self.assertEqual(set(load_workflow("refresh.yml")["jobs"]), {"gate", "update", "lock-alert"})
+
+    def test_failed_gate_is_reported_even_though_nothing_else_runs(self):
+        # refresh.yml: gate が失敗すると update（と、その中の知らせ）は動かない。別のジョブが issue に書く
+        job = load_workflow("refresh.yml")["jobs"]["lock-alert"]
+        self.assertEqual(job["needs"], "gate")
+        self.assertEqual(job["if"], "always() && needs.gate.result == 'failure'")
+        self.assertEqual(job["permissions"], {"issues": "write"})
+        self.assertEqual(len(job["steps"]), 1)
+        step = job["steps"][0]
+        self.assertNotIn("uses", step)
+        self.assertNotIn("${{", step["run"])
+        self.assertIn("gh issue create", step["run"])
+        self.assertIn('title==\"[Data CI] Refresh requires attention\"', step["run"])
+        # update の知らせの段（直った回に同じ題の issue を閉じる）と同じ題
+        notify = next(step for step in load_workflow("refresh.yml")["jobs"]["update"]["steps"]
+                      if step.get("id") == "notification")
+        self.assertIn("title='[Data CI] Refresh requires attention'", notify["run"])
+        self.assertIn("title='[Data CI] Refresh requires attention'", step["run"])
+        self.assertEqual(notify["env"]["LOCK_CONFIRM"], "${{ steps.lock_confirm.outcome }}")
+        # ocr.yml: monitor が gate の結果を本文に書く
+        monitor = next(step for step in load_workflow("ocr.yml")["jobs"]["monitor"]["steps"]
+                       if step.get("id") == "notification")
+        self.assertEqual(monitor["env"]["GATE_RESULT"], "${{ needs.gate.result }}")
+        self.assertIn('"${GATE_RESULT:-}" == "failure"', monitor["run"])
 
 
 GIT = shutil.which("git")
@@ -945,6 +1004,37 @@ class CrawlLockTests(unittest.TestCase):
         with mock.patch.object(crawl_lock, "git", side_effect=failing_push):
             with self.assertRaises(crawl_lock.LockError):
                 crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
+
+    def test_unknown_result_after_a_push_is_an_error(self):
+        # push は通ったが、その後の確かめ（ls-remote）が失敗した。錠は使われるが、この回は巡回しない（安全側）
+        real = crawl_lock.git
+        seen = []
+
+        def flaky(repo, *args, **kwargs):
+            if args[0] == "push":
+                seen.append("push")
+            elif args[0] == "ls-remote" and seen:
+                return subprocess.CompletedProcess(args, 128, "", "network down")
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(crawl_lock, "git", side_effect=flaky):
+            with self.assertRaises(crawl_lock.LockError):
+                crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
+        self.assertEqual(self.lock_on_origin()["started_at"], self.NOW)
+        # 次の実行は 6 時間待つ
+        self.assertFalse(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW + 60, self.ME)[0])
+
+    def test_reading_the_lock_does_not_make_a_full_clone_shallow(self):
+        self.assertTrue(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)[0])
+        self.run_git(self.tmp, "clone", "--quiet", "--branch", "main", self.origin.as_uri(), "full")
+        full = self.tmp / "full"
+        self.assertEqual(self.run_git(full, "rev-parse", "--is-shallow-repository").strip(), "false")
+        self.assertIn("この実行", crawl_lock.confirm(full, "origin", "refresh", self.NOW + 30, self.ME))
+        self.assertEqual(self.run_git(full, "rev-parse", "--is-shallow-repository").strip(), "false")
+        # 浅い写し（Actions の checkout の既定）は浅いまま読める
+        shallow = self.clone("shallow")
+        self.assertIn("この実行", crawl_lock.confirm(shallow, "origin", "refresh", self.NOW + 30, self.ME))
+        self.assertEqual(self.run_git(shallow, "rev-parse", "--is-shallow-repository").strip(), "true")
 
     def test_confirm_accepts_only_the_run_and_attempt_that_took_the_lock(self):
         with self.assertRaises(crawl_lock.LockError):

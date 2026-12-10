@@ -44,6 +44,35 @@ jobs:
         id: lock
         run: python3 -I scripts/crawl_lock.py acquire refresh
 
+  # gate が失敗した回（錠が読めない・壊れている・push の結果が分からない）は update が動かず、update の中の知らせも出ない。
+  # 毎日の巡回が赤い実行だけを残して止まらないように、ここで issue に書く（巡回が戻った回に、update の知らせの段が閉じる）。
+  # 6 時間たっていない回（crawl=no。gate は成功）では動かない。値は env で渡し、run: の中に ${{ }} を展開しない（SEC-04）
+  lock-alert:
+    needs: gate
+    if: always() && needs.gate.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Notify maintainers that the crawl lock could not be taken
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title='[Data CI] Refresh requires attention'
+          body="$(printf '巡回の錠を取れませんでした（gate の失敗）。この回は公式サイトを巡回しておらず、公開も配信の確認もしていません。\n\n実行ログ: %s\n\ngate のログの ::error:: を見てください（錠のブランチ crawl-lock/refresh が読めない・壊れている・push の結果が分からない）。直し方は README「巡回は 6 時間に 1 回まで」にあります。6 時間の決まりを外す変更はしないでください。\n' \
+            "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+          current="$(gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title=="[Data CI] Refresh requires attention") | .number' | head -n 1)"
+          if [[ -z "$current" ]]; then
+            gh issue create --title "$title" --body "$body"
+          else
+            gh issue comment "$current" --body "$body"
+          fi
+
   update:
     needs: gate
     if: needs.gate.outputs.crawl == 'yes'
@@ -61,6 +90,7 @@ jobs:
 
       # 「失敗したジョブだけやり直す」は gate を流し直さない。錠がこの実行（同じ番号・同じやり直しの回）のものでなければ止める
       - name: Confirm the crawl lock belongs to this run
+        id: lock_confirm
         run: python3 -I scripts/crawl_lock.py confirm refresh
 
       - name: Set up Python
@@ -242,12 +272,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
           FRESHNESS_OUTCOME: ${{ steps.freshness.outcome }}
+          LOCK_CONFIRM: ${{ steps.lock_confirm.outcome }}
           V3_RESULT: ${{ steps.publish.outputs.v3 }}
           V3_REASONS: ${{ steps.publish.outputs.v3_reasons }}
         shell: bash
         run: |
           set -euo pipefail
           failed=0
+          # 錠の確認で止まった回（「失敗したジョブだけやり直す」など）は、巡回も公開もしていない。原因を本文に書く
+          lock_note=''
+          if [[ "${LOCK_CONFIRM:-}" == "failure" ]]; then
+            lock_note='巡回の錠の確認（Confirm the crawl lock）で止まりました。この回は公式サイトを巡回しておらず、公開もしていません。やり直すときは実行全体をやり直してください（README「巡回は 6 時間に 1 回まで」）'
+          fi
           # 一部の店やチェーンの取得失敗は、公開の検査がその店かチェーンだけを外して吸収する。
           # 長く取れないチェーンは publish.py が 14 日で金額を配るのをやめるので、人の対応は要らない。
           # 通知するのは、公開そのものか配信の確認が失敗したときだけ
@@ -268,9 +304,9 @@ jobs:
           current="$(gh issue list --state open --limit 100 --json number,title \
             --jq '.[] | select(.title=="[Data CI] Refresh requires attention") | .number' | head -n 1)"
           if [[ "$failed" == 1 ]]; then
-            body="$(printf 'Refreshの失敗・配信鮮度の異常を検出しました。\n\n実行ログ: %s\n\npublish=%s / v3=%s / manifest=%s\n%s\n\n個別ステップの結果と公開manifestを確認してください。古い正常データは残し、検査を無効化しないでください。\n' \
+            body="$(printf 'Refreshの失敗・配信鮮度の異常を検出しました。\n\n実行ログ: %s\n\nlock=%s / publish=%s / v3=%s / manifest=%s\n%s\n%s\n\n個別ステップの結果と公開manifestを確認してください。古い正常データは残し、検査を無効化しないでください。\n' \
               "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              "$PUBLISH_OUTCOME" "${v3:-none}" "$FRESHNESS_OUTCOME" "$v3_note")"
+              "${LOCK_CONFIRM:-none}" "$PUBLISH_OUTCOME" "${v3:-none}" "$FRESHNESS_OUTCOME" "$lock_note" "$v3_note")"
             if [[ -z "$current" ]]; then
               gh issue create --title "$title" --body "$body"
             else

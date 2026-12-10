@@ -10,6 +10,7 @@ on:
     - cron: '10 22 */3 * *'
 
 # 権限は読むだけにし、ジョブごとに要るものだけを足す（SEC-01）。main に push するのは publish だけ（contents: write）、
+# 錠のブランチ crawl-lock/ocr に push する gate も contents: write（自分のリポジトリの scripts/crawl_lock.py しか動かさない）、
 # issue を書くのは monitor だけ（issues: write）。push しないジョブの checkout は persist-credentials: false にして、
 # 第三者のコード（llama.cpp・pip の部品）を動かすジョブの .git/config に token を残さない
 permissions:
@@ -60,6 +61,7 @@ jobs:
           persist-credentials: false
 
       # 「失敗したジョブだけやり直す」は gate を流し直さない。錠がこの実行（同じ番号・同じやり直しの回）のものでなければ止める
+      # この checkout は token を残さない（persist-credentials: false）。錠は認証なしで読む（公開リポジトリが前提。README）
       - name: Confirm the crawl lock belongs to this run
         run: python3 -I scripts/crawl_lock.py confirm ocr
 
@@ -288,6 +290,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          GATE_RESULT: ${{ needs.gate.result }}
           PLAN_RESULT: ${{ needs.plan.result }}
           READ_RESULT: ${{ needs.read.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
@@ -312,14 +315,22 @@ jobs:
             *) v3_note='v2 は公開できましたが、v3 の公開に失敗しました（v3 は前回のまま配られ続けます）' ;;
           esac
           if [[ -n "${V3_REASONS:-}" ]]; then v3_note="${v3_note}"$'\n'"v3 の理由: ${V3_REASONS}"; fi
+          # 巡回の錠で止まった回は、OCR の失敗ではない。原因を本文に書く（gate の失敗＝錠を取れなかった。plan の失敗は、
+          # plan の最初の錠の確認で止まった場合を含む）
+          lock_note=''
+          if [[ "${GATE_RESULT:-}" == "failure" ]]; then
+            lock_note='巡回の錠を取れませんでした（gate の失敗）。この回は公式サイトを巡回していません。gate のログの ::error:: と README「巡回は 6 時間に 1 回まで」を見てください'
+          elif [[ "$PLAN_RESULT" == "failure" ]]; then
+            lock_note='plan が失敗しました。plan の最初の段「Confirm the crawl lock」で止まっていれば、錠がこの実行のものではありません（やり直すときは実行全体をやり直してください）'
+          fi
 
           title='[Data CI] OCR or delivery freshness requires attention'
           current="$(gh issue list --state open --limit 100 --json number,title \
             --jq '.[] | select(.title=="[Data CI] OCR or delivery freshness requires attention") | .number' | head -n 1)"
           if [[ "$failed" == 1 ]]; then
-            body="$(printf 'OCRの失敗・配信manifestの鮮度異常を検出しました。shard未完了の場合は一部のOCRだけを公開しません。\n\n実行ログ: %s\n\nplan=%s / read=%s / publish=%s / v3=%s / manifest=%s\n%s\n' \
+            body="$(printf 'OCRの失敗・配信manifestの鮮度異常を検出しました。shard未完了の場合は一部のOCRだけを公開しません。\n\n実行ログ: %s\n\ngate=%s / plan=%s / read=%s / publish=%s / v3=%s / manifest=%s\n%s\n%s\n' \
               "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              "$PLAN_RESULT" "$READ_RESULT" "$PUBLISH_RESULT" "${V3_RESULT:-none}" "$FRESHNESS_RESULT" "$v3_note")"
+              "${GATE_RESULT:-none}" "$PLAN_RESULT" "$READ_RESULT" "$PUBLISH_RESULT" "${V3_RESULT:-none}" "$FRESHNESS_RESULT" "$lock_note" "$v3_note")"
             if [[ -z "$current" ]]; then
               gh issue create --title "$title" --body "$body"
             else

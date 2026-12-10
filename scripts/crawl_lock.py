@@ -78,7 +78,10 @@ def read_lock(repo: Path, remote: str, name: str) -> tuple[str | None, dict | No
     sha = remote_sha(repo, remote, name)
     if sha is None:
         return None, None
-    git(repo, "fetch", "--quiet", "--no-tags", "--depth=1", remote, ref_name(name))
+    # 浅い写し（Actions の checkout の既定）では 1 コミットだけ取る。全履歴の写し（round1-b30.yml の fetch-depth: 0）に
+    # --depth を付けると、その写しが浅い写しに変わるので付けない（錠の履歴は小さい）
+    shallow = git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+    git(repo, "fetch", "--quiet", "--no-tags", *(["--depth=1"] if shallow else []), remote, ref_name(name))
     fetched = git(repo, "rev-parse", "FETCH_HEAD").stdout.strip()
     if fetched != sha:
         # ls-remote と fetch の間に別の実行が錠を取った。新しいほうを読む
