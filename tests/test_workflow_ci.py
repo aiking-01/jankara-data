@@ -712,7 +712,7 @@ class V3NoticeRunTests(unittest.TestCase):
         alert = load_workflow("refresh.yml")["jobs"]["lock-alert"]["steps"][0]["run"]
         _, sent = self.run_script(alert)
         self.assertIn("issue create --title [Data CI] Refresh requires attention", sent)
-        self.assertIn("巡回の錠を取れませんでした（gate の失敗）", sent)
+        self.assertIn("巡回の錠を取れませんでした（gate の失敗・時間切れ・取り消し）", sent)
         self.list_file.write_text("7\n", encoding="utf-8", newline="\n")
         _, sent = self.run_script(alert)
         self.assertIn("issue comment 7 --body", sent)
@@ -731,6 +731,13 @@ class V3NoticeRunTests(unittest.TestCase):
         self.assertIn("issue close 8 --reason completed", sent)
         _, sent = self.run_script(round1, GATE_RESULT="failure")
         self.assertIn("issue comment 8 --body", sent)
+        self.assertNotIn("issue close", sent)
+        # 時間切れ（cancelled）も知らせる
+        _, sent = self.run_script(round1, GATE_RESULT="cancelled")
+        self.assertIn("issue comment 8 --body", sent)
+        # gate が通った回は、gh が失敗しても実行を赤くしない（run_script は終了 0 を確かめる）
+        proc, sent = self.run_script(round1, GATE_RESULT="success", FAKE_GH_FAIL="1")
+        self.assertIn("::warning::", proc.stdout)
         self.assertNotIn("issue close", sent)
 
     # FIXOPS-06: 隔離した店の知らせ（refresh.yml の Report quarantined shops）
@@ -875,7 +882,7 @@ class CrawlGateTests(unittest.TestCase):
         # refresh.yml: gate が失敗すると update（と、その中の知らせ）は動かない。別のジョブが issue に書く
         job = load_workflow("refresh.yml")["jobs"]["lock-alert"]
         self.assertEqual(job["needs"], "gate")
-        self.assertEqual(job["if"], "always() && needs.gate.result == 'failure'")
+        self.assertEqual(job["if"], "always() && (needs.gate.result == 'failure' || needs.gate.result == 'cancelled')")
         self.assertEqual(job["permissions"], {"issues": "write"})
         self.assertEqual(len(job["steps"]), 1)
         step = job["steps"][0]
@@ -892,7 +899,7 @@ class CrawlGateTests(unittest.TestCase):
         # round1-b30.yml: gate が失敗した回に書き、通った回に閉じる（止められた回は何もしない）
         job = load_workflow("round1-b30.yml")["jobs"]["lock-alert"]
         self.assertEqual(job["needs"], "gate")
-        self.assertEqual(job["if"], "always() && (needs.gate.result == 'failure' || needs.gate.result == 'success')")
+        self.assertEqual(job["if"], "always() && needs.gate.result != 'skipped'")
         self.assertEqual(job["permissions"], {"issues": "write"})
         self.assertEqual(len(job["steps"]), 1)
         self.assertNotIn("${{", job["steps"][0]["run"])

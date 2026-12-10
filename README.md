@@ -72,13 +72,14 @@ GitHub Actions が毎日 04:10（日本時間）に各チェーンの公式サ�
 - 手で動かすと、その後 6 時間は定期実行も巡回しません（`crawl=no` で終わります）。定期実行の直前に手で動かすと、その日の定期の巡回は飛び、次は翌日です。
 - 錠は `gate` が取った時刻から数えます。その実行が公式サイトに通信する前に失敗しても（試験の失敗など）、6 時間は次を始められません。コードを直しても待ちます。
 - 6 時間たっていない回（`crawl=no`）は、巡回だけでなく、公開と配信の確認（`monitor_freshness.py`）も動きません。
-- `gate` が失敗した回は、`refresh.yml` は issue「[Data CI] Refresh requires attention」に、`ocr.yml` は「[Data CI] OCR or delivery freshness requires attention」に書きます`round1-b30.yml` は「[Data CI] ROUND1 crawl lock requires attention」に書きます（`gate` が通った回に閉じます）。
+- `gate` が失敗した回は、`refresh.yml` は issue「[Data CI] Refresh requires attention」に、`ocr.yml` は「[Data CI] OCR or delivery freshness requires attention」に書きます。`round1-b30.yml` は「[Data CI] ROUND1 crawl lock requires attention」に書きます（`gate` が通った回に閉じます）。
 - `ocr.yml` の `plan` は token を持たずに錠を読みます（`persist-credentials: false`）。このリポジトリが公開であることが前提です。非公開にするときは、`plan` の錠の確認に token を渡す形に直します。
 - 錠を取れるのは GitHub Actions の実行だけです（実行の番号が無いと `acquire` は失敗します）。手元では `status` だけを使います。
 - 錠が壊れて巡回が止まったとき: 原因を確かめたうえで、ブランチ `crawl-lock/<名前>` を消すと、次の実行が新しく取り直します（消すのは人の判断で行います。消すと 6 時間の決まりが 1 回外れます）。
 
 ### 知らせ（issue）
 
+- 巡回の錠を取れなかった回（`gate` の失敗）は、`refresh.yml`・`ocr.yml` は下の 2 つの issue に、`round1-b30.yml` は「[Data CI] ROUND1 crawl lock requires attention」に書きます（上の「巡回は 6 時間に 1 回まで」）。
 - v2 の公開・OCR・配信の鮮度の失敗は、issue「[Data CI] Refresh requires attention」（`refresh.yml`）・「[Data CI] OCR or delivery freshness requires attention」（`ocr.yml`）に書き、実行も失敗（赤）にします。直った回に閉じます。
 - v3（`dist/v3`）の知らせ（`partial`＝公開はしたが知らせることがある、`failed`＝公開できず前回の v3 が配られ続ける、`skipped`＝v2 を公開できず v3 に進まなかった）は、別の issue「[Data CI] v3 notice」・「[Data CI] v3 notice (OCR)」に書き、実行は失敗にしません（v3 を読むアプリはまだ配っていないため）。書き足すのは、前回書いた回に比べて結果が変わった・理由の分類が増えた・前回に無い知らせ（v3 の検査・変換・公開が出した `::error::` の文。数・日付だけが違う文は同じ知らせとみなす）が出たとき、または同じ知らせのまま 7 日たったときだけです。知らせが消えただけの回は書き足しません。本文には新しく出た文（最大 10 行）を載せます。`ok` の回に閉じます。issue の読み書き（gh）が一時的に失敗しても `::warning::` を出すだけで、実行は失敗にしません（v2 の公開・配信の確認・v2 の通知の失敗は、今までどおり実行を失敗にします）。
   - 分かっている限界（今は直していません）: 知らせの鍵は文から数字を除いただけなので、内訳の並び（理由の多い順）や例に挙げる店の ID が日によって変わると別の知らせとみなし、書き足しが増えることがあります。印には最後に書いた回の鍵しか残らないので、一度消えた知らせが issue が開いたままの間にまた出ても、次の 7 日の書き足しまで書きません（実行のログの `::error::` には毎回出ます）。
