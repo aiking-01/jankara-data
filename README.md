@@ -72,8 +72,9 @@ GitHub Actions が毎日 04:10（日本時間）に各チェーンの公式サ�
 - 手で動かすと、その後 6 時間は定期実行も巡回しません（`crawl=no` で終わります）。定期実行の直前に手で動かすと、その日の定期の巡回は飛び、次は翌日です。
 - 錠は `gate` が取った時刻から数えます。その実行が公式サイトに通信する前に失敗しても（試験の失敗など）、6 時間は次を始められません。コードを直しても待ちます。
 - 6 時間たっていない回（`crawl=no`）は、巡回だけでなく、公開と配信の確認（`monitor_freshness.py`）も動きません。
-- `gate` が失敗した回は、`refresh.yml` は issue「[Data CI] Refresh requires attention」に、`ocr.yml` は「[Data CI] OCR or delivery freshness requires attention」に書きます（`round1-b30.yml` は赤い実行だけです）。
+- `gate` が失敗した回は、`refresh.yml` は issue「[Data CI] Refresh requires attention」に、`ocr.yml` は「[Data CI] OCR or delivery freshness requires attention」に書きます`round1-b30.yml` は「[Data CI] ROUND1 crawl lock requires attention」に書きます（`gate` が通った回に閉じます）。
 - `ocr.yml` の `plan` は token を持たずに錠を読みます（`persist-credentials: false`）。このリポジトリが公開であることが前提です。非公開にするときは、`plan` の錠の確認に token を渡す形に直します。
+- 錠を取れるのは GitHub Actions の実行だけです（実行の番号が無いと `acquire` は失敗します）。手元では `status` だけを使います。
 - 錠が壊れて巡回が止まったとき: 原因を確かめたうえで、ブランチ `crawl-lock/<名前>` を消すと、次の実行が新しく取り直します（消すのは人の判断で行います。消すと 6 時間の決まりが 1 回外れます）。
 
 ### 知らせ（issue）

@@ -717,6 +717,21 @@ class V3NoticeRunTests(unittest.TestCase):
         _, sent = self.run_script(alert)
         self.assertIn("issue comment 7 --body", sent)
         self.assertNotIn("issue create", sent)
+        # round1-b30.yml の lock-alert: 失敗で書く・通った回に閉じる・開いた issue が無ければ何もしない
+        round1 = load_workflow("round1-b30.yml")["jobs"]["lock-alert"]["steps"][0]["run"]
+        self.list_file.write_text("", encoding="utf-8")
+        _, sent = self.run_script(round1, GATE_RESULT="failure")
+        self.assertIn("issue create --title [Data CI] ROUND1 crawl lock requires attention", sent)
+        self.assertIn("crawl-lock/round1", sent)
+        _, sent = self.run_script(round1, GATE_RESULT="success")
+        self.assertNotIn("issue create", sent)
+        self.assertNotIn("issue close", sent)
+        self.list_file.write_text("8\n", encoding="utf-8", newline="\n")
+        _, sent = self.run_script(round1, GATE_RESULT="success")
+        self.assertIn("issue close 8 --reason completed", sent)
+        _, sent = self.run_script(round1, GATE_RESULT="failure")
+        self.assertIn("issue comment 8 --body", sent)
+        self.assertNotIn("issue close", sent)
 
     # FIXOPS-06: 隔離した店の知らせ（refresh.yml の Report quarantined shops）
 
@@ -853,7 +868,7 @@ class CrawlGateTests(unittest.TestCase):
         self.assertEqual(jobs["publish"]["if"], "always() && needs.plan.result == 'success'")
         self.assertEqual(jobs["monitor"]["needs"], ["gate", "plan", "read", "publish"])
         self.assertEqual(jobs["monitor"]["if"], "always() && needs.gate.outputs.crawl != 'no'")
-        self.assertEqual(set(load_workflow("round1-b30.yml")["jobs"]), {"gate", "update"})
+        self.assertEqual(set(load_workflow("round1-b30.yml")["jobs"]), {"gate", "update", "lock-alert"})
         self.assertEqual(set(load_workflow("refresh.yml")["jobs"]), {"gate", "update", "lock-alert"})
 
     def test_failed_gate_is_reported_even_though_nothing_else_runs(self):
@@ -874,6 +889,14 @@ class CrawlGateTests(unittest.TestCase):
         self.assertIn("title='[Data CI] Refresh requires attention'", notify["run"])
         self.assertIn("title='[Data CI] Refresh requires attention'", step["run"])
         self.assertEqual(notify["env"]["LOCK_CONFIRM"], "${{ steps.lock_confirm.outcome }}")
+        # round1-b30.yml: gate が失敗した回に書き、通った回に閉じる（止められた回は何もしない）
+        job = load_workflow("round1-b30.yml")["jobs"]["lock-alert"]
+        self.assertEqual(job["needs"], "gate")
+        self.assertEqual(job["if"], "always() && (needs.gate.result == 'failure' || needs.gate.result == 'success')")
+        self.assertEqual(job["permissions"], {"issues": "write"})
+        self.assertEqual(len(job["steps"]), 1)
+        self.assertNotIn("${{", job["steps"][0]["run"])
+        self.assertEqual(job["steps"][0]["env"]["GATE_RESULT"], "${{ needs.gate.result }}")
         # ocr.yml: monitor が gate の結果を本文に書く
         monitor = next(step for step in load_workflow("ocr.yml")["jobs"]["monitor"]["steps"]
                        if step.get("id") == "notification")
@@ -1017,12 +1040,50 @@ class CrawlLockTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 128, "", "network down")
             return real(repo, *args, **kwargs)
 
-        with mock.patch.object(crawl_lock, "git", side_effect=flaky):
+        with mock.patch.object(crawl_lock, "git", side_effect=flaky), mock.patch.object(crawl_lock, "CHECK_PAUSE", 0):
             with self.assertRaises(crawl_lock.LockError):
                 crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
         self.assertEqual(self.lock_on_origin()["started_at"], self.NOW)
         # 次の実行は 6 時間待つ
         self.assertFalse(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW + 60, self.ME)[0])
+
+    def test_a_passing_failure_of_the_check_after_a_push_is_retried(self):
+        real = crawl_lock.git
+        seen = []
+
+        def flaky(repo, *args, **kwargs):
+            if args[0] == "push":
+                seen.append("push")
+            elif args[0] == "ls-remote" and seen == ["push"]:
+                seen.append("failed once")
+                return subprocess.CompletedProcess(args, 128, "", "network down")
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(crawl_lock, "git", side_effect=flaky), mock.patch.object(crawl_lock, "CHECK_PAUSE", 0):
+            self.assertTrue(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)[0])
+        self.assertEqual(seen, ["push", "failed once"])
+
+    def test_lock_is_taken_only_by_a_run_with_a_number(self):
+        # 手元（GitHub Actions の外）で acquire を動かしても、だれのものでもない錠を取らない
+        for identity in ({}, {**self.ME, "run_id": ""}, {**self.ME, "run_attempt": ""}):
+            with self.subTest(identity=identity):
+                with self.assertRaises(crawl_lock.LockError):
+                    crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, identity)
+        result, written = self.command("acquire", "refresh", GITHUB_RUN_ID="", GITHUB_RUN_ATTEMPT="")
+        self.assertEqual((result.returncode, written), (1, ""), result.stdout + result.stderr)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(self.run_git(self.origin, "for-each-ref", "refs/heads/crawl-lock"), "")
+
+    def test_extreme_time_in_the_lock_is_a_plain_error(self):
+        for value in (10 ** 30, 253402300800, self.NOW + 301):
+            with self.subTest(value=value):
+                self.put_lock(json.dumps({"started_at": value}))
+                with self.assertRaises(crawl_lock.LockError):
+                    crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)
+                result, written = self.command("acquire", "refresh")
+                self.assertEqual((result.returncode, written), (1, ""))
+                self.assertIn("::error::crawl-lock/refresh", result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_reading_the_lock_does_not_make_a_full_clone_shallow(self):
         self.assertTrue(crawl_lock.acquire(self.work, "origin", "refresh", self.NOW, self.ME)[0])

@@ -31,6 +31,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MIN_INTERVAL = 6 * 60 * 60
+# push の後に origin の値を確かめる回数と、その間の待ち（秒）
+CHECK_TRIES = 3
+CHECK_PAUSE = 5
 NAMES = ("refresh", "ocr", "round1")
 LOCK_FILE = "lock.json"
 # 実行する機械の時計のずれとして許す秒。錠の時刻がこれより先なら、壊れた錠として始めない
@@ -101,7 +104,8 @@ def started_at(lock: dict, now: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise LockError(f"錠の started_at が不正です: {value!r}")
     if value > now + CLOCK_SKEW:
-        raise LockError(f"錠の started_at が未来です（{iso(value)}。今は {iso(now)}）")
+        # 極端な値（9999 年より後など）は日付にできないので、数のまま書く
+        raise LockError(f"錠の started_at が未来です（{value}。今は {now} = {iso(now)}）")
     return value
 
 
@@ -123,6 +127,10 @@ def run_identity(environ=os.environ) -> dict:
 
 def acquire(repo: Path, remote: str, name: str, now: int, identity: dict) -> tuple[bool, str]:
     """錠を取る。(取れたか, 説明)。取れなかった＝まだ 6 時間たっていないか、別の実行が先に取った。"""
+    for key in ("run_id", "run_attempt"):
+        if not identity.get(key):
+            # GitHub Actions の外（手元）で動かすと、だれのものでもない錠を取って 6 時間の巡回を止めてしまう
+            raise LockError(f"この実行の {key} が分かりません（錠を取るのは GitHub Actions の実行だけです。見るだけなら status）")
     old, lock = read_lock(repo, remote, name)
     wait = wait_seconds(lock, now)
     if wait > 0:
@@ -140,7 +148,15 @@ def acquire(repo: Path, remote: str, name: str, now: int, identity: dict) -> tup
     commit = git(repo, "commit-tree", tree, *parents, "-m", f"crawl-lock: {name} {iso(now)}", env=who).stdout.strip()
     # force なし: origin の今の値が old（無ければ「無い」）のときだけ通る。別の実行が先に取っていれば断られる
     push = git(repo, "push", "--quiet", remote, f"{commit}:{ref_name(name)}", check=False)
-    current = remote_sha(repo, remote, name)
+    # 結果は origin の今の値で確かめる。読めないときは少し待って読み直す（読めないままなら LockError。巡回は始めない）
+    for attempt in range(CHECK_TRIES):
+        try:
+            current = remote_sha(repo, remote, name)
+            break
+        except LockError:
+            if attempt == CHECK_TRIES - 1:
+                raise
+            time.sleep(CHECK_PAUSE)
     if current == commit:
         return True, f"錠を取りました（{iso(now)}）。次に始められるのは {iso(now + MIN_INTERVAL)}"
     if push.returncode != 0 and current != old:
@@ -197,6 +213,9 @@ def main(argv: list[str]) -> int:
                       + (f"次に始められるのは {iso(last + MIN_INTERVAL)}（あと {wait // 60 + 1} 分）" if wait else "いま始められます"))
     except LockError as error:
         print(f"::error::crawl-lock/{name}: {error}。巡回は始めません")
+        return 1
+    except Exception as error:  # noqa: BLE001  思わぬ失敗でも、注記を出して巡回を始めない
+        print(f"::error::crawl-lock/{name}: 思わぬ失敗です（{type(error).__name__}: {str(error)[:200]}）。巡回は始めません")
         return 1
     return 0
 
