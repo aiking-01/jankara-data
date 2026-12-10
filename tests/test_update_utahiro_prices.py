@@ -245,6 +245,61 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((record["bands"], record["missing"], record["checked_at"]),
                          ([], "読めないページ (AttributeError)", NOW))
 
+    def test_after_a_stop_the_chain_is_left_alone_for_days(self):
+        old = {key: dict(RECORDS[key], checked_at=100) for key in SAVED}
+        self.previous(old)
+        answers = self.ok_answers()
+        first = RECORDS["uh-1"]["page"]
+        answers[first] = response(403, b"")
+        ok, fetcher = self.run_update(answers)
+        self.assertFalse(ok)
+        stopped = self.saved()["stopped"]
+        self.assertEqual(stopped, {"at": NOW, "until": NOW + 48 * 3600, "count": 1, "status": "HTTP 403"})
+        self.assertEqual(self.saved()["shops"], old)
+        # 待っているあいだは、1 回も通信しない（翌日も、2 日目の終わりの 1 秒前も）。失敗にもしない
+        for later in (60, 86400, 48 * 3600 - 1):
+            with self.subTest(later=later):
+                fetcher = FakeFetcher(self.ok_answers(), self.clock)
+                self.assertTrue(uh.update(log=self.log.append, now=NOW + later, fetcher=fetcher,
+                                          sleep=self.clock.sleep, clock=self.clock))
+                self.assertEqual(fetcher.calls, [])
+                self.assertEqual(self.saved()["stopped"], stopped)
+        self.assertIn("取りに行きません", self.log[-1])
+        # 2 日たって取りに行き、また止められたら 7 日、その次は 30 日
+        second = NOW + 48 * 3600
+        fetcher = FakeFetcher(answers, self.clock)
+        self.assertFalse(uh.update(log=self.log.append, now=second, fetcher=fetcher, sleep=self.clock.sleep, clock=self.clock))
+        self.assertEqual(len(fetcher.calls), 1)
+        self.assertEqual(self.saved()["stopped"], {"at": second, "until": second + 7 * 86400, "count": 2, "status": "HTTP 403"})
+        third = second + 7 * 86400
+        fetcher = FakeFetcher(answers, self.clock)
+        self.assertFalse(uh.update(log=self.log.append, now=third, fetcher=fetcher, sleep=self.clock.sleep, clock=self.clock))
+        self.assertEqual(self.saved()["stopped"]["until"], third + 30 * 86400)
+        fourth = third + 30 * 86400
+        fetcher = FakeFetcher(answers, self.clock)
+        self.assertFalse(uh.update(log=self.log.append, now=fourth, fetcher=fetcher, sleep=self.clock.sleep, clock=self.clock))
+        self.assertEqual((self.saved()["stopped"]["count"], self.saved()["stopped"]["until"]), (4, fourth + 30 * 86400))
+
+    def test_a_good_run_keeps_the_record_and_the_count_is_forgotten_after_sixty_days(self):
+        self.previous({})
+        doc = self.saved()
+        doc["stopped"] = {"at": NOW - 3 * 86400, "until": NOW - 86400, "count": 1, "status": "HTTP 403"}
+        self.data_file.write_text(json.dumps(doc), encoding="utf-8")
+        ok, fetcher = self.run_update(self.ok_answers())
+        self.assertTrue(ok)
+        self.assertEqual(len(fetcher.calls), 4)
+        # うまく取れた回も、記録は消さない（すぐ次に止められたら 2 回目として数える）
+        self.assertEqual(self.saved()["stopped"]["count"], 1)
+        import site_stop
+        record = self.saved()["stopped"]
+        self.assertEqual(site_stop.after_stop(record, "HTTP 429", NOW)["count"], 2)
+        self.assertEqual(site_stop.after_stop(record, "HTTP 429", record["at"] + 60 * 86400 - 1)["count"], 2)
+        self.assertEqual(site_stop.after_stop(record, "HTTP 429", record["at"] + 60 * 86400)["count"], 1)
+        # 形の違う記録は、無いものとして扱う（取りに行く。壊れた記録で永久に止まらない）
+        for broken in (None, [], {"until": NOW + 5}, {"at": 1, "until": "x", "count": 1, "status": "HTTP 403"},
+                       {"at": 1, "until": NOW + 5, "count": True, "status": "HTTP 403"}):
+            self.assertIsNone(site_stop.read(broken))
+
     def test_throttled_crawl_stops_and_keeps_the_rest(self):
         old = {key: dict(RECORDS[key], checked_at=100) for key in SAVED}
         self.previous(old)

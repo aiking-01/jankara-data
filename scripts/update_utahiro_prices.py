@@ -5,7 +5,8 @@
 
 - 店は chains.json の歌広場の店（update.py が週 1 回作る）。ページは www.utahiro.com/shops/st_xxx/N。
 - 公式サイトは ETag も gzip も返さない（1 ページ約 70KB）。店ごとに 3 日に 1 回、古い順に取る（crawl_plan.py）。
-  1 件ずつ順に、1.5 秒以上あけて取る。403・429・503 が返ったら、その回は残りを取らない。
+  1 件ずつ順に、1.5 秒以上あけて取る。403・429・503 が返ったら、その回は残りを取らず、そのあと 2 日（続けば 7 日・
+  30 日）は歌広場を取りに行かない（site_stop.py。翌日にまた取りに行かない）。
 - 通信の失敗（net.py が読み直しても届かない、5xx）だけは前回の記録を残し、確認日時も進めない。
   ページは取れたのに料金表がない・読めない（閉店の 404/410、別のページへの転送、作りの変わったページ）ときは、
   料金なしの記録にする。前回の金額を残すと、表が消えた店で古い金額を出し続けるため。
@@ -36,6 +37,7 @@ from bs4 import BeautifulSoup, Comment
 
 import crawl_plan
 import net
+import site_stop
 import update_chains
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -240,9 +242,10 @@ def load() -> dict:
     return json.loads(DATA_FILE.read_text(encoding="utf-8"))
 
 
-def save(shops: dict, updated_at: int) -> None:
+def save(shops: dict, updated_at: int, stopped: dict | None = None) -> None:
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": dict(sorted(shops.items()))}
+    payload = {"schema_version": SCHEMA_VERSION, "updated_at": updated_at,
+               **({"stopped": stopped} if stopped else {}), "shops": dict(sorted(shops.items()))}
     temporary = DATA_FILE.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
                          encoding="utf-8", newline="")
@@ -266,6 +269,11 @@ def update(log=print, *, now: int | None = None, fetcher: net.Fetcher | None = N
            sleep=time.sleep, clock=time.monotonic) -> bool:
     now = int(time.time()) if now is None else now
     old = load()
+    # 前に止められた記録（site_stop.py）。待っているあいだは、1 回も通信しない
+    stopped = site_stop.read(old.get("stopped"))
+    if site_stop.active(stopped, now):
+        log(f"歌広場: {site_stop.describe(stopped)}")
+        return True
     listed = {key: shop for key, shop in update_chains.load_previous().items() if shop.get("chain") == CHAIN}
     if not listed:
         log("歌広場: chains.json に店がないので何もしません")
@@ -298,7 +306,9 @@ def update(log=print, *, now: int | None = None, fetcher: net.Fetcher | None = N
             failed.extend(due[index:])
             break
         except Stopped as error:
+            stopped = site_stop.after_stop(stopped, str(error), now)
             log(f"歌広場: 公式サイトに止められたので残り {len(due) - index} 店を取りません ({error})")
+            log(f"歌広場: {site_stop.describe(stopped)}")
             failed.extend(due[index:])
             break
         except (requests.RequestException, ValueError) as error:
@@ -315,8 +325,8 @@ def update(log=print, *, now: int | None = None, fetcher: net.Fetcher | None = N
         elif record["extras"]:
             log(f"  {key}: 料金表に見慣れない要素 {record['extras'][:3]}")
         if fetched % SAVE_EVERY == 0:
-            save(shops, previous_updated_at)
-    save(shops, now if not failed else previous_updated_at)
+            save(shops, previous_updated_at, stopped)
+    save(shops, now if not failed else previous_updated_at, stopped)
     priced = sum(bool(record.get("bands")) for record in shops.values())
     log(f"歌広場: 料金表 {priced}/{len(listed)} 店 (今回取得 {fetched}、失敗 {len(failed)}、通信 {fetcher.bytes / 1e6:.1f}MB)")
     return not failed

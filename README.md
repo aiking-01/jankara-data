@@ -77,6 +77,12 @@ GitHub Actions が毎日 04:10（日本時間）に各チェーンの公式サ�
 - 錠を取れるのは GitHub Actions の実行だけです（実行の番号が無いと `acquire` は失敗します）。手元では `status` だけを使います。
 - 錠が壊れて巡回が止まったとき: 原因を確かめたうえで、ブランチ `crawl-lock/<名前>` を消すと、次の実行が新しく取り直します（消すのは人の判断で行います。消すと 6 時間の決まりが 1 回外れます）。
 
+### 公式サイトに止められたとき（歌広場）
+
+歌広場の取得（`scripts/update_utahiro_prices.py`）は、公式サイトが HTTP 403・429・503 を返したら、その回の残りを取らないだけでなく、**そのあと 2 日（続けて止められたら 7 日、3 回目からは 30 日）は歌広場を 1 回も取りに行きません**（`scripts/site_stop.py`。記録は `source/utahiro_prices.json` の最上位の `stopped`）。翌日にまた取りに行くと、止めている相手に毎日入り直すことになるためです。待っているあいだは、店の一覧の取り直し（`update.py chains`）も歌広場の分を飛ばします。確認日時が 14 日を過ぎた店は、既存の決まりで金額を配らなくなります。最後に止められてから 60 日たてば、回数を数え直します。
+
+ビッグエコーの短縮 URL（`https://big-echo.jp/?p=N`）は、2026-12 から http の URL へ転送されるようになりました。https でない転送は追わない決まり（`require_https`）はそのままにし、転送先と同じ場所を https（`https://big-echo.jp/p/?p=N`）で取りに行きます（`update_chain_prices.fetch_url`）。
+
 ### 知らせ（issue）
 
 - 巡回の錠を取れなかった回（`gate` の失敗）は、`refresh.yml`・`ocr.yml` は下の 2 つの issue に、`round1-b30.yml` は「[Data CI] ROUND1 crawl lock requires attention」に書きます（上の「巡回は 6 時間に 1 回まで」）。

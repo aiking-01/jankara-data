@@ -18,6 +18,8 @@ from urllib.parse import quote, unquote, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+import site_stop
+
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT
 USER_AGENT = "karaoke-auto-getter/1.0 (public price data; GitHub Actions)"
@@ -905,7 +907,13 @@ def update_chains(delay=DELAY):
             elif chain == "CLUB DAM":
                 current = clubdam_shops(session, previous, delay)
             elif chain == "歌広場":
-                current = utahiroba_shops(session, previous, delay)
+                # 料金の取得が公式サイトに止められて待っているあいだ（site_stop.py）は、店の一覧も取り直さない
+                stopped = site_stop.load_from(ROOT / "source" / "utahiro_prices.json")
+                if previous and site_stop.active(stopped, int(time.time())):
+                    print(f"歌広場: {site_stop.describe(stopped)}。店の一覧も取り直しません", flush=True)
+                    current = previous
+                else:
+                    current = utahiroba_shops(session, previous, delay)
             else:
                 raise AssertionError(f"Unsupported chain {chain}")
             if not current or len(current) < 0.8 * len(previous):

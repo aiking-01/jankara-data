@@ -53,6 +53,19 @@ SCOPE = "all"
 POINT_API = "https://shop.big-echo.jp/api/point/"
 ALLOWED_PAGE_HOSTS = ("https://big-echo.jp/", "https://shop.big-echo.jp/")
 SHORT_URL = "https://big-echo.jp/?p={}"
+# 短縮 URL（https://big-echo.jp/?p=N）は、2026-12 から http の URL（http://big-echo.jp/p/?p=N）へ転送される。https でない
+# 転送は追わない（require_https）ので、転送先と同じ場所を https で取りに行く（そこからの転送は https のまま店のページへ行く。
+# 2026-12-10 に 1 店で確かめた）。取れたページがその店のものかは、今までどおり read_page が確かめる
+SHORT_FORM = re.compile(r"https://big-echo\.jp/\?p=(\d+)")
+SHORT_TARGET = "https://big-echo.jp/p/?p={}"
+
+
+def fetch_url(short: str) -> str:
+    """短縮 URL を取りに行くときの URL。知らない形はそのまま返す。"""
+    match = SHORT_FORM.fullmatch(short)
+    return SHORT_TARGET.format(match[1]) if match else short
+
+
 # 保存した URL が店舗ページでなくなった店（店名の変更など）は店舗 API で URL を調べ直す。サイトの改修で
 # 一度に多くの店が当てはまるとリクエストが倍になるので、1 回の実行ではこの店数までにする
 RESOLVE_LIMIT = 5
@@ -262,7 +275,7 @@ def resolve(fetcher: net.Fetcher, shop_id: str) -> str:
     url = response.json()["短縮ＵＲＬ"]
     if not isinstance(url, str) or not url.startswith(ALLOWED_PAGE_HOSTS):
         raise ValueError(f"想定外の接続先: {url}")
-    return url
+    return fetch_url(url)
 
 
 def same_shop(found: str, expected: str, final: str, requested: str, via_api: bool, price_area: bool) -> bool:

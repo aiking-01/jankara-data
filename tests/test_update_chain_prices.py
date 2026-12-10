@@ -139,6 +139,34 @@ class Update(unittest.TestCase):
     def urls(session):
         return [call.args[0] for call in session.get.call_args_list]
 
+    def test_short_url_is_fetched_at_its_https_target(self):
+        # 短縮 URL（/?p=N）は http へ転送されるようになった。転送先と同じ場所を https で取りに行く
+        self.assertEqual(u.fetch_url("https://big-echo.jp/?p=5246"), "https://big-echo.jp/p/?p=5246")
+        for other in ("https://big-echo.jp/shop_info/a", "https://big-echo.jp/p/?p=1", "http://big-echo.jp/?p=1",
+                      "https://big-echo.jp/?p=1&x=2", "https://shop.big-echo.jp/?p=1", "https://big-echo.jp/?p=abc"):
+            self.assertEqual(u.fetch_url(other), other)
+
+        def get(url):
+            if "api/point" in url:
+                return response(payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"})
+            return response(PAGE, url="https://big-echo.jp/shop_info/a")
+        ok, session = self.run_update(["be-0001"], get)
+        self.assertTrue(ok)
+        self.assertEqual(self.urls(session)[-1], "https://big-echo.jp/p/?p=1")
+        shop = self.read()["shops"]["be-0001"]
+        # 保存する短縮 URL と店のページは今までどおり
+        self.assertEqual((shop["page"], shop["short"]), ("https://big-echo.jp/shop_info/a", "https://big-echo.jp/?p=1"))
+
+    def test_http_redirect_is_still_refused(self):
+        def get(url):
+            if "api/point" in url:
+                return response(payload={"短縮ＵＲＬ": "https://big-echo.jp/?p=1"})
+            hop = response(status=301, url="http://big-echo.jp/p/?p=1")
+            return response(PAGE, url="https://big-echo.jp/shop_info/a", history=[hop])
+        ok, _ = self.run_update(["be-0001"], get)
+        self.assertFalse(ok)
+        self.assertNotIn("be-0001", self.read()["shops"]) if u.DATA_FILE.exists() else None
+
     def test_fetches_and_remembers_page_url(self):
         def get(url):
             if "api/point" in url:
@@ -419,7 +447,7 @@ class Update(unittest.TestCase):
                 return response(page("be-1323-old"), url="https://big-echo.jp/")
             if url.endswith("api/point/9323"):
                 return response(payload={"name": "長崎銅座店", "短縮ＵＲＬ": "https://big-echo.jp/?p=22446"})
-            if url == "https://big-echo.jp/?p=22446":
+            if url == "https://big-echo.jp/p/?p=22446":  # 短縮 URL の転送先を https で取る（fetch_url）
                 return response(page("be-1323-new"), url=new_url)
             raise AssertionError(url)
         ok, session = self.run_update(["be-9323"], get)
@@ -429,7 +457,7 @@ class Update(unittest.TestCase):
         self.assertEqual(shop["short"], "https://big-echo.jp/?p=22446")
         self.assertEqual(len(shop["sections"]), 14)
         self.assertIn("特別料金期間", shop["notice"])
-        self.assertEqual(self.urls(session), [old_url, "https://shop.big-echo.jp/api/point/9323", "https://big-echo.jp/?p=22446"])
+        self.assertEqual(self.urls(session), [old_url, "https://shop.big-echo.jp/api/point/9323", "https://big-echo.jp/p/?p=22446"])
 
     def test_page_of_another_shop_is_not_saved(self):
         # 保存した URL の先が別の店のページになった（店名の付け替え）。JSON-LD の店の番号で見分ける

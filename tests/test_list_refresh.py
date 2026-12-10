@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -140,6 +141,36 @@ class ListRefreshTests(unittest.TestCase):
                                  details=lambda urls, parser, previous, *args, **kwargs: previous,
                                  request=lambda *args, **kwargs: sitemap):
             self.assertTrue(update.update_chains(delay=0))
+
+    def test_list_of_a_stopped_chain_is_not_refreshed(self):
+        """歌広場の料金の取得が公式サイトに止められて待っているあいだは、店の一覧も取りに行かない。"""
+        old = [{"id": "uh-1", "chain": "歌広場", "name": "a", "url": "https://www.utahiro.com/shops/st_a/1"}]
+        calls = []
+
+        def listing(session, previous, delay):
+            calls.append(1)
+            return previous
+
+        def run(stopped):
+            (self.root / "source").mkdir(exist_ok=True)
+            (self.root / "source" / "utahiro_prices.json").write_text(
+                json.dumps({"schema_version": 1, "updated_at": 0, **({"stopped": stopped} if stopped else {}), "shops": {}}),
+                encoding="utf-8")
+            (self.root / "chains.json").write_text(json.dumps({"updated_at": 1, "shops": old}), encoding="utf-8")
+            failing = mock.Mock(side_effect=ValueError("not this test"))
+            with mock.patch.multiple(update, ROOT=self.root, DATA=self.root, be_shops=failing, joysound_shops=failing,
+                                     cotedazur_shops=failing, round1_shops=failing, banban_shops=failing,
+                                     joyjoy_shops=failing, clubdam_shops=failing, maneki_urls=failing,
+                                     utahiroba_shops=listing, request=failing, publish=mock.Mock()):
+                update.update_chains(delay=0)
+
+        now = int(time.time())
+        run({"at": now - 60, "until": now + 3600, "count": 1, "status": "HTTP 403"})
+        self.assertEqual(calls, [])
+        run({"at": now - 7200, "until": now - 60, "count": 1, "status": "HTTP 403"})
+        self.assertEqual(calls, [1])
+        run(None)
+        self.assertEqual(calls, [1, 1])
 
     def update_megabig(self):
         """update_megabig.py。3 日に 1 回の割り当て（11 店なら 4 店）で、いちばん古い 4 店を取る"""
