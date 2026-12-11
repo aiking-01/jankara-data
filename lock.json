@@ -1,0 +1,10 @@
+{
+ "event": "schedule",
+ "name": "refresh",
+ "run_attempt": "1",
+ "run_id": "48756551650",
+ "schema": 1,
+ "started_at": 1796982127,
+ "started_at_iso": "2026-12-11T09:42:07Z",
+ "workflow": "Refresh shop data"
+}
