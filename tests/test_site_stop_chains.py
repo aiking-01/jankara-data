@@ -131,7 +131,9 @@ class ChainCase:
             mock.patch.object(seen, "load", lambda path=None: {"schema_version": 1, "files": {}, "tried": {}, "lists": {}}),
             mock.patch.object(seen, "save", lambda state, path=None: None),
             mock.patch.object(crawl_plan, "recording", lambda: False),
-            mock.patch.dict(os.environ, {"CRAWL_ALL": "1", "JANKARA_TESTING": "1", "GITHUB_ACTIONS": ""}),
+            # CRAWL_DEADLINE は消す: refresh.yml は本物の時刻で締め切りを置くので、時計を何日も進める試験では
+            # 「締め切りを過ぎた」になって 1 店も取らなくなる（2026-12-11 の定期実行が Test parsers で落ちた）
+            mock.patch.dict(os.environ, {"CRAWL_ALL": "1", "JANKARA_TESTING": "1", "GITHUB_ACTIONS": "", "CRAWL_DEADLINE": ""}),
             mock.patch("time.sleep", lambda seconds: None),
             mock.patch("time.time", lambda: float(self.now)),
             # どこかが本当に通信しようとしたら落ちる
