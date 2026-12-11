@@ -1,0 +1,10 @@
+{
+ "event": "schedule",
+ "name": "ocr",
+ "run_attempt": "1",
+ "run_id": "48773989250",
+ "schema": 1,
+ "started_at": 1796988741,
+ "started_at_iso": "2026-12-11T11:32:21Z",
+ "workflow": "Read price images"
+}
