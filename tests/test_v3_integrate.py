@@ -1713,5 +1713,50 @@ class PushDataRunTests(unittest.TestCase):
         self.assertEqual(self.published("dist/manifest.json"), self.v2)
 
 
+class CautionPeriodsValidationTests(unittest.TestCase):
+    """変換が足す「注意する幅」の期間（POLICIES.md 4.1）が、公開の段の検査で店ごと不明にされないこと。
+
+    2026-12-11 の公開で、be-0411・be-1471（表の注記に日付の無い「お盆・特別期間は…」）の行が、足した先の年の期間
+    （始まり 2028-03-15）で「今日から 366 日より先」に当たり、ふだんの日の金額ごと period_undatable になった。
+    """
+
+    def test_a_caution_period_far_ahead_is_not_a_misread_year(self):
+        def row(period):
+            return {"status": "priced", "schedule": {"regular": {"periods": [period]}}}
+        tail = {"from": "2028-03-15", "to": None, "table": "?", "reason": "period_unknown", "label": v.V3_CAUTION_TAIL_LABEL}
+        width = {"from": "2028-11-20", "to": "2029-01-12", "table": "?", "reason": "period_unknown",
+                 "label": "冬季・年末年始" + v.V3_CAUTION_LABEL_SUFFIX}
+        self.assertEqual(v._v3_row_problems(row(tail), TODAY), [])
+        self.assertEqual(v._v3_row_problems(row(width), TODAY), [])
+        # 通すのは、足した幅の label を持つ「不明にするだけの期間」に限る
+        for broken in ({**tail, "label": "2028-03-15～: 春の特別料金"}, {**tail, "table": 1}, {**tail, "reason": "period_no_table"},
+                       {key: value for key, value in tail.items() if key != "label"}):
+            self.assertEqual([code for code, _ in v._v3_row_problems(row(broken), TODAY)], ["period_undatable"], broken)
+
+    def test_the_labels_are_the_ones_the_converter_writes(self):
+        lib = (ROOT / "scripts" / "v3" / "lib.mjs").read_text(encoding="utf-8")
+        self.assertIn(f"export const CAUTION_TAIL_LABEL = '{v.V3_CAUTION_TAIL_LABEL}';", lib)
+        self.assertIn(v.V3_CAUTION_LABEL_SUFFIX + "`", lib)
+
+    @unittest.skipUnless(NODE, "node が要る")
+    def test_converted_caution_shops_pass_the_row_check_on_any_day(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "bigecho.jsonl"
+            proc = subprocess.run([NODE, "scripts/v3/bigecho.mjs", "--today", "2026-11-30", "--source",
+                                   "tests/fixtures/v3/bigecho/shops.json", "--out", str(out)], cwd=ROOT,
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+            rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows = [item for item in rows if isinstance(item, dict) and "id" in item]
+        cautioned = [item for item in rows if item.get("status") == "priced" and any(
+            v._v3_caution_period(period) for period in item["schedule"]["regular"].get("periods") or [])]
+        self.assertGreaterEqual(len(cautioned), 5)  # 見本の be-0411・be-0514・be-0554・be-0798・be-1155
+        self.assertIn("be-0411", [item["id"] for item in cautioned])
+        # 読んだ日のままの日・年が変わった後・1 年後のどの日に公開しても、足した幅の期間で店ごと不明にしない
+        for day in (date(2026, 11, 30), date(2026, 12, 11), date(2027, 1, 5), date(2027, 6, 1), date(2027, 12, 1)):
+            for item in cautioned:
+                self.assertEqual(v._v3_row_problems(item, day), [], (item["id"], day))
+
+
 if __name__ == "__main__":
     unittest.main()

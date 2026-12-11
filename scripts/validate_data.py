@@ -1643,6 +1643,7 @@ def record_list_acceptance(reference: str) -> None:
 # 何を止めるか（料金を推測しない・誤った金額を出すより出さない、が基準。SPEC 2.4）:
 # - 店ごとの異常（lib の行の検査に通らない・金額が範囲の外・期間の年が遠すぎる）: --repair ならその店だけ
 #   status unknown にして配る（金額を出さない側に倒す）。修復なしなら止める。
+#   「期間の年が遠すぎる」は、変換が足した「注意する幅」の期間（_v3_caution_period。POLICIES.md 4.1）には掛けない
 # - 前回の項目を残すのは、新しい本体が作れなかった・信用できない名前だけ（どれも、必須の common・chains・jankara でも
 #   任意の名前でも同じ扱い。--repair のとき。SPEC 2.4 の P2）。その名前だけ前回の項目を残し（publish_v3 が残して ::error::
 #   で知らせる。v3=partial）、ほかの名前は公開する。残した項目は fresh が進まないので、端末は確認から 14 日で古いと判定する。
@@ -1687,6 +1688,12 @@ V3_FEE_YEN = {"person_visit": 5000, "person_unit": 2000, "room_visit": 30000}
 V3_HINT_YEN = 10000
 # 期間の始まりが今日からこの日数より先なら、年の読み違いとみなす（近い日付を翌年に読むと 366 日を超える）
 V3_PERIOD_AHEAD_DAYS = 366
+# 変換が足す「注意する幅」の期間（scripts/v3/lib.mjs の addCautionPeriods。公式に日付の無い「GW・お盆などは料金が違う」の店。
+# POLICIES.md 4.1）は、読み取った日付ではない。読んだ年の前の年・その年・次の年の幅と、その先の終わりなしの不明を足すので、
+# 今日から 366 日より先に始まるのが正しい。label で見分ける（lib.mjs の CAUTION_TAIL_LABEL と「（公式に日付なし）」。試験が食い違いを見張る）。
+# 通すのは不明にするだけの期間（table が "?"・reason が period_unknown）に限る
+V3_CAUTION_LABEL_SUFFIX = "（公式に日付なし）"
+V3_CAUTION_TAIL_LABEL = "注意する時期の先（取り直すまで不明）"
 # 行の数がこの割合より減り、かつこの行数以上減ったら止める
 V3_COUNT_DROP = (0.85, 5)
 # 金額のある店の数の変化で知らせる（前回が V3_WATCH_LEAST 店以上のとき）。最後に正常だった公開との比べも同じ割合（減りだけ）
@@ -1786,6 +1793,13 @@ def _v3_cells(values, path: str, low: int, high: int, problems: list[str]) -> No
             problems.append(f"{path}[{i}] {value} 円（{low}〜{high - 1} 円の外）")
 
 
+def _v3_caution_period(period) -> bool:
+    """変換が足した「注意する幅」の期間か（日付を読み取った期間ではないので、始まりが先すぎるかの検査に掛けない）。"""
+    label = period.get("label") if isinstance(period, dict) else None
+    return (isinstance(label, str) and period.get("table") == "?" and period.get("reason") == "period_unknown"
+            and (label == V3_CAUTION_TAIL_LABEL or label.endswith(V3_CAUTION_LABEL_SUFFIX)))
+
+
 def _v3_row_problems(row: dict, today: date) -> list[tuple[str, str]]:
     """料金の 1 行の、金額の範囲と期間の形の異常。[(理由のコード, 文)]。"""
     found: list[tuple[str, str]] = []
@@ -1822,7 +1836,7 @@ def _v3_row_problems(row: dict, today: date) -> list[tuple[str, str]]:
                 ahead = isinstance(start, str) and date.fromisoformat(start).toordinal() > latest
             except ValueError:
                 ahead = False  # 実在しない日付は lib の検査が誤りにする
-            if ahead:
+            if ahead and not _v3_caution_period(period):
                 found.append(("period_undatable",
                               f"schedule.{part}.periods[{pi}] の始まり {start} が今日から {V3_PERIOD_AHEAD_DAYS} 日より先（年の読み違いの疑い）"))
                 break
