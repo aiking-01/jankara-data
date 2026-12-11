@@ -1031,7 +1031,8 @@ test('FIXCONV-01: 学割とは別の文で表全体が会員の料金だと書�
 
 test('実データ FIXCONV-01: 「上記料金は会員価格」などの店（be-0701・be-0931・be-0994・be-1010・be-1416・be-0823）は学生の列が "?" で、学生の金額を出さない。一般の列は公式の表に一般の行がある店だけ', { skip: !existsSync(join(ROOT, 'source', 'chain_prices.json')) }, () => {
   const shops = JSON.parse(readFileSync(join(ROOT, 'source', 'chain_prices.json'), 'utf8')).shops;
-  const ids = ['be-0701', 'be-0931', 'be-0994', 'be-1010', 'be-1416', 'be-0823'].filter((id) => shops[id]);
+  // 公式が表を下ろした店は外す（2026-12-11 の巡回で be-0823 の表が無くなり、注記も消えた。表の無い店に学生の決まりは無い）
+  const ids = ['be-0701', 'be-0931', 'be-0994', 'be-1010', 'be-1416', 'be-0823'].filter((id) => (shops[id]?.sections ?? []).length > 0);
   assert.ok(ids.length >= 4, '元データに対象の店が少なすぎる');
   for (const id of ids) {
     assert.equal(V.studentRule(shops[id]), 'unknown', id);
