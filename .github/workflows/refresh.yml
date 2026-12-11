@@ -38,7 +38,7 @@ jobs:
     outputs:
       crawl: ${{ steps.lock.outputs.crawl }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Take the 6-hour crawl lock
         id: lock
@@ -87,7 +87,7 @@ jobs:
         run: echo "CRAWL_DEADLINE=$(( $(date +%s) + 80 * 60 ))" >> "$GITHUB_ENV"
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # 「失敗したジョブだけやり直す」は gate を流し直さない。錠がこの実行（同じ番号・同じやり直しの回）のものでなければ止める
       - name: Confirm the crawl lock belongs to this run
@@ -95,13 +95,13 @@ jobs:
         run: python3 -I scripts/crawl_lock.py confirm refresh
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
 
       # v2 の変換（convert.mjs）と v3 の変換・検査（scripts/v3）は Node 22 で動かす（data-safety.yml と同じ）
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
 

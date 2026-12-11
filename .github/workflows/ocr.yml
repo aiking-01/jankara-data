@@ -40,7 +40,7 @@ jobs:
     outputs:
       crawl: ${{ steps.lock.outputs.crawl }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Take the 6-hour crawl lock
         id: lock
@@ -58,7 +58,7 @@ jobs:
       proxy: ${{ steps.proxy.outputs.proxy }}
       proxy_note: ${{ steps.proxy.outputs.proxy_note }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
@@ -67,11 +67,11 @@ jobs:
       - name: Confirm the crawl lock belongs to this run
         run: python3 -I scripts/crawl_lock.py confirm ocr
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
 
@@ -102,14 +102,14 @@ jobs:
           print("shards=" + json.dumps(list(range(shards))))
           EOF
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: work
           path: work
           retention-days: 2
 
       # カラオケ館の画像を確かめた結果。変わった画像がない回も publish が積む
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: checks
           path: work/kan_checks.json
@@ -127,18 +127,18 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
       - name: Install Python packages
         run: python -m pip install -r requirements-ocr.txt
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: work
           path: work
@@ -147,7 +147,7 @@ jobs:
       # 前の版のキャッシュには、照合していない llama.cpp（models/llama）も入っているが、使わない（下の段で消す）
       - name: Restore model
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: models
           key: qwen35ocr-jp-2b-q4km-${{ env.LLAMA_TAG }}
@@ -156,7 +156,7 @@ jobs:
       # 鍵に照合の値を入れるので、ocr/llama.sha256 を変えた回は取り直す
       - name: Restore llama.cpp archive
         id: llama-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: llama-dist
           key: llama-${{ env.LLAMA_TAG }}-${{ hashFiles('ocr/llama.sha256') }}
@@ -196,7 +196,7 @@ jobs:
       - name: Read images
         run: python ocr/read.py work ${{ matrix.shard }} ${{ strategy.job-total }} reads.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: reads-${{ matrix.shard }}
@@ -223,22 +223,22 @@ jobs:
       v3_alerts: ${{ steps.push.outputs.v3_alerts }}
       v3_alert_lines: ${{ steps.push.outputs.v3_alert_lines }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: checks
           path: checks
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         if: needs.read.result == 'success'
         with:
           pattern: reads-*
@@ -275,7 +275,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: main
           persist-credentials: false

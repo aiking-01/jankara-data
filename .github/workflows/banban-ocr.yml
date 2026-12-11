@@ -52,10 +52,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -79,7 +79,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # Never publish from a feature branch. The standard data publishing
           # script rebases onto main and checks every generated output.
@@ -112,7 +112,7 @@ jobs:
                   print("::notice::BanBan画像がまだ未登録のため、自動抽出をスキップします", file=sys.stderr)
                   print("ready=false")
           PY
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: steps.inputs.outputs.ready == 'true'
         with:
           python-version: '3.12'
@@ -120,7 +120,7 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-banban.txt
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         if: steps.inputs.outputs.ready == 'true'
         with:
           node-version: '22'
@@ -159,7 +159,7 @@ jobs:
             source/banban_prices.json
       - name: Upload extracted JSON for review
         if: always() && steps.inputs.outputs.ready == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: banban-price-extraction
           path: |

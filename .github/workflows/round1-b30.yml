@@ -24,7 +24,7 @@ jobs:
     outputs:
       crawl: ${{ steps.lock.outputs.crawl }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Take the 6-hour crawl lock
         id: lock
@@ -85,7 +85,7 @@ jobs:
       proxy: ${{ steps.proxy.outputs.proxy }}
       proxy_note: ${{ steps.proxy.outputs.proxy_note }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -93,11 +93,11 @@ jobs:
       - name: Confirm the crawl lock belongs to this run
         run: python3 -I scripts/crawl_lock.py confirm round1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
 
@@ -149,7 +149,7 @@ jobs:
 
       - name: Upload OCR evidence and review drafts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: round1-b30-review
           path: work/round1_b30/
@@ -169,7 +169,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
 

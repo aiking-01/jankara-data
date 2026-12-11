@@ -839,7 +839,7 @@ class CrawlGateTests(unittest.TestCase):
                 self.assertEqual(job["outputs"], {"crawl": "${{ steps.lock.outputs.crawl }}"})
                 self.assertEqual(job["permissions"], {"contents": "write"})
                 self.assertEqual(len(job["steps"]), 2)
-                self.assertEqual(job["steps"][0], {"uses": "actions/checkout@v4"})
+                self.assertEqual(job["steps"][0], {"uses": "actions/checkout@v5"})
                 self.assertEqual(job["steps"][1]["id"], "lock")
                 self.assertEqual(job["steps"][1]["run"], f"python3 -I scripts/crawl_lock.py acquire {lock}")
                 self.assertNotIn("continue-on-error", job["steps"][1])
@@ -1227,7 +1227,7 @@ class FutureTestsWorkflowTests(unittest.TestCase):
         self.assertLessEqual(3 * per_day, run["timeout-minutes"] * 60)
         # data-safety.yml と同じ版
         data_safety = load_workflow("data-safety.yml")["jobs"]["validate"]["steps"]
-        for key in ("actions/setup-python@v5", "actions/setup-node@v4"):
+        for key in ("actions/setup-python@v6", "actions/setup-node@v5"):
             mine = next(step for step in steps if step.get("uses") == key)
             theirs = next(step for step in data_safety if step.get("uses") == key)
             with self.subTest(uses=key):
@@ -1650,7 +1650,7 @@ class ProxyNoticeShapeTests(unittest.TestCase):
         self.assertEqual(job["timeout-minutes"], 5)
         self.assertEqual(job["permissions"], {"contents": "read", "issues": "write"})
         checkout = job["steps"][0]
-        self.assertTrue(str(checkout["uses"]).startswith("actions/checkout@v4"))
+        self.assertTrue(str(checkout["uses"]).startswith("actions/checkout@v5"))
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertEqual([step.get("name") for step in job["steps"][1:]], ["Report proxy trouble"])
         # update の権限・条件は変えない（issues: write は足さない）
