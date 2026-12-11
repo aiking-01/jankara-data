@@ -3,11 +3,11 @@
  "names": {
   "bigecho": {
    "good": {
-    "day": "2026-12-10",
-    "priced": 72,
+    "day": "2026-12-11",
+    "priced": 70,
     "unknown": {
      "period_no_table": 325,
-     "period_undatable": 18,
+     "period_undatable": 20,
      "unreadable": 14
     }
    },
@@ -31,15 +31,13 @@
   },
   "jankara": {
    "good": {
-    "day": "2026-12-10",
-    "priced": 210,
-    "unknown": {
-     "unreadable": 4
-    }
+    "day": "2026-12-11",
+    "priced": 214,
+    "unknown": {}
    },
    "peak": {
-    "day": "2026-12-10",
-    "priced": 210
+    "day": "2026-12-11",
+    "priced": 214
    }
   },
   "joyjoy": {
@@ -64,6 +62,12 @@
    }
   },
   "kan": {
+   "collapse": {
+    "cause": "period",
+    "last": "2026-12-11",
+    "runs": 1,
+    "since": "2026-12-11"
+   },
    "good": {
     "day": "2026-12-05",
     "priced": 172,
@@ -78,13 +82,13 @@
   },
   "maneki": {
    "good": {
-    "day": "2026-12-10",
-    "priced": 276,
+    "day": "2026-12-11",
+    "priced": 293,
     "unknown": {
      "not_collected": 2,
-     "notice_unclear": 92,
-     "period_undatable": 13,
-     "unreadable": 348
+     "notice_unclear": 91,
+     "period_undatable": 12,
+     "unreadable": 333
     }
    },
    "peak": {
@@ -96,8 +100,8 @@
    "collapse": {
     "broken": 2,
     "cause": "broken",
-    "last": "2026-12-10",
-    "runs": 10,
+    "last": "2026-12-11",
+    "runs": 11,
     "since": "2026-12-04"
    },
    "good": {
@@ -113,8 +117,8 @@
   "utahiro": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-10",
-    "runs": 4,
+    "last": "2026-12-11",
+    "runs": 5,
     "since": "2026-12-08"
    },
    "good": {
