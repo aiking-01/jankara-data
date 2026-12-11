@@ -851,3 +851,160 @@ test('CONVC-13: notes が上限（32 件）を超えた行も、その店だけ 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- 注意する幅（U-04。addCautionPeriods・cautionWordsOf） ----
+
+const CAUTIONS = [
+  { id: 'haru', label: '春季・春休み', from: '03-15', to: '04-10', basis: 'x' },
+  { id: 'gw', label: 'ゴールデンウィーク', from: '04-25', to: '05-10', basis: 'x' },
+  { id: 'natsu', label: '夏季・夏休み', from: '07-15', to: '08-31', basis: 'x' },
+  { id: 'obon', label: 'お盆', from: '08-05', to: '08-20', basis: 'x' },
+  { id: 'fuyu', label: '冬季・年末年始', from: '11-20', to: '01-12', basis: 'x' },
+];
+const add = (periods, ids, readDate = '2026-12-10', base = 0) => L.addCautionPeriods(periods, base, ids, CAUTIONS, readDate);
+const brief = (periods) => periods.map((p) => [p.from, p.to, p.table, p.label]);
+const caution = (from, to, label) => ({ from, to, table: '?', label, reason: 'period_unknown' });
+const SUFFIX = '（公式に日付なし）';
+// 期間の検査（SPEC 5.8）を通る行に入れて確かめる
+const checkedPeriods = (periods) => {
+  const row = rowOf('kan', 'kan-example');
+  row.schedule.regular = { ...row.schedule.regular, periods };
+  return L.validateRow(row, { name: 'kan', idType: 'str' });
+};
+
+test('注意する幅: id が空・base が "?" なら何も変えない（同じ配列の中身）', () => {
+  const periods = [{ from: '2026-12-01', to: '2026-12-05', table: 0, label: 'a' }];
+  assert.deepEqual(add(periods, []), periods);
+  assert.deepEqual(add([], []), []);
+  assert.deepEqual(add(periods, ['gw'], '2026-12-10', '?'), periods);
+  assert.deepEqual(add(periods, ['gw'], '2026-12-10', '?'), [{ from: '2026-12-01', to: '2026-12-05', table: 0, label: 'a' }]);
+});
+
+test('注意する幅: 期間が無い店は、読んだ日の年の前後 1 年の幅と尻尾ができる（年をまたぐ幅は翌年まで。読んだ日で絞らない）', () => {
+  const out = add([], ['gw', 'fuyu']);
+  assert.deepEqual(brief(out), [
+    ['2025-04-25', '2025-05-10', '?', `ゴールデンウィーク${SUFFIX}`],
+    ['2025-11-20', '2026-01-12', '?', `冬季・年末年始${SUFFIX}`],
+    ['2026-04-25', '2026-05-10', '?', `ゴールデンウィーク${SUFFIX}`],
+    ['2026-11-20', '2027-01-12', '?', `冬季・年末年始${SUFFIX}`],
+    ['2027-04-25', '2027-05-10', '?', `ゴールデンウィーク${SUFFIX}`],
+    ['2027-11-20', '2028-01-12', '?', `冬季・年末年始${SUFFIX}`],
+    ['2028-04-25', null, '?', L.CAUTION_TAIL_LABEL],
+  ]);
+  for (const period of out) assert.ok(period.reason === 'period_unknown');
+  assert.deepEqual(checkedPeriods(out), []);
+  // 読んだ日が違っても、同じ年なら同じ（読んだ日で絞らない）
+  assert.deepEqual(add([], ['gw', 'fuyu'], '2026-01-02'), add([], ['gw', 'fuyu'], '2026-12-31'));
+});
+
+test('注意する幅: 年またぎ。読んだ日が 1 月上旬なら前の年の冬の幅が過去として入り、12 月なら翌年の 1/12 まで', () => {
+  const january = add([], ['fuyu'], '2027-01-05');
+  assert.deepEqual(brief(january).map((p) => [p[0], p[1]]), [
+    ['2026-11-20', '2027-01-12'], ['2027-11-20', '2028-01-12'], ['2028-11-20', '2029-01-12'], ['2029-11-20', null],
+  ]);
+  const december = add([], ['fuyu'], '2026-12-31');
+  assert.deepEqual(brief(december).map((p) => [p[0], p[1]]), [
+    ['2025-11-20', '2026-01-12'], ['2026-11-20', '2027-01-12'], ['2027-11-20', '2028-01-12'], ['2028-11-20', null],
+  ]);
+});
+
+test('注意する幅: 夏と盆は重なるので 1 つにまとめ、label は policies の順に「・」でつなぐ', () => {
+  const out = add([], ['natsu', 'obon']);
+  assert.deepEqual(brief(out).slice(0, 3), [
+    ['2025-07-15', '2025-08-31', '?', `夏季・夏休み・お盆${SUFFIX}`],
+    ['2026-07-15', '2026-08-31', '?', `夏季・夏休み・お盆${SUFFIX}`],
+    ['2027-07-15', '2027-08-31', '?', `夏季・夏休み・お盆${SUFFIX}`],
+  ]);
+  // お盆だけなら、お盆の幅だけ
+  assert.deepEqual(brief(add([], ['obon'])).slice(0, 2), [
+    ['2025-08-05', '2025-08-20', '?', `お盆${SUFFIX}`], ['2026-08-05', '2026-08-20', '?', `お盆${SUFFIX}`],
+  ]);
+  // ids の順は関係ない
+  assert.deepEqual(add([], ['obon', 'natsu']), out);
+});
+
+test('注意する幅: 5 つ全部。年ごとに 春・GW・夏盆・冬 の 4 つ、尻尾は Y+2 の春の初日から', () => {
+  const out = add([], L.CAUTION_IDS);
+  assert.equal(out.length, 3 * 4 + 1);
+  assert.deepEqual(out.at(-1), { from: '2028-03-15', to: null, table: '?', label: L.CAUTION_TAIL_LABEL, reason: 'period_unknown' });
+  assert.deepEqual(checkedPeriods(out), []);
+});
+
+test('注意する幅: いまある期間が勝つ。幅の途中にある公式の期間で前後に割れる', () => {
+  const official = { from: '2027-04-28', to: '2027-05-02', table: '?', label: '公式', reason: 'period_unknown' };
+  const out = add([official], ['gw']);
+  assert.deepEqual(brief(out).filter((p) => p[0] >= '2027-04-01' && p[0] < '2027-06-01'), [
+    ['2027-04-25', '2027-04-27', '?', `ゴールデンウィーク${SUFFIX}`],
+    ['2027-04-28', '2027-05-02', '?', '公式'],
+    ['2027-05-03', '2027-05-10', '?', `ゴールデンウィーク${SUFFIX}`],
+  ]);
+  assert.deepEqual(out.find((p) => p.label === '公式'), official);
+  assert.deepEqual(checkedPeriods(out.map((p) => ({ ...p }))), []);
+  // 番号の表の期間も同じ（公式の表のある日は番号のまま）
+  const numbered = { from: '2027-04-28', to: '2027-05-02', table: 0, label: '公式の表' };
+  const out2 = add([numbered], ['gw']);
+  assert.deepEqual(out2.find((p) => p.table === 0), numbered);
+  assert.equal(out2.filter((p) => p.label.startsWith('ゴールデンウィーク') && p.from.startsWith('2027')).length, 2);
+});
+
+test('注意する幅: 幅を全部覆う公式の期間があれば、その幅は足さない。端がずれた期間は、はみ出た日だけ足す', () => {
+  const cover = { from: '2026-04-20', to: '2026-05-15', table: '?', label: '公式', reason: 'period_unknown' };
+  const out = add([cover], ['gw']);
+  assert.ok(!out.some((p) => p.from >= '2026-04-01' && p.from <= '2026-06-01' && p.label !== '公式'));
+  const edge = { from: '2026-05-01', to: '2026-05-31', table: 1, label: '公式の表' };
+  const out2 = add([edge], ['gw']);
+  assert.deepEqual(brief(out2).filter((p) => p[0].startsWith('2026')), [
+    ['2026-04-25', '2026-04-30', '?', `ゴールデンウィーク${SUFFIX}`],
+    ['2026-05-01', '2026-05-31', 1, '公式の表'],
+  ]);
+});
+
+test('注意する幅: from が null の最初の期間・to が null の最後の期間を正しく扱う', () => {
+  const head = { from: null, to: '2026-05-05', table: '?', label: '始まりなし', reason: 'period_unknown' };
+  const out = add([head], ['gw']);
+  assert.deepEqual(out[0], head);
+  assert.ok(!out.some((p) => p.from <= '2026-05-05' && p !== head), '2025 年の幅も、始まりなしの期間に覆われる');
+  assert.deepEqual(out[1], caution('2026-05-06', '2026-05-10', `ゴールデンウィーク${SUFFIX}`));
+  assert.deepEqual(checkedPeriods(out), []);
+  // 終わりなしの最後の期間があれば、尻尾は足さず、その期間より後の幅も足さない
+  const tail = { from: '2027-01-01', to: null, table: '?', label: '終わりなし', reason: 'calendar_end' };
+  const out2 = add([tail], ['gw', 'fuyu']);
+  assert.deepEqual(out2.at(-1), tail);
+  assert.ok(out2.every((p) => p === out2.at(-1) || p.to !== null));
+  assert.ok(!out2.some((p) => p.label === L.CAUTION_TAIL_LABEL));
+  assert.ok(out2.every((p, i) => i === 0 || out2[i - 1].to < p.from || p.from === null));
+  assert.deepEqual(checkedPeriods(out2), []);
+  // 前からも後ろからも覆う: 何も足さない
+  const whole = { from: null, to: null, table: '?', label: '全部', reason: 'calendar_end' };
+  assert.deepEqual(add([whole], L.CAUTION_IDS), [whole]);
+});
+
+test('注意する幅: 入れた期間の配列を書き換えない。2/29 の幅はうるう年でない年の 2/28', () => {
+  const input = [{ from: '2027-04-28', to: '2027-05-02', table: 0, label: '公式の表' }];
+  const copy = structuredClone(input);
+  add(input, ['gw']);
+  assert.deepEqual(input, copy);
+  const leap = [{ id: 'haru', label: '春', from: '02-29', to: '03-02', basis: 'x' }];
+  const out = L.addCautionPeriods([], 0, ['haru'], leap, '2027-06-01');
+  assert.deepEqual(out.map((p) => [p.from, p.to]), [['2026-02-28', '2026-03-02'], ['2027-02-28', '2027-03-02'], ['2028-02-29', '2028-03-02'], ['2029-02-28', null]]);
+});
+
+test('注意する語: 文の語から幅の id を決める（NFKC。名前の無い言い方・「など」「等」は 5 つ全部。決められない語は undatable）', () => {
+  const words = (text) => L.cautionWordsOf(text);
+  assert.deepEqual(words('ゴールデンウイークは料金が異なります').ids, ['gw']);
+  assert.deepEqual(words('ＧＷは料金が異なります').ids, ['gw']);
+  assert.deepEqual(words('大型連休は料金が異なります'), { ids: ['gw'], undatable: false, found: true });
+  assert.deepEqual(words('春休み・夏休みは料金が異なります').ids, ['haru', 'natsu']);
+  assert.deepEqual(words('冬期・正月は料金が異なります').ids, ['fuyu']);
+  assert.deepEqual(words('お盆は料金が異なります').ids, ['obon']);
+  assert.deepEqual(words('お盆・年末年始などは料金が異なります').ids, L.CAUTION_IDS);
+  assert.deepEqual(words('お盆期間・年末年始等は料金が異なります').ids, L.CAUTION_IDS);
+  for (const nameless of ['特別期間', '特別料金期間', '繁忙期', '繁忙期間', '繁忙時期', '特定日']) assert.deepEqual(words(`${nameless}は料金が異なります`).ids, L.CAUTION_IDS, nameless);
+  assert.deepEqual(words('シルバーウィークは料金が異なります'), { ids: [], undatable: true, found: true });
+  assert.equal(words('周辺施設イベントにより料金が異なります').undatable, true);
+  // クリスマスは冬の幅（11/20〜1/12）の中の日なので fuyu
+  assert.deepEqual([words('クリスマスは料金が異なります').ids, words('クリスマスは料金が異なります').undatable], [['fuyu'], false]);
+  assert.equal(words('祝祭日は料金が異なります').found, false);
+  assert.deepEqual(words('土日祝日は料金が異なります'), { ids: [], undatable: false, found: false });
+  assert.deepEqual(words('GW・シルバーウィークは料金が異なります'), { ids: ['gw'], undatable: true, found: true });
+});

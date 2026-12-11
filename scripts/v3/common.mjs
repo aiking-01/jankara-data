@@ -14,7 +14,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { addDays, dayNumber, isDate, isMonthDay, jstDate, writeLines } from './lib.mjs';
+import { addDays, CAUTION_IDS, dayNumber, isDate, isMonthDay, jstDate, writeLines } from './lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -100,6 +100,15 @@ export function loadPolicies(path = POLICIES_PATH) {
   return policies;
 }
 
+// 注意する幅（policies.json の cautions）。チェーンの変換が使う。common の行には出さない。
+// 既定は実ファイル。読み直さないよう 1 回だけ読む（試験は policies を引数で渡す）
+let cautionsCache = null;
+export function loadCautions(path = POLICIES_PATH) {
+  if (path !== POLICIES_PATH) return loadPolicies(path).cautions;
+  cautionsCache ??= loadPolicies(path).cautions;
+  return cautionsCache;
+}
+
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 // policies.json の形と根拠の書き方を確かめる（規則の値そのものは、出力の検査 validateCommonLine が確かめる）
@@ -116,6 +125,23 @@ export function policyErrors(policies) {
     seasons.forEach((season, i) => {
       for (const key of ['from', 'to']) if (!isMonthDay(season?.[key])) err(`seasons[${i}].${key}`, 'MM-DD の実在する月日です');
     });
+  }
+  // 注意する幅（日付の無い「GW・お盆などは料金が違う」の注記を不明にする範囲。common には出さない。POLICIES.md 4 章）
+  if (!Array.isArray(policies.cautions) || !policies.cautions.length) err('cautions', '注意する幅の配列が要ります');
+  else {
+    const seen = new Set();
+    policies.cautions.forEach((caution, i) => {
+      const at = `cautions[${i}]`;
+      if (!isObject(caution)) { err(at, 'object です'); return; }
+      if (!CAUTION_IDS.includes(caution.id)) err(`${at}.id`, `${CAUTION_IDS.join('・')} のどれかです`);
+      else if (seen.has(caution.id)) err(`${at}.id`, '同じ id が 2 つあります');
+      else seen.add(caution.id);
+      if (typeof caution.label !== 'string' || !caution.label || caution.label.length > 40) err(`${at}.label`, '40 字以内の表示名が要ります');
+      for (const key of ['from', 'to']) if (!isMonthDay(caution[key])) err(`${at}.${key}`, 'MM-DD の実在する月日です');
+      if (caution.from === caution.to) err(`${at}.to`, 'from と違う日です');
+      if (typeof caution.basis !== 'string' || !caution.basis) err(`${at}.basis`, '根拠の文が要ります');
+    });
+    for (const id of CAUTION_IDS) if (!seen.has(id)) err('cautions', `${id} がありません`);
   }
   if (!isObject(holidays)) err('holidays', 'object です');
   else {

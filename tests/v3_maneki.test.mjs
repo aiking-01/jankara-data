@@ -923,6 +923,8 @@ const convert2 = (id, shop = shop2(id)) => convertShop(id, shop, {
   today: fixture2.today, readDate: readDateOf(shop, { updatedAt: fixture2.updated_at, today: fixture2.today }), looks: LOOKS2,
 });
 const D2 = '2026-12-07'; // 月曜
+// 日付の無い断り書き（「…等料金が異なる場合がございます」）のある店は、その時期（注意する幅。12/7 も冬の幅）が不明になるので、幅の外の日で金額を見る（U-04）
+const D2_CALM = '2027-02-08'; // 月曜
 
 test('1 名様の列: 「会員」「会員(1名様利用)」の表は、会員の列を通常の表、1 名様の列を 1 名様の表にする（巣鴨店。前は same-head で読まなかった）', () => {
   const row = convert2('mn-sugamo-store');
@@ -954,8 +956,8 @@ test('1 名様の列: 切れた見出し（「会員」「(1名様利用)」）�
   // 「一般/おひとり様料金」は一般と 1 名様の同じ列（1 名様の一般は表に無いので "?"）
   const itako = convert2('mn-itako-store');
   assertValid(itako);
-  assert.deepEqual(pricesOf(tableOn(itako, D2), 0), [[220, 330], [143, 214]]);
-  assert.deepEqual(pricesOf(tableOn(itako, D2, 'solo'), 0), [[330, '?'], [214, '?']]);
+  assert.deepEqual(pricesOf(tableOn(itako, D2_CALM), 0), [[220, 330], [143, 214]]);
+  assert.deepEqual(pricesOf(tableOn(itako, D2_CALM, 'solo'), 0), [[330, '?'], [214, '?']]);
 });
 
 test('1 名様のページ: 題（ひとりカラオケ料金）や「会員(1名様利用)」の見出しのページは 1 名様の表。時間帯が通常の表と違えば 1 名様は "?"', () => {
@@ -1005,7 +1007,7 @@ test('告知の断り書きの言い方違い: 「長期お休み期間、ゴー
   }
   const tsudanuma = convert2('mn-tsudanuma-kitaguchi-store');
   assertValid(tsudanuma);
-  assert.deepEqual(pricesOf(tableOn(tsudanuma, D2), 1), [[360, 480], [260, 350]]);
+  assert.deepEqual(pricesOf(tableOn(tsudanuma, D2_CALM), 1), [[360, 480], [260, 350]]);
   assert.equal(convert2('mn-shinkoiwa-ekimae-store').status, 'priced');
   // 八千代台東口店（2026-11-30 の写し）も同じ断り書き
   assert.equal(convert('mn-yachiyodai-higashiguchi-store').status, 'priced');
@@ -1127,7 +1129,7 @@ test('1 名様の注記は行ごとに並べ直した文でも見る: 文字の�
   assertValid(row);
   assert.equal(row.status, 'priced');
   assert.equal(row.schedule.solo.base, '?');
-  assert.deepEqual(pricesOf(tableOn(row, D2), 1), [[360, 480], [260, 350]]);
+  assert.deepEqual(pricesOf(tableOn(row, D2_CALM), 1), [[360, 480], [260, 350]]);
 });
 
 // ---- 段階 A（2026-12-10）: 読み方の追加 ----
@@ -1359,4 +1361,75 @@ test('段階 A の実データ 17 店（朝うたの時刻 7 店・注記の言�
         plans.map(([from, to, price]) => [from, to, price, '?', 30]), `${id} ${label}`);
     }
   }
+});
+
+// ---- 日付の無い断り書きの時期を注意する幅にする（U-04）。HEDGES に当たる文は読まずに飛ばすが、base が番号の店には幅を足す ----
+
+const HEDGE_TEXT = '長期お休み期間、ゴールデンウイーク・お盆期間・年末年始等料金が異なる場合がございます';
+const withHedge = (text, id = ASAKUSABASHI, extra = {}) => {
+  const shop = shopOf(id);
+  shop.news.push({ date: '2026-11-25', text, ...extra });
+  return convert(id, shop);
+};
+
+test('注意する幅: base が番号の店に「…等料金が異なる場合がございます」が付けば、5 つの幅が不明の期間になり、文が notes に残る。表は同じ', () => {
+  const plain = convert(ASAKUSABASHI);
+  const row = withHedge(HEDGE_TEXT);
+  assertValid(row);
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.tables, plain.tables);
+  assert.equal(plain.notes, undefined);
+  assert.deepEqual(row.notes, [HEDGE_TEXT]);
+  const labelled = row.schedule.regular.periods.filter((period) => period.label.endsWith('（公式に日付なし）'));
+  assert.equal(labelled.length, 12);
+  for (const date of ['2027-05-03', '2027-08-13', '2027-03-20', '2026-12-25']) assert.equal(tableOn(row, date), '?', date);
+  for (const date of ['2027-02-10', '2027-06-10']) assert.equal(tableOn(row, date), row.tables[0], date);
+  assert.equal(tableOn(row, '2029-02-10'), '?'); // 尻尾
+  assert.equal(periodOn(row, '2027-08-13').reason, 'period_unknown');
+  // 1 名様の表があれば同じ幅（番号の base）
+  if (row.schedule.solo) assert.deepEqual(row.schedule.solo.periods, row.schedule.regular.periods);
+});
+
+test('注意する幅: 言い方違い（「など…特別期間」）、名前の語だけの断り書き。HEDGES の 2 番目（上記料金表および…）と「土日祝日」だけの文は対象にしない', () => {
+  const plain = convert(ASAKUSABASHI);
+  const hedge = withHedge('お盆などの特別期間は料金が異なる場合がございます');
+  assert.equal(hedge.status, 'priced');
+  assert.equal(hedge.schedule.regular.periods.filter((period) => period.label.endsWith('（公式に日付なし）')).length, 12);
+  for (const text of ['上記料金表および料金は予告なく変更となる場合がございます', '土日祝日の特別期間は料金が異なる場合がございます']) {
+    const row = withHedge(text);
+    assert.deepEqual(row, plain, text);
+  }
+});
+
+test('注意する幅: base が "?" の店（カレンダー）は今までどおり（断り書きがあっても足さない）', () => {
+  const plain = convert(GOTEMBA);
+  const shop = shopOf(GOTEMBA);
+  shop.news.push({ date: '2026-11-25', text: HEDGE_TEXT });
+  const row = convert(GOTEMBA, shop);
+  assert.deepEqual(row, plain);
+  assert.equal(row.schedule.regular.base, '?');
+});
+
+test('注意する幅: 日付つきの告知（12/29〜1/3）と断り書きが両方ある店は、公式の期間が残り、幅はその外だけ', () => {
+  const row = withHedge(HEDGE_TEXT, ASAKUSABASHI, { date: '2026-11-25' });
+  const shop = shopOf(ASAKUSABASHI);
+  shop.news.push({ date: '2026-11-25', text: '12/29～1/3は年末年始特別料金となります' }, { date: '2026-11-25', text: HEDGE_TEXT });
+  const both = convert(ASAKUSABASHI, shop);
+  assertValid(both);
+  assert.equal(both.status, 'priced');
+  const official = both.schedule.regular.periods.find((period) => period.from === '2026-12-29');
+  assert.deepEqual([official.to, official.label], ['2027-01-03', '告知の期間（公式に料金表なし）']);
+  const winter = both.schedule.regular.periods.filter((period) => period.label === '冬季・年末年始（公式に日付なし）' && period.from.startsWith('2026-1') || period.label === '冬季・年末年始（公式に日付なし）' && period.from === '2027-01-04');
+  assert.deepEqual(winter.map((period) => [period.from, period.to]), [['2026-11-20', '2026-12-28'], ['2027-01-04', '2027-01-12']]);
+  assert.ok(row.notes.includes(HEDGE_TEXT));
+});
+
+test('注意する幅: 幅を決められない語（連休）の断り書きは店ごと不明。変換した日を変えても同じ', () => {
+  const row = withHedge('連休などの特別期間は料金が異なる場合がございます');
+  // 「連休」だけの言い方は HEDGES（HEDGE_NAMES に連休）に当たり、幅を決められない
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'period_undatable');
+  const shop = shopOf(ASAKUSABASHI);
+  shop.news.push({ date: '2026-11-25', text: HEDGE_TEXT });
+  assert.deepEqual(convertShop(ASAKUSABASHI, shop, { today: '2026-11-30', looks: LOOKS }), convertShop(ASAKUSABASHI, shop, { today: '2027-06-01', looks: LOOKS }));
 });

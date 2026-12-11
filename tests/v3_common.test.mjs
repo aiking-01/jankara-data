@@ -250,6 +250,33 @@ test('根拠の無い規則・期限の無い規則・日付の誤りを policyE
   assert.match(errorsFor((p) => { p.holidays.expires = 'x'; }), /holidays.expires/);
 });
 
+test('注意する幅（cautions）: 実ファイルが 5 つそろい、policyErrors が誤りを拒む。common の行には出さない（U-04）', () => {
+  const real = realPolicies();
+  assert.deepEqual(real.cautions.map((item) => item.id), ['haru', 'gw', 'natsu', 'obon', 'fuyu']);
+  assert.deepEqual(C.loadCautions(), real.cautions);
+  const errorsFor = (edit) => {
+    const p = policies();
+    edit(p);
+    return C.policyErrors(p).join(' / ');
+  };
+  assert.deepEqual(C.policyErrors(policies()), []);
+  assert.match(errorsFor((p) => delete p.cautions), /cautions: 注意する幅の配列/);
+  assert.match(errorsFor((p) => { p.cautions = []; }), /cautions/);
+  assert.match(errorsFor((p) => { p.cautions[0].from = '02-30'; }), /cautions\[0\]\.from.*月日/);
+  assert.match(errorsFor((p) => { p.cautions[1].to = 'x'; }), /cautions\[1\]\.to/);
+  assert.match(errorsFor((p) => { p.cautions[2].basis = ''; }), /cautions\[2\]\.basis/);
+  assert.match(errorsFor((p) => { p.cautions[3].label = ''; }), /cautions\[3\]\.label/);
+  assert.match(errorsFor((p) => { p.cautions[4].id = 'gw'; }), /同じ id/);
+  assert.match(errorsFor((p) => { p.cautions[4].id = 'xmas'; }), /cautions\[4\]\.id/);
+  assert.match(errorsFor((p) => { p.cautions.pop(); }), /fuyu がありません/);
+  assert.match(errorsFor((p) => { p.cautions[0].to = p.cautions[0].from; }), /from と違う日/);
+  // common の行・本体には出さない
+  const { rows } = C.buildCommonRows(policies(), { today: TODAY });
+  assert.ok(!JSON.stringify(rows).includes('cautions'));
+  assert.ok(!JSON.stringify(rows).includes('公式に日付なし'));
+  assert.deepEqual(C.buildCommonRows(policies(), { today: TODAY }).rows, rows);
+});
+
 test('規則の値が schema・lib の検査に通らなければ common を作らない', () => {
   const p = policies();
   p.chains.maneki.rules.customers = { v: { classes: ['会員', '一般'], map: { 会員: '一般' } }, basis: 'b', src: 's', checked: TODAY, expires: '2027-05-31' };

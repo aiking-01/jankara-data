@@ -28,8 +28,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { commonLooks, convertManeki, EXTRACT_VERSION } from '../web/maneki.js';
 import { implausiblePrice } from '../plausible.mjs';
+import { loadCautions } from './common.mjs';
 import {
-  addDays, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, parseLastEntry, parseWindow, periodsFromDays,
+  addCautionPeriods, addDays, cautionWordsOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, parseLastEntry, parseWindow, periodsFromDays,
   pickRows, presentCustomers, rowsFromV2, unknownOrder, validateRow, WEEK, writeLines,
 } from './lib.mjs';
 
@@ -731,6 +732,7 @@ function yearRules(readDay, reference) {
 // 読んだ日に終わっていなかった期間は、変換する日が過ぎても返す（変換する日で本体を変えない）
 export function noticeSpans(items, readDay) {
   const spans = [];
+  const hedgeTexts = []; // 読まずに飛ばした共通の断り書き（時期の語のあるもの）。注意する幅の元（U-04）
   let undated = null;
   for (const { text: raw, reference, tag } of items) {
     // 表示の文: 全体が短ければ全体、長ければその節（noticeText は空白を消すだけなので、節の数は同じ）
@@ -740,6 +742,7 @@ export function noticeSpans(items, readDay) {
       const display = shown(whole.length <= TEXT_LIMIT ? whole : parts[index]);
       const found = yearRules(readDay, reference).map((yearOf) => spansOf(clause, dateItems(clause), yearOf));
       const hedges = [...clause.matchAll(HEDGES)].map((match) => [match.index, match.index + match[0].length]);
+      for (const match of clause.matchAll(HEDGES)) if (cautionWordsOf(match[0]).found) hedgeTexts.push({ match: match[0], text: shown(parts[index]) });
       const picked = new Set();
       for (const word of clause.matchAll(PERIOD_WORDS)) {
         const from = word.index;
@@ -757,7 +760,7 @@ export function noticeSpans(items, readDay) {
       for (const span of picked) if (span.end >= readDay) spans.push({ start: span.start, end: span.end, text: display, ...(tag ? { tag } : {}) });
     }
   }
-  return { undated, spans };
+  return { undated, spans, hedgeTexts };
 }
 
 // ---- 店の記録の確かめ ----
@@ -820,7 +823,7 @@ function periodsFromNotices(shop, readDay, { skip = () => false, calendar = null
     items.push({ text: notice.text, reference: newsDay(notice) });
   }
   const special = (shop.news ?? []).filter((notice) => notice?.kind === 'special-hours' && notice.text);
-  const { undated, spans } = noticeSpans(items, readDay);
+  const { undated, spans, hedgeTexts } = noticeSpans(items, readDay);
   if (undated) return { reason: 'period_undatable', detail: `notice-undated ${norm(undated)}` };
   const specialSpans = [];
   for (const notice of special) {
@@ -853,7 +856,24 @@ function periodsFromNotices(shop, readDay, { skip = () => false, calendar = null
     periods.push({ from, to, table: '?', label: '告知の期間（公式に料金表なし）', reason: 'period_unknown' });
     notices.push({ text: span.text, from, to });
   }
-  return { periods: mergeUnknown(periods), notices: dedupeNotices(notices), inCalendar };
+  return { periods: mergeUnknown(periods), notices: dedupeNotices(notices), inCalendar, hedgeTexts };
+}
+
+// 読まずに飛ばした共通の断り書き（「…などの特別期間は料金が異なる場合がございます」）の注意する幅（U-04）。{ ids, texts, undatable }
+// 「土日祝日・祝日・祝前日」だけの文は時期ではないので対象にしない。幅を決められない語（連休など）があれば店ごと不明
+function cautionsOfHedges(hedgeTexts) {
+  const ids = new Set();
+  const texts = [];
+  let undatable = null;
+  for (const { match, text } of hedgeTexts) {
+    const words = cautionWordsOf(match);
+    if (!words.ids.length && !words.undatable) continue;
+    if (/土日祝日?|祝前日|祝日/.test(match) && !/春|夏|冬|年末|年始|正月|お盆|GW|ゴールデン|大型連休/i.test(match)) continue;
+    if (words.undatable) undatable ??= text;
+    for (const id of words.ids) ids.add(id);
+    if (!texts.includes(text)) texts.push(text);
+  }
+  return { ids: [...ids], texts, undatable };
 }
 
 // "?" の期間を日付の順に並べ、重なり・隣り合いをまとめる
@@ -1044,7 +1064,7 @@ function feesFromFlat(flat) {
   return fees.length ? fees : null;
 }
 
-function rowFromV2(id, shop, converted, readDay) {
+function rowFromV2(id, shop, converted, readDay, cautions) {
   const odd = implausiblePrice(converted);
   if (odd) return unknown(id, 'implausible', odd);
   const regular = tableFromV2(converted.regular?.[0]?.plans);
@@ -1068,6 +1088,8 @@ function rowFromV2(id, shop, converted, readDay) {
   if (splitNotice) return unknown(id, 'notice_unclear', `notice-date-gap ${shown(splitNotice)}`);
   const notice = periodsFromNotices(shop, readDay);
   if (notice.reason) return unknown(id, notice.reason, notice.detail);
+  const caution = cautionsOfHedges(notice.hedgeTexts);
+  if (caution.undatable) return unknown(id, 'period_undatable', `notice-undated ${caution.undatable}`);
   const unclear = notes.find((note) => note.kind === 'unclear');
   if (unclear) return unknown(id, 'notice_unclear', `table-note ${unclear.text}`);
   // 非会員の料金が違うと書いてあれば、一般の列の金額を出さない
@@ -1078,8 +1100,11 @@ function rowFromV2(id, shop, converted, readDay) {
       for (const plan of table.plans) for (const item of plan.rows) item.prices[column] = '?';
     }
   }
-  const row = { id, status: 'priced', tables, schedule: { regular: part(0, notice.periods) } };
-  if (soloIndex !== null) row.schedule.solo = part(soloIndex, notice.periods);
+  // 日付の無い断り書きの時期は、通常の表（base が番号の part）にだけ、注意する幅を不明の期間にして足す（lib の addCautionPeriods）
+  const readDate = fromDayNumber(readDay);
+  const withCautions = (list, base) => addCautionPeriods(list, base, caution.ids, cautions, readDate);
+  const row = { id, status: 'priced', tables, schedule: { regular: part(0, withCautions(notice.periods, 0)) } };
+  if (soloIndex !== null) row.schedule.solo = part(soloIndex, withCautions(notice.periods, soloIndex));
   // 「お1人様でご利用の場合は、料金が異なる場合がございます」は、v2 の soloDiffers（表の文字を描かれた順につないだ文で探す）に
   // 頼らず、行ごとに並べ直した注記の文でも見る（文字の描かれる順が変わっても 1 名様に通常の表を出さない）。一律価格があれば v2 と同じく除く。
   // 「お1人様料金は一般料金と同額です」の店で 1 名様の表ができなかった（v2 が文を見つけられなかった）ときも 1 名様は "?"
@@ -1102,6 +1127,7 @@ function rowFromV2(id, shop, converted, readDay) {
   }
   if (converted.minStay) row.min_stay = converted.minStay;
   if (notice.notices.length) row.notices = notice.notices;
+  if (caution.ids.length) row.notes = caution.texts.slice(0, 32);
   return row;
 }
 
@@ -1286,7 +1312,7 @@ export function looksAsRead(shops, { updatedAt = null, today = null } = {}) {
 
 // 1 店を v3 の行にする。readDate は店を読んだ日（"YYYY-MM-DD"。readDateOf）、省略すれば店の checked_at、無ければ today（変換する日）。
 // looks は looksAsRead の結果
-export function convertShop(id, shop, { today, readDate = readDateOf(shop, { today }), looks }) {
+export function convertShop(id, shop, { today, readDate = readDateOf(shop, { today }), looks, cautions = loadCautions() }) {
   const day = dayNumber(readDate);
   const blocked = recordRow(id, shop, looks);
   if (blocked) return blocked;
@@ -1301,10 +1327,10 @@ export function convertShop(id, shop, { today, readDate = readDateOf(shop, { tod
     if (converted.reason === 'tax-excluded') return unknown(id, 'tax_excluded', converted.reason);
     return unknown(id, 'unreadable', converted.reason);
   }
-  return rowFromV2(id, shop, converted, day);
+  return rowFromV2(id, shop, converted, day, cautions);
 }
 
-export function convertManekiV3(source, { today, precedence } = {}) {
+export function convertManekiV3(source, { today, precedence, cautions = loadCautions() } = {}) {
   if (!isDate(today)) throw new TypeError('today は YYYY-MM-DD です');
   const shops = source?.shops ?? {};
   const updatedAt = source?.updated_at ?? null;
@@ -1313,7 +1339,7 @@ export function convertManekiV3(source, { today, precedence } = {}) {
   for (const [id, shop] of Object.entries(shops)) {
     let row;
     try {
-      row = convertShop(id, shop, { today, readDate: readDateOf(shop, { updatedAt, today }), looks });
+      row = convertShop(id, shop, { today, readDate: readDateOf(shop, { updatedAt, today }), looks, cautions });
     } catch (error) {
       row = unknown(id, 'conversion_error', `exception ${error?.message ?? error}`);
     }

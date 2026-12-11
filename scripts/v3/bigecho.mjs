@@ -41,10 +41,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as B from '../web/bigecho.js';
 import {
-  CUSTOMERS, addDays, categoryOf, clockToMinutes, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, labelToDays, minutesToClock,
+  CAUTION_IDS, CUSTOMERS, addCautionPeriods, addDays, categoryOf, cautionHasEtc, cautionWindows, cautionWordsOf, clockToMinutes, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, labelToDays, minutesToClock,
   parseLastEntry, parseWindow, periodsFromDays, pickRows, presentCustomers, pricesArray, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
-import { buildCommonRows, loadPolicies, nationalHolidays } from './common.mjs';
+import { buildCommonRows, loadCautions, loadPolicies, nationalHolidays } from './common.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -203,6 +203,12 @@ export function collectAnnouncements(shop, refDay) {
   const sections = shop.sections ?? [];
   const items = [];
   const undatable = [];
+  // 注意する幅（collectCautions）が見るもの: 日付のある文脈で読んだ期間。
+  //   intervals: 文自身の日付の期間・同じ段落のほかの文の日付で期間にされた告知の期間（"段落の番号\n文" → [[from, to]]）
+  //   datedSections: 期間として読める日付つきの表（始まりも終わりもある期間か、日の並びが読めた表の番号 → その期間）
+  const intervals = new Map();
+  const datedSections = new Map();
+  const noteInterval = (map, key, iv) => map.set(key, [...(map.get(key) ?? []), iv]);
   const seen = new Set();
   const add = (from, to, sentence, tense, kind) => {
     const key = `${from}|${to}|${sentence}`;
@@ -217,7 +223,7 @@ export function collectAnnouncements(shop, refDay) {
       return false;
     }
     add(iv[0], iv[1], sentence, tense, item.kind);
-    return true;
+    return iv;
   };
   const paragraphs = [notice, ...priceNotes, ...sections.map(B.sectionParagraph)].map(joinDateLines);
   const posted = 1 + priceNotes.length;
@@ -230,23 +236,32 @@ export function collectAnnouncements(shop, refDay) {
         // 「12/1(火)から1/3(日)まで冬季料金とさせて頂きます」のように、日付のある文で特別な時期の料金だと言い切ったもの
         // （isSeasonPrice）も期間にする。v2 の isDatedChange は「変更」などの語が無いと拾わず、be-0631・be-0786 は
         // 冬季料金の期間に通常の金額が出ていた（v2 は告知で店ごと外すので困らない）
-        if (B.isDatedChange(sentence) || B.isSeasonPrice(sentence)) for (const item of own) push(item, sentence, tenseOf(sentence));
+        if (B.isDatedChange(sentence) || B.isSeasonPrice(sentence)) {
+          for (const item of own) {
+            const iv = push(item, sentence, tenseOf(sentence));
+            if (iv) noteInterval(intervals, `${index}\n${sentence}`, iv);
+          }
+        }
         continue;
       }
       if (!B.isPriceChange(sentence)) continue;
       // 日付が同じ文にない告知は、同じ段落のほかの文の日付で読む（v2 と同じ）
       around ??= sentences.flatMap((other) => B.periodItems(other, B.isPriceChange(other)).map((item) => ({ item, other })));
       let strong = 0;
+      const strongRanges = [];
       for (const { item, other } of around) {
         // 料金の告知でない文の 1 日だけの日付（near）も、すべて期間にする。v2 は今日から 21 日先までに効くものだけ見るが、
         // v3 は取った日で選ぶと取り直すたびに期間が増減する（IFAIL2-01）。多めに "?" にするのは安全側
         if (!item.near) strong += 1;
-        push(item, sentence, tenseOf(other));
+        const iv = push(item, sentence, tenseOf(other));
+        if (iv && !item.near) strongRanges.push(iv);
       }
+      // 告知の欄だけ（表の注記は、同じ段落の見出しの日付で期間にされた文でも、今までどおり注意する文のまま）
+      if (strong && index < posted) intervals.set(`${index}\n${sentence}`, strongRanges);
       if (index < posted && B.isSeasonPrice(sentence) && !strong) undatable.push(sentence);
     }
   }
-  for (const section of sections) {
+  for (const [sectionIndex, section] of sections.entries()) {
     // v2 の tablePeriods と同じ条件（料金表の語があり、人数・学生などの条件の表でない）で、日だけの続きも読む
     const label = B.norm(`${section.heading} ${section.time} ${section.title}`);
     // 日付つきの 30 分表は、見出しや題に「学割」「名様」「限定」などがあっても、その日付を期間にする（BE-01）。
@@ -256,7 +271,13 @@ export function collectAnnouncements(shop, refDay) {
     const sentence = B.labelsOf(section).join(' ').trim();
     let found = 0;
     for (const text of B.labelsOf(section)) {
-      for (const item of B.periodItems(expandDayLists(text), true)) if (push(item, sentence, null)) found += 1;
+      for (const item of B.periodItems(expandDayLists(text), true)) {
+        const iv = push(item, sentence, null);
+        if (!iv) continue;
+        found += 1;
+        // 始まりと終わりのある期間か、日が決まった日。月だけ（「2025年4月改定」）・始まりだけ・終わりだけは、表の期間として読まない
+        if (Number.isFinite(iv[0]) && Number.isFinite(iv[1]) && (item.kind === 'range' || (item.kind === 'single' && item.a.d !== null))) noteInterval(datedSections, sectionIndex, iv);
+      }
     }
     if (!datedSlot) continue;
     // 日付つきの表の読み方（dateLists）でも多めに読む（空白のあとの日だけの続き・離れて戻る日も読む。年は読んだ日に一番近い回）。
@@ -265,7 +286,10 @@ export function collectAnnouncements(shop, refDay) {
       for (const list of dateLists(text, { lenient: true }).lists) {
         const days = datesOfLists([list], refDay, { lenient: true });
         if (!days) continue;
-        for (const [from, to] of dayRuns(days)) add(from, to, sentence, null, 'range');
+        for (const [from, to] of dayRuns(days)) {
+          add(from, to, sentence, null, 'range');
+          noteInterval(datedSections, sectionIndex, [from, to]);
+        }
         found += 1;
       }
     }
@@ -282,7 +306,156 @@ export function collectAnnouncements(shop, refDay) {
     const label = B.norm(`${section.heading} ${section.time} ${section.title}`);
     if (B.SEASON_LABEL.test(label) && !B.MAYBE.test(label) && undated(B.sectionParagraph(section))) undatable.push(label);
   }
-  return { items, undatable: [...new Set(undatable)] };
+  return { items, undatable: [...new Set(undatable)], intervals, datedSections };
+}
+
+// ---- 日付の無い「GW・お盆などは料金が違う」の注記（U-04。POLICIES.md 4.1） ----
+// 公式に日付が無いので、金額を推測せず、policies.json の cautions の幅を広めに取って不明（"?" の期間）にする（lib の addCautionPeriods）。
+// 判定の単位は文。文を節（「、」「。」「…ますが」）に切り、否定・特別な部屋だけ・商品（ドリンク・メニューなど）の料金の節は、その節だけ取り除いて、残りで判定し直す
+// （同じ文の別の節にある料金の差まで捨てない）。
+//   - 表の注記（sections[].note）: 時期の語＋料金の差（厳密）、時期の語＋特別料金の言い切り（A-01）、料金の語があって言い方が決められない文（安全側）
+//   - 表の見出し・時間帯・題・列見出し: 厳密だけ（表名の「年末年始料金」などは当てない）
+//   - 告知の欄（notice・price_notes）: 断り書き（MAYBE）で厳密に当たる文。言い切りは、今までの isSeasonPrice の止めに加え、日付が無く厳密に当たる文も店ごと period_undatable
+//   - 日付のある文脈（その文自身の日付・同じ段落のほかの文の日付で期間にされた告知・期間として読める日付つきの表の注記の言い切り）では、
+//     その日付の期間が重なる幅の id だけを外し、残りの id は足す（「12/29~1/3は特別料金。お盆・GWなどの特別期間は…」は fuyu だけ外れる）。期間が取れなければ何も外さない
+const CAUTION_PRICE = /料金|価格|室料|金額/;
+// 料金の差を言う語。否定の形（変わりません・変更はございません）は数えない
+const CAUTION_DIFF = /異な(?!り(?:は)?(?:ありません|ございません|ません))|変更(?!(?:は)?(?:ありません|ございません|ません|ない))|変わ(?!り(?:は)?(?:ありません|ございません|ません)|らな)|変動(?!(?:は)?(?:ありません|ございません|ません|ない))|UP|アップ|加算|増|高く?な|高い|上が|値上|割増|別料金/i;
+// 「特別料金になります」「特別料金変更の可能性」「50円UP」「+100円」「100円増し」「休日料金となります」の形
+const CAUTION_FORM = /特別(?:料金|価格)(?:に|と)(?:なり|なる)|特別(?:料金|価格)の?(?:変更|変わ|異な|変動|UP|アップ)|\d+円(?:UP|アップ|増し)|[+＋]\d+円|プラス\d+円|(?:休日|土日祝?|祝日|週末)料金(?:に|と)な/i;
+// 料金の差でない文（クーポン・割引・プランの中止や休止・受付の終了・組数や時間の制限・収容・営業時間）。言い方が決められない文（安全側）の除外
+const CAUTION_NOT_PRICE_CORE = /クーポン|割引|中止|休止|受付|終了|組数|\d組|組まで|収容|定員|営業時間|時間制限|時間短縮/;
+const CAUTION_NOT_PRICE = new RegExp(`${CAUTION_NOT_PRICE_CORE.source}|利用(?:でき|いただけ|頂け)ません|ご利用(?:でき|いただけ|頂け)`);
+// 特別料金の言い切り（「お盆は特別料金です」「特別料金にてご案内」「特別料金適用」）の「特別料金」。
+// 「学生／学割／会員／シニア」が前に付く特別料金（会員の価格）は数えない。「特別料金期間」の形は、プランの可否の文（CAUTION_PLAN_OFF）でなければ数える
+const CAUTION_SPECIAL = /(?<!学生|学割|会員様?|シニア)特別(?:料金|価格)(期間)?/g;
+// 「◯◯は特別料金期間となり、フリータイムは対象外となります」のように、特別料金期間を述語で言い切る形（同じ文にプランの可否があっても料金の差の文）
+const CAUTION_SPECIAL_PRED = /特別(?:料金|価格)期間(?:(?:と|に)な|です|でございます|のため|の為|につき)/;
+const CAUTION_SPECIAL_BARE = /(?<!学生|学割|会員様?|シニア)特別(?:料金|価格)(?!期間)/;
+// プランの可否の言い方（実施していない・利用できない・早まる）。「特別料金期間中は…」の形だけのときは、料金の差の文ではない
+const CAUTION_PLAN_OFF = /実施して(?:い|お)ない|実施しておりません|実施いたしません|実施しません|利用(?:いただけ|頂け|でき)(?:ない|ません)|早まる|対象外とな|からの実施/;
+// 否定の節（「お盆期間中も通常料金です」「年末年始も料金は変わりません」「特別期間中も料金は同じです」「GW・お盆も同額です」）。通常の料金のままだと言い切る形だけ。
+// 「通常通り営業いたしますが、料金は異なります」「土日祝料金と同額です」（＝平日の表と違う）「通常料金ではありません」は否定ではない。
+// その節に料金の差の語（特別料金・異なる・UP・加算・割増…）があれば、否定として扱わない
+const CAUTION_NEGATION = /[もは]通常(?:料金|価格|室料)(?:です|となります|のまま|にてご案内|でご案内|での営業|で営業)|通常(?:通り|どおり)の(?:料金|価格|室料)|通常(?:料金|価格)?と(?:同じ|同額)|(?:料金|価格|金額|室料)(?:は|も|に|が)?(?:変わり|かわり|変動|変更)(?:は)?(?:ありません|ございません|ません)|(?:料金|価格|金額|室料)(?:は|も|が)?変わらな|も(?:料金|価格|金額|室料)?は?(?:同じ|同額)/;
+// 特別な部屋（コラボルームなど）が主語の節は、時期の注意ではない（載せている表はふつうの部屋の料金）。「◯◯ルームのみ、」で終わる節は文末まで部屋の話。
+// 「…ルームの料金を含め」「全室」「◯◯ルームも」「◯◯ルームは除き」は部屋だけの話ではない
+const CAUTION_ROOM_SUBJECT = /(?:コラボ|コンセプト|パーティー?|VIP|キッズ|ダーツ|プレミアム)ルーム(?:のみ|だけ|は|ご?利用時は)/i;
+const CAUTION_ROOM_WIDE = /含め|全室|全ルーム|ルームも|各ルーム|すべてのルーム|除き|除く|以外/;
+// 料金の主語が商品（ドリンク・フード・メニュー…）の料金は、部屋の料金の表と関係が無い（その語のまとまりだけ取り除く。節ごと捨てると同じ節の「ルーム料金」も落ちる）
+// 部屋と商品が料金の語を分け合う並び（「ルーム・ドリンク料金」「お部屋・ドリンクの料金」）は、商品の語だけを消して料金の語を残す
+const CAUTION_ROOM_AND_PRODUCT = /(ルーム|部屋|室|カラオケ)(?:・|･|及び|および|と|や)(?:ドリンク|フード|メニュー|料理|商品|ソフトクリーム|飲み放題|食べ放題)(?:の)?(料金|価格|値段)/g;
+const CAUTION_PRODUCT = /(?:ドリンク|フード|メニュー|料理|商品|ソフトクリーム|飲み放題|食べ放題)(?:の)?(?:料金|価格|値段)/g;
+
+const splitClauses = (text) => text.split(/[、,，。]|(?<=です|ます|ません)が/).filter(Boolean);
+
+// 文が「注意する文」か。返す値: null か { ids, undatable, strict }。
+//   strict: 時期の語＋料金の差（厳密）がそろう。undatable（幅を決められない語がある。店ごと不明にする）は strict のときだけ
+//   inNote: 表の注記の文（A-01 と、言い方が決められない文の安全側を足す）
+//   ownDate: その文自身に日付がある（名前の無い言い方「特別料金期間」は日付の期間そのものを指すので、時期の語に数えない）
+export function cautionOf(sentence, { inNote = false, ownDate = false } = {}) {
+  const s = String(sentence ?? '').normalize('NFKC').replace(/\s+/g, '');
+  const wordsOf = (text) => cautionWordsOf(text, { nameless: !ownDate });
+  if (!wordsOf(s).found) return null;
+  const kept = [];
+  const negated = [];
+  let roomToEnd = false;
+  for (const raw of splitClauses(s)) {
+    if (roomToEnd) continue;
+    if (CAUTION_NEGATION.test(raw) && !CAUTION_DIFF.test(raw) && !CAUTION_SPECIAL_BARE.test(raw) && !CAUTION_FORM.test(raw)) {
+      negated.push(raw);
+      continue;
+    }
+    const room = raw.match(CAUTION_ROOM_SUBJECT);
+    if (room && !CAUTION_ROOM_WIDE.test(raw)) {
+      // 文末まで部屋の話にするのは、部屋の語の直後が「のみ・だけ」で、節がそれで終わるときだけ（「VIPルームは会員様のみ、…」は最初の節だけ）
+      if (/(?:のみ|だけ)$/.test(room[0]) && /(?:のみ|だけ)$/.test(raw)) roomToEnd = true;
+      continue;
+    }
+    // 商品の料金（飲み放題料金など）は、その語だけ取り除く
+    const clause = raw.replace(CAUTION_ROOM_AND_PRODUCT, '$1$2').replace(CAUTION_PRODUCT, '');
+    if (clause) kept.push(clause);
+  }
+  const rest = kept.join('、');
+  const words = wordsOf(rest);
+  if (!words.found) return null;
+  // 「特別料金」「特別料金期間」の中の「料金」は、料金の語に数えない。料金の語があるかは、否定の節も含めて見る
+  // （「GWは通常料金ですが、年末年始は異なります」の「料金」は否定の節にある）。時期の語と差の語は、取り除いた残りで見る
+  const bare = rest.replace(/特別(?:料金|価格)(?:期間)?/g, '');
+  const bareAll = [...kept, ...negated].join('、').replace(/特別(?:料金|価格)(?:期間)?/g, '');
+  const strict = (CAUTION_PRICE.test(bareAll) && CAUTION_DIFF.test(bare)) || CAUTION_FORM.test(rest);
+  // 時期の語は【】の中にあってもよい（「【年末年始】特別料金にて営業いたします」）。「特別料金」が【】の中にしか無い題
+  // （「【夏季特別料金のおしらせ】平素より…」）は言い切りの文ではない（日付はその下の文にある）
+  const specials = inNote && words.ids.length > 0 ? [...rest.replace(/【[^】]*】/g, '').matchAll(CAUTION_SPECIAL)] : [];
+  const special = specials.some((m) => !m[1]) || (specials.length > 0 && CAUTION_SPECIAL_PRED.test(rest))
+    || (specials.length > 0 && !CAUTION_PLAN_OFF.test(rest) && !CAUTION_NOT_PRICE_CORE.test(rest));
+  const unsure = inNote && /料金|価格|円/.test(bareAll) && !CAUTION_NOT_PRICE.test(rest);
+  if (!strict && !special && !unsure) return null;
+  const undatable = strict && words.undatable;
+  // 否定の節で名前の出た時期（「GWは通常料金ですが、お盆は特別料金です」の GW）も、通常の表を出す側に倒さない
+  const ids = CAUTION_IDS.filter((id) => words.ids.includes(id) || negated.some((clause) => wordsOf(clause).ids.includes(id)));
+  if (!ids.length && !undatable) return null;
+  return { ids, undatable, strict };
+}
+
+// 文の先頭の記号（「・」「※」「◆」「★」など）と前後の空白を除く（同じ文を 2 つ並べない）
+const stripMarks = (text) => text.replace(/^[\s・･※◆◇◎○●■□▲△▼▽★☆＊*\-‐–—]+/, '').trim();
+
+// 1 店から注意する文を集める。announcements は collectAnnouncements の返す値（intervals: 日付のある文脈の期間 "段落の番号\n文" → [[from, to]]、
+// datedSections: 期間として読める日付つきの表の番号 → その期間）。options.cautions・readDate は、日付の期間が重なる幅の id を外すのに使う（無ければ外さない）。
+// 返す値: { ids: 幅の id（重複なし）, texts: 文（重複なし）, undatable: 幅を決められない文, definite: 告知の欄の日付の無い言い切り（店ごと period_undatable にする文） }
+export function collectCautions(shop, announcements = {}, { cautions = null, readDate = null } = {}) {
+  const priceNotes = shop.price_notes ?? [];
+  const sections = shop.sections ?? [];
+  const posted = 1 + priceNotes.length;
+  const intervals = announcements.intervals ?? new Map();
+  const datedSections = announcements.datedSections ?? new Map();
+  const windows = new Map((cautions ?? []).map((item) => [item.id, cautionWindows(item, readDate)]));
+  // 日付の期間が重なる幅の id を外す。期間が取れなかったときは何も外さない
+  const without = (ids, ranges) => (!ranges?.length ? ids
+    : ids.filter((id) => !windows.get(id)?.some(([lo, hi]) => ranges.some(([from, to]) => from <= hi && to >= lo))));
+  const paragraphs = [shop.notice ?? '', ...priceNotes, ...sections.map(B.sectionParagraph)];
+  const ids = new Set();
+  const texts = [];
+  const undatable = [];
+  const definite = [];
+  for (const [index, text] of paragraphs.entries()) {
+    const sentences = B.sentencesOf(joinDateLines(text)).map(expandDayLists);
+    const sectionIndex = index - posted;
+    const section = sectionIndex >= 0 ? sections[sectionIndex] : null;
+    const noteSentences = section ? new Set(B.sentencesOf(joinDateLines(section.note ?? '')).map(expandDayLists)) : null;
+    for (const sentence of sentences) {
+      const inNote = section ? noteSentences.has(sentence) : false;
+      const ranges = intervals.get(`${index}\n${sentence}`);
+      // 名前の無い言い方を「日付の期間そのもの」とみなすのは、その文の日付が期間として読めたときだけ（読めなかった日付では、通常の表を出す側に倒さない）
+      const found = cautionOf(sentence, { inNote, ownDate: B.dateTokens(sentence).length > 0 && (ranges?.length ?? 0) > 0 });
+      if (!found || (!section && !found.strict)) continue;
+      let foundIds = found.ids;
+      let dated = false;
+      // 「…年末年始などの特別期間は…」の断り書きは、書き方そのものが開いているので、近くの日付で時期を外さない（公式の日付つきの期間のある日は、そちらが勝つ）
+      const open = B.MAYBE.test(sentence) && cautionHasEtc(sentence);
+      if (B.dateTokens(sentence).length || ranges) {
+        // その文自身の日付・同じ段落のほかの文の日付で期間にされた告知
+        dated = true;
+        if (!open) foundIds = without(foundIds, ranges);
+      } else if (inNote && !B.MAYBE.test(sentence) && datedSections.has(sectionIndex)) {
+        // 期間として読める日付つきの表の注記の言い切りは、その表の期間の話（断り書きは、いつも載せているので足す）
+        dated = true;
+        if (!open) foundIds = without(foundIds, datedSections.get(sectionIndex));
+      }
+      if (!section && !dated && !B.MAYBE.test(sentence)) {
+        definite.push(sentence);
+        continue;
+      }
+      const stops = found.undatable && !dated;
+      if (!foundIds.length && !stops) continue;
+      if (stops) undatable.push(sentence);
+      for (const id of foundIds) ids.add(id);
+      const shown = (stripMarks(sentence) || sentence).slice(0, 300);
+      if (!texts.includes(shown)) texts.push(shown);
+    }
+  }
+  return { ids: [...ids], texts, undatable: [...new Set(undatable)], definite: [...new Set(definite)] };
 }
 
 // 期間の項目を整理する。
@@ -1168,14 +1341,16 @@ function scheduleOf(base, periods) {
 // 1 店を v3 の行にする。年と「期間の中で取った表か」は、店ページを取った日（checked_at。日本時間）で決める。today は取った日が無いときだけ使う。
 // detail に取った日を書かない（取った日だけが進んでも行を変えない。IFAIL2-01）
 // datedTables: 日付つきの 30 分表を読むか（既定は DATED_TABLES。false は 770a8c6 より前の動き: 日付つきの表を使わず、その日付は期間 "?"）
-export function convertShop(id, shop, { today, precedence, datedTables = DATED_TABLES }) {
+export function convertShop(id, shop, { today, precedence, datedTables = DATED_TABLES, cautions = loadCautions(), updatedAt = null }) {
   // 告知を読む欄（店舗からのお知らせ notice・料金欄の見出し price_notes）は取得が必ず書く（update_chain_prices.py）。
   // 欄が無い・null・型が違う店は、告知が無いと決められないので読まない（C7-07。空の文字列・空の配列だけが「告知なし」）
   const unread = [['notice', typeof shop?.notice === 'string'],
     ['price_notes', Array.isArray(shop?.price_notes) && shop.price_notes.every((text) => typeof text === 'string')]]
     .filter(([, ok]) => !ok).map(([key]) => key);
   if (unread.length) return unknownRow(id, 'not_collected', `fields-missing ${unread.join(',')}`);
-  const fetchDate = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : today;
+  // 読んだ日: 店の checked_at、無ければ元データの updated_at、どちらも無ければ today（変換した日。まねきねこの readDateOf と同じ順）
+  const fetchDate = Number.isInteger(shop.checked_at) && shop.checked_at > 0 ? jstDate(shop.checked_at)
+    : Number.isInteger(updatedAt) && updatedAt > 0 ? jstDate(updatedAt) : today;
   const refDay = dayNumber(fetchDate);
   let announcements;
   try {
@@ -1201,6 +1376,16 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   // 告知の日付が読めない店は、どの日が不明か言えない
   if (announcements.undatable.length) {
     return unknownRow(id, 'period_undatable', announcements.undatable[0], { ...hours, ...noticeField });
+  }
+  // 日付の無い「GW・お盆などは料金が違う」の注記。告知の欄の日付の無い言い切りも、どの日が不明か言えない
+  let cautionInfo;
+  try {
+    cautionInfo = collectCautions(shop, announcements, { cautions, readDate: fetchDate });
+  } catch (error) {
+    return unknownRow(id, 'conversion_error', `cautions:${error.message}`);
+  }
+  if (cautionInfo.definite.length) {
+    return unknownRow(id, 'period_undatable', cautionInfo.definite[0], { ...hours, ...noticeField });
   }
   const extra = { ...hours, ...noticeField };
   // 通常の表（期間の外の表）が無いとき・使えないときの行（日付つきの表も使えないとき）
@@ -1230,6 +1415,8 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   // 通常の表が無い店は、読んだ日の前日より後に日付つきの表の日が無ければ使えない（SPEC 5.8 のコート・ダジュールと同じ）
   if (dated && !baseUsable && ![...dated.days.keys()].some((day) => day >= refDay - 1)) dated = null;
   if (!baseUsable && !dated) return withoutBase();
+  // 表を出せる店で、幅を決められない時期の語（シルバーウィーク・イベントなど）で料金差を言うなら、店ごと不明（ほかの理由で不明の店の理由は変えない）
+  if (cautionInfo.undatable.length) return unknownRow(id, 'period_undatable', cautionInfo.undatable[0], extra);
   const build = (useDated) => {
     const list = [];
     let baseRegular = null;
@@ -1287,8 +1474,17 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
       if (error instanceof Unreadable) return unknownRow(id, error.reason, error.detail, extra);
       return unknownRow(id, 'conversion_error', error.message, extra);
     }
+    // 注意する文のある店だけ、注意する幅（読んだ日の年で決める）を不明の期間にして、文を notes に残す
+    if (cautionInfo.ids.length) {
+      const withCautions = (part) => ({ ...part, periods: addCautionPeriods(part.periods, part.base, cautionInfo.ids, cautions, fetchDate) });
+      built.schedule = Object.fromEntries(Object.entries(built.schedule).map(([key, part]) => [key, key === 'seasons' ? part : withCautions(part)]));
+    }
     const row = { id, status: 'priced', tables: built.tables, schedule: built.schedule, ...extra };
-    if ((useDated && dated.other) || (baseUsable && droppedFixed(shop))) row.notes = [UNREAD_PLAN_NOTE];
+    const notes = [
+      ...((useDated && dated.other) || (baseUsable && droppedFixed(shop)) ? [UNREAD_PLAN_NOTE] : []),
+      ...cautionInfo.texts,
+    ].slice(0, 32);
+    if (notes.length) row.notes = notes;
     const errors = validateRow(row, { name: 'bigecho', idType: 'str', precedence });
     // 行の検査に落ちた店は conversion_error（SPEC 5.9。公式の表が読めない unreadable とは分ける）
     if (errors.length) return unknownRow(id, 'conversion_error', `v3:${errors[0]}`, extra);
@@ -1306,11 +1502,11 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
 // ---- 全店 ----
 
 // precedence: 書き出しの検査に使う日の優先（commonPrecedence の値。省略は lib の既定）
-export function convertAll(source, { today, precedence, datedTables = DATED_TABLES }) {
+export function convertAll(source, { today, precedence, datedTables = DATED_TABLES, cautions = loadCautions() }) {
   const rows = [];
   for (const [id, shop] of Object.entries(source.shops)) {
     try {
-      rows.push(convertShop(id, shop, { today, precedence, datedTables }));
+      rows.push(convertShop(id, shop, { today, precedence, datedTables, cautions, updatedAt: source.updated_at ?? null }));
     } catch (error) {
       rows.push(unknownRow(id, 'conversion_error', error.message));
     }
@@ -1367,7 +1563,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const source = JSON.parse(readFileSync(sourcePath, 'utf8'));
   const policies = args.policies ? loadPolicies(args.policies) : loadPolicies();
   const precedence = commonPrecedence('bigecho', { today, policies });
-  const rows = convertAll(source, { today, precedence });
+  const rows = convertAll(source, { today, precedence, cautions: policies.cautions });
   const reasons = {};
   for (const row of rows) {
     const key = row.status === 'priced' ? 'priced' : `${row.reason}`;

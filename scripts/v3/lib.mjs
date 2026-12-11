@@ -451,6 +451,139 @@ export function mergePeriods(periods) {
   return out;
 }
 
+// ---- 注意する幅（POLICIES.md 4 章。日付の無い「GW・お盆などは料金が違う」の注記。U-04） ----
+// 公式に日付が無いので、金額を推測せず、幅を広めに取った「注意する幅」を不明（"?" の期間）にする。幅は policies.json の cautions。
+// 文の語 → 幅の id の対応はここに 1 つだけ置き、チェーンで共有する（NFKC にしてから照合する）
+export const CAUTION_IDS = Object.freeze(['haru', 'gw', 'natsu', 'obon', 'fuyu']);
+const CAUTION_NAMED = Object.freeze([
+  ['haru', /春季|春期|春休み/],
+  ['gw', /ゴールデンウ[ィイ]ーク|GW|大型連休/i],
+  ['natsu', /夏季|夏期|夏休み/],
+  ['obon', /お盆|盆休み|旧盆/],
+  ['fuyu', /冬季|冬期|冬休み|年末年始|年末|年始|正月|大晦日|元旦|元日|三が日|三ケ日|三ヶ日|クリスマス/],
+]);
+// 名前の無い言い方: 何の時期か公式に決まらないので、分かっている大きな休みの時期を全部不明にする
+// （「繁忙」の付く言い方は全般。「繁忙時間帯」は 1 日の中の時間帯の話なので除く。季節・シーズンは時期を指す形だけで、「季節限定」「シーズンメニュー」「オフシーズン」は当てない）
+const CAUTION_NAMELESS = /特別料金期間|特別期間|特別営業期間|特別日|特定期間|特定日|繁忙(?!時間帯)|季節(?:により|によって|ごとに)|(?:ハイ|サマー|ウィンター|ピーク|トップ)シーズン|シーズン(?:により|によって|中|料金)|ピーク(?:時|期)|長期(?:休暇|休み|お休み)/;
+// 「…年末年始など」「…お盆期間等」: 並びが「など」「等」で終わるときも、5 つ全部
+const CAUTION_ETC = new RegExp(`(?:${CAUTION_NAMED.map(([, re]) => re.source).join('|')})(?:期間|時期|料金)?(?:など|等)`, 'i');
+// 幅を決められない時期の語（シルバーウィーク・連休・祭・イベントなど）。料金差を言う文にあれば店ごと不明。
+// イベントと祭は、時期を指す形（「イベント実施中」「イベント日」「イベントにより」「◯◯祭期間」）だけ（「イベント利用の料金」「学園祭の打ち上げプラン」は時期でない）
+const CAUTION_UNDATABLE = /シルバーウ[ィイ]ーク|連休|イベント(?:実施|開催)?(?:中|日|期間|状況|時)|イベントにより|祭り?(?:期間|開催|当日|の日)|ハロウィ|バレンタイン/;
+// 「GW連休」「年末年始などの連休」は、その名前の語（幅）に寄せる。「連休中日」は曜日の区分の言い方で、時期ではない
+const CAUTION_NAMED_RENKYU = new RegExp(`(?:${CAUTION_NAMED.map(([, re]) => re.source).join('|')})(?:など|等)?の?連休`, 'gi');
+
+// 名前の語が直前に付いた名前の無い言い方（「冬季特別料金期間」「年末年始特別期間」「夏季の特別期間」）は、その名前の時期だけを指す（5 つに広げない）
+const CAUTION_NAMED_NAMELESS = new RegExp(`((?:${CAUTION_NAMED.map(([, re]) => re.source).join('|')}))の?(?:特別料金期間|特別営業期間|特別期間|特定期間)`, 'gi');
+// 「…年末年始など」「…お盆期間等」の形（名前の並びが「など」「等」で終わる）か
+export function cautionHasEtc(text) {
+  return CAUTION_ETC.test(String(text ?? '').normalize('NFKC').replace(/\s+/g, ''));
+}
+
+// 文の中の時期の語から、当てる幅の id（CAUTION_IDS の順）を決める。
+// {ids, undatable, found}: undatable は幅を決められない語がある、found は時期の語がある（名前のあるもの・無いもの・決められないもの）
+// options.nameless=false: 名前の無い言い方（特別期間・繁忙…）は数えない（その文自身に日付があるときは、名前の無い言い方は日付の期間そのものを指す）。「など・等」の並びは数える
+export function cautionWordsOf(text, { nameless = true } = {}) {
+  const t = String(text ?? '').normalize('NFKC').replace(/\s+/g, '').replace(/連休中日/g, '').replace(CAUTION_NAMED_RENKYU, (match) => match.replace(/連休$/, ''));
+  const named = new Set(CAUTION_NAMED.filter(([, re]) => re.test(t)).map(([id]) => id));
+  let rest = t;
+  for (const [, re] of CAUTION_NAMED) rest = rest.replace(new RegExp(re.source, 'gi'), '');
+  // 「冬季特別料金期間」は「冬季」だけ（名前の語が付いた特別期間は、名前の無い言い方に数えない）
+  const bareT = t.replace(CAUTION_NAMED_NAMELESS, '$1');
+  const nameless_ = nameless && CAUTION_NAMELESS.test(bareT);
+  const all = nameless_ || CAUTION_ETC.test(t);
+  const undatable = CAUTION_UNDATABLE.test(rest);
+  return {
+    ids: CAUTION_IDS.filter((id) => all || named.has(id)),
+    undatable,
+    found: named.size > 0 || nameless_ || undatable,
+  };
+}
+
+export const CAUTION_TAIL_LABEL = '注意する時期の先（取り直すまで不明）';
+
+// 注意する幅 1 つの、読んだ日の年 Y の Y−1・Y・Y+1 の各回（日の番号の [from, to] の配列。年をまたぐ幅は翌年まで。2/29 は、うるう年でない年の 2/28）
+function cautionRanges(caution, year) {
+  const at = (y, md) => {
+    const text = `${String(y).padStart(4, '0')}-${md}`;
+    return dayNumber(isDate(text) ? text : `${String(y).padStart(4, '0')}-02-28`);
+  };
+  const wraps = caution.from > caution.to;
+  return [year - 1, year, year + 1].map((y) => [at(y, caution.from), at(wraps ? y + 1 : y, caution.to)]);
+}
+export function cautionWindows(caution, readDate) {
+  const year = Number(String(readDate).slice(0, 4));
+  if (!Number.isInteger(year) || !isDate(readDate)) throw new RangeError(`読んだ日が日付ではありません: ${readDate}`);
+  return cautionRanges(caution, year);
+}
+
+// 期間（SPEC 5.8 の形）に、注意する幅を日付つきの不明の期間として足す。新しい配列を返す（足すものが無ければ同じ配列）。
+// ids: 当てる幅の id、cautions: policies.json の cautions、readDate: その店を公式で読んだ日（変換した日ではない。同じ元データなら同じ本体）。
+//   - base が "?" の part には足さない（期間の外がもともと不明）
+//   - 幅は、読んだ日の年を Y として、始まりの年が Y-1・Y・Y+1 のものを全部（年をまたぐ幅は翌年まで）。読んだ日で絞らない
+//   - 重なる・隣り合う幅は 1 つにまとめる（label は含む幅の label を policies の順に「・」でつなぎ「（公式に日付なし）」）
+//   - 尻尾: 当てた幅のうち始まりの年が Y+2 でいちばん早いものの初日（まとめた幅の最後の終わりの翌日より前なら、その翌日）から、終わりなしの不明（幅の無い年に通常の表を出さない）
+//   - いまある期間が勝つ: どの期間にも当たらない日だけを新しい期間にする
+export function addCautionPeriods(periods, base, ids, cautions, readDate) {
+  const chosen = (cautions ?? []).filter((caution) => (ids ?? []).includes(caution.id));
+  if (base === '?' || !chosen.length) return periods;
+  const year = Number(String(readDate).slice(0, 4));
+  if (!Number.isInteger(year) || !isDate(readDate)) throw new RangeError(`読んだ日が日付ではありません: ${readDate}`);
+  // 2/29 は、うるう年でない年の 2/28
+  const at = (y, md) => {
+    const text = `${String(y).padStart(4, '0')}-${md}`;
+    return dayNumber(isDate(text) ? text : `${String(y).padStart(4, '0')}-02-28`);
+  };
+  const ranges = [];
+  for (const caution of chosen) {
+    for (const [from, to] of cautionRanges(caution, year)) ranges.push({ from, to, ids: new Set([caution.id]) });
+  }
+  ranges.sort((a, b) => a.from - b.from);
+  const merged = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if (last && range.from <= last.to + 1) {
+      last.to = Math.max(last.to, range.to);
+      for (const id of range.ids) last.ids.add(id);
+    } else merged.push({ ...range, ids: new Set(range.ids) });
+  }
+  const targets = merged.map((range) => ({
+    from: range.from,
+    to: range.to,
+    label: `${cautions.filter((caution) => range.ids.has(caution.id)).map((caution) => caution.label).join('・')}（公式に日付なし）`,
+  }));
+  // 尻尾の始まりは、Y+2 のいちばん早い始まりと、まとめた幅の最後の終わりの翌日の遅いほう（幅と重ならない）
+  targets.push({ from: Math.max(Math.min(...chosen.map((caution) => at(year + 2, caution.from))), merged.at(-1).to + 1), to: Infinity, label: CAUTION_TAIL_LABEL });
+
+  const existing = periods.map((period) => ({
+    from: period.from === null ? -Infinity : dayNumber(period.from),
+    to: period.to === null ? Infinity : dayNumber(period.to),
+  }));
+  const added = [];
+  for (const target of targets) {
+    let cursor = target.from;
+    let covered = false;
+    for (const item of existing) {
+      if (item.to < cursor) continue;
+      if (item.from > target.to) break;
+      if (item.from > cursor) added.push({ from: cursor, to: item.from - 1, label: target.label });
+      cursor = item.to + 1;
+      if (cursor > target.to) { covered = true; break; }
+    }
+    if (!covered && cursor <= target.to && Number.isFinite(cursor)) added.push({ from: cursor, to: target.to, label: target.label });
+  }
+  if (!added.length) return periods;
+  const made = added.map((item) => ({
+    from: fromDayNumber(item.from),
+    to: Number.isFinite(item.to) ? fromDayNumber(item.to) : null,
+    table: '?',
+    label: item.label,
+    reason: 'period_unknown',
+  }));
+  const key = (period) => (period.from === null ? -Infinity : dayNumber(period.from));
+  return [...periods.map((period) => ({ ...period })), ...made].sort((a, b) => key(a) - key(b));
+}
+
 // ---- JSON Schema（このリポジトリの schema/v3 で使う語だけを読む小さな検査） ----
 
 const schemaCache = new Map();

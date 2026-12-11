@@ -1398,3 +1398,643 @@ test('実データ: 取得が dated_since を付ける表（update_chain_prices.
   }
   assert.ok(dated >= 40, `日付つきの表 ${dated}`);
 });
+
+// ---- 日付の無い「GW・お盆などは料金が違う」の注記（U-04。注意する幅を不明の期間にする） ----
+// 文の全文は tests/fixtures/v3/bigecho/shops.json にあるものだけを使う（新しく公式の文を増やさない）
+
+const CAUTIONS = ['haru', 'gw', 'natsu', 'obon', 'fuyu'];
+const SUFFIX = '（公式に日付なし）';
+const caution = (id) => ({
+  haru: ['春季・春休み', '03-15', '04-10'], gw: ['ゴールデンウィーク', '04-25', '05-10'], natsu: ['夏季・夏休み', '07-15', '08-31'],
+  obon: ['お盆', '08-05', '08-20'], fuyu: ['冬季・年末年始', '11-20', '01-12'],
+}[id]);
+const fixtureCautions = CAUTIONS.map((id) => ({ id, label: caution(id)[0], from: caution(id)[1], to: caution(id)[2], basis: 'x' }));
+const withNote = (base, note, fetched = '2026-11-30', extra = {}) => {
+  const shop = withNotice('', fetched, base, extra);
+  shop.sections[0].note = note;
+  return shop;
+};
+const cautionLabelled = (part) => part.periods.filter((p) => p.label.endsWith(SUFFIX) || p.label === '注意する時期の先（取り直すまで不明）');
+const WITH_SENTENCE = ['be-0411', 'be-0514', 'be-0554', 'be-0798', 'be-1155'];
+// 注意する文を集める（collectCautions は、告知の読み方 collectAnnouncements の結果を受け取る）
+const cautionsOf = (shop) => V.collectCautions(shop, V.collectAnnouncements(shop, L.dayNumber(L.jstDate(shop.checked_at ?? noonOf(TODAY)))),
+  { cautions: fixtureCautions, readDate: L.jstDate(shop.checked_at ?? noonOf(TODAY)) });
+
+test('注意する幅: 日付なしの注記のある店（見本の金額の出る 5 店）は、春・GW・夏盆・冬の幅が不明、ふだんの日は今までの表', () => {
+  for (const id of WITH_SENTENCE) {
+    const r = row(id);
+    assert.equal(r.status, 'priced', id);
+    for (const part of ['regular', 'solo'].filter((key) => r.schedule[key])) {
+      const schedule = r.schedule[part];
+      for (const date of ['2027-03-20', '2027-05-03', '2027-08-13', '2027-12-25', '2028-01-05', '2026-12-25']) {
+        assert.deepEqual(V.tableFor(schedule, date), { table: null, reason: 'period_unknown' }, `${id} ${part} ${date}`);
+      }
+      for (const date of ['2027-02-10', '2027-06-10', '2027-10-10']) {
+        assert.deepEqual(V.tableFor(schedule, date), { table: schedule.base, reason: null }, `${id} ${part} ${date}`);
+      }
+      // 尻尾: 注意する幅の無い年（2028 年の春以降）に通常の表を出さない
+      assert.deepEqual(V.tableFor(schedule, '2029-02-10'), { table: null, reason: 'period_unknown' }, `${id} ${part}`);
+    }
+  }
+});
+
+test('注意する幅: 文は店の notes に 1 回だけ残る（表ごとに同じ文があっても）。表・告知は今までと同じ', () => {
+  const r = row('be-0514');
+  const same = r.notes.filter((text) => text.includes('特別期間は料金が異なる場合がございます'));
+  assert.equal(same.length, 1);
+  assert.equal(same[0], '春季・ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます');
+  assert.ok(row('be-0411').notes.includes('お盆・特別期間は特別料金になります'));
+  const plain = convert(withNote('be-0117', ''), TODAY);
+  const noted = convert(withNote('be-0117', '春季・ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます'), TODAY);
+  assert.equal(plain.status, 'priced');
+  assert.deepEqual(noted.tables, plain.tables);
+  assert.equal(plain.notes, undefined);
+  assert.deepEqual(noted.notes, ['春季・ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます']);
+});
+
+test('注意する幅: 言い切り「お盆・特別期間は特別料金になります」「…50円ＵＰ…」の形も同じ（5 つ全部）', () => {
+  for (const sentence of ['お盆・特別期間は特別料金になります。', 'お盆・特別期間は50円ＵＰとさせていただきます。']) {
+    const plain = convert(withNote('be-0117', ''), TODAY);
+    const r = convert(withNote('be-0117', `※お一人様の料金は会員様料金となります。 ${sentence} ご理解の程、よろしくお願いいたします。`), TODAY);
+    assert.equal(r.status, 'priced', sentence);
+    assert.deepEqual(r.tables, plain.tables);
+    assert.equal(cautionLabelled(r.schedule.regular).length, 13, sentence);
+    assert.deepEqual(V.tableFor(r.schedule.regular, '2027-08-13'), { table: null, reason: 'period_unknown' });
+    assert.deepEqual(V.tableFor(r.schedule.regular, '2027-06-10'), { table: r.schedule.regular.base, reason: null });
+    assert.ok(r.notes.includes(sentence.replace('。', '').replace('ＵＰ', 'UP')), sentence);
+  }
+});
+
+test('注意する幅: 語に対応する幅だけ（「ゴールデンウィークは料金が異なる場合がございます」なら GW の幅だけ。「など」で終わらない）', () => {
+  const r = convert(withNote('be-0117', 'ゴールデンウィークは料金が異なる場合がございます'), TODAY);
+  assert.equal(r.status, 'priced');
+  assert.deepEqual(r.schedule.regular.periods.filter((p) => p.label.endsWith(SUFFIX)).map((p) => [p.from, p.to, p.label]), [
+    ['2025-04-25', '2025-05-10', `ゴールデンウィーク${SUFFIX}`],
+    ['2026-04-25', '2026-05-10', `ゴールデンウィーク${SUFFIX}`],
+    ['2027-04-25', '2027-05-10', `ゴールデンウィーク${SUFFIX}`],
+  ]);
+  assert.deepEqual(V.tableFor(r.schedule.regular, '2027-08-13'), { table: r.schedule.regular.base, reason: null });
+  // 尻尾は GW の Y+2（2028 年）の初日から
+  assert.deepEqual(r.schedule.regular.periods.at(-1), { from: '2028-04-25', to: null, table: '?', label: '注意する時期の先（取り直すまで不明）', reason: 'period_unknown' });
+});
+
+test('注意する幅: 料金でない文（パックの中止・クーポン・受付終了・組数）だけの店は変わらない', () => {
+  const plain = convert(withNote('be-0117', ''), TODAY);
+  for (const note of [
+    'ゴールデンウィークや年末年始などの繁忙時期には予告なく中止する場合がございます',
+    '特別料金期間中は、各種割引やクーポンがご利用頂けない場合がございます',
+    '特別料金の為クーポンの利用はできません',
+    '繁忙時期は受付組数の制限をさせていただく場合もございます',
+    '春季・ゴールデンウィーク・お盆・年末年始等の特別期間は実施しない場合がございます',
+    '特別料金期間中はフリータイム終了時間が早まる場合がございますのでご了承ください',
+    '※特別料金の価格となります。',
+  ]) {
+    assert.deepEqual(convert(withNote('be-0117', note), TODAY), plain, note);
+  }
+});
+
+test('注意する幅: 日付つきの告知の期間と幅が重なる店は、公式の期間がそのまま残る（幅は公式の期間の外だけ）', () => {
+  const shop = withNote('be-0117', '春季・ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます', '2026-11-10');
+  shop.notice = '2026年11月27日（金）～2027年1月3日（日）は冬季特別料金でのご案内となります';
+  const r = convert(shop, TODAY);
+  assert.equal(r.status, 'priced');
+  const periods = r.schedule.regular.periods;
+  const official = periods.find((p) => p.from === '2026-11-27');
+  assert.deepEqual([official.to, official.table], ['2027-01-03', '?']);
+  assert.ok(!official.label.endsWith(SUFFIX), '公式の期間の label は公式のまま');
+  // 冬の幅（11/20〜1/12）は、公式の期間の前後だけ
+  const winter = periods.filter((p) => p.label === `冬季・年末年始${SUFFIX}` && p.from >= '2026-11-01' && p.from <= '2027-01-31');
+  assert.deepEqual(winter.map((p) => [p.from, p.to]), [['2026-11-20', '2026-11-26'], ['2027-01-04', '2027-01-12']]);
+  for (let i = 1; i < periods.length; i += 1) assert.ok(periods[i - 1].to !== null && periods[i - 1].to < periods[i].from, `${i}: 重ならない・並び順`);
+  assert.deepEqual(V.tableFor(r.schedule.regular, '2026-12-25'), { table: null, reason: 'period_unknown' });
+});
+
+test('注意する幅: 幅を決められない時期の語（シルバーウィーク・イベント）で料金差を言う文は、表を出せる店を店ごと不明（period_undatable）', () => {
+  for (const note of ['シルバーウィークは料金が異なる場合がございます', '周辺施設イベント状況により料金が変更する場合がございます']) {
+    const r = convert(withNote('be-0117', note), TODAY);
+    assert.equal(r.status, 'unknown', note);
+    assert.equal(r.reason, 'period_undatable', note);
+    assert.equal(r.detail, note);
+  }
+  // 料金の差でない文は変えない
+  const plain = convert(withNote('be-0117', ''), TODAY);
+  assert.deepEqual(convert(withNote('be-0117', '周辺施設イベント日は23時からの実施となります'), TODAY), plain);
+  // 特別な部屋だけの料金差（コラボルーム）は、時期の注意ではない（店を止めない・期間も足さない）
+  assert.deepEqual(convert(withNote('be-0117', 'コラボイベント実施中の時、コラボルームは料金が異なります'), TODAY), plain);
+  assert.equal(V.cautionOf('コラボイベント実施中の時、コラボルームは料金が異なります', { inNote: true }), null);
+  // 部屋を限らない文は今までどおり
+  assert.deepEqual(V.cautionOf('近隣イベント実施中の時は料金が異なる場合があります', { inNote: true })?.undatable, true);
+  // ほかの理由で不明の店は、その理由のまま（be-0534 は 11-30 の写しで表が読めない）
+  assert.equal(row('be-0534').status, 'unknown');
+  assert.notEqual(row('be-0534').reason, 'period_undatable');
+});
+
+test('注意する幅: 告知（notice・price_notes）の言い切りは今までどおり店ごと不明。断り書きは注意する幅になる', () => {
+  const definite = withNote('be-0117', '');
+  definite.price_notes = ['ただいまの期間は年末年始料金を実施しております'];
+  assert.equal(convert(definite, TODAY).reason, 'period_undatable');
+  const hedge = withNote('be-0117', '');
+  hedge.price_notes = ['お盆・年末年始などの特別期間は料金が異なる場合がございます'];
+  const r = convert(hedge, TODAY);
+  assert.equal(r.status, 'priced');
+  assert.ok(V.tableFor(r.schedule.regular, '2027-08-13').table === null);
+  // 同じ段落のほかの文の日付で期間にされた断り書きでも、「など」で終わる並びは、日付の期間が重なる幅を外さない（5 つ全部）
+  const dated = withNote('be-0117', '');
+  dated.price_notes = ['12月29日～1月3日は特別料金でのご案内となります。お盆・年末年始などの特別期間は料金が異なる場合がございます'];
+  const dr = convert(dated, TODAY);
+  assert.equal(dr.status, 'priced');
+  assert.equal(V.tableFor(dr.schedule.regular, '2027-08-13').table, null);
+  // 「など」で終わる断り書きは、近くの日付でどの id も外さない（5 つ全部）
+  assert.deepEqual(V.collectCautions(dated, V.collectAnnouncements(dated, L.dayNumber(TODAY)), { cautions: fixtureCautions, readDate: TODAY }).ids, CAUTIONS);
+});
+
+test('注意する幅: 注意する文の無い店の行は変わらない。変わる店は、文を除いた同じ店と schedule の期間・notes だけが違う（見本の全店）', () => {
+  let withCautions = 0;
+  for (const [id, shop] of Object.entries(shops)) {
+    const found = cautionsOf(shop);
+    const r = row(id);
+    if (!found.ids.length && !found.undatable.length && !found.definite.length) {
+      for (const part of ['regular', 'solo']) if (r.schedule?.[part]) assert.equal(cautionLabelled(r.schedule[part]).length, 0, id);
+      if (r.notes) assert.deepEqual(r.notes, ['一部のプラン（読み取れなかったフリータイム・パックなど）は掲載していません'], id);
+      continue;
+    }
+    withCautions += 1;
+    if (r.status !== 'priced') continue;
+    const stripped = structuredClone(shop);
+    for (const section of stripped.sections) for (const text of found.texts) section.note = String(section.note ?? '').split(text).join('');
+    const base = V.convertShop(id, stripped, { today: TODAY });
+    const { notes: notes1, ...left } = r;
+    const { notes: notes2, ...right } = base;
+    for (const row2 of [left, right]) for (const part of Object.values(row2.schedule)) part.periods = part.periods.filter((p) => !p.label.endsWith(SUFFIX) && p.label !== '注意する時期の先（取り直すまで不明）');
+    assert.deepEqual(left, right, id);
+  }
+  assert.ok(withCautions >= 6, `${withCautions}`);
+});
+
+test('注意する幅: 同じ元データなら、変換した日（today）を変えても本体が同じ（読んだ日で年を決める）', () => {
+  for (const id of WITH_SENTENCE) {
+    const a = V.convertShop(id, shops[id], { today: '2026-11-30' });
+    const b = V.convertShop(id, shops[id], { today: '2027-09-01' });
+    assert.deepEqual(a, b, id);
+  }
+});
+
+test('注意する幅: 注意する文の判定（時期の語があって料金の差を言う。クーポン・中止・受付終了などは対象にしない）', () => {
+  const sure = (text, inNote = true) => V.cautionOf(text, { inNote });
+  assert.deepEqual(sure('春季・ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます').ids, CAUTIONS);
+  assert.deepEqual(sure('・特別料金期間中は料金が異なる場合がございます').ids, CAUTIONS);
+  assert.deepEqual(sure('繁忙期間(ゴールデンウィーク/お盆期間/年末年始)は料金変更になる場合がございます').ids, CAUTIONS);
+  assert.deepEqual(sure('年末など繁忙期は料金が変更される場合がございます').ids, CAUTIONS);
+  assert.deepEqual(sure('お盆は料金が変わります').ids, ['obon']);
+  assert.deepEqual(sure('年末年始・特別料金変更の可能性御座います').ids, ['fuyu']);
+  assert.equal(sure('特別料金期間中は実施していない場合がございます'), null);
+  assert.equal(sure('特別料金の為クーポンの利用はできません'), null);
+  assert.equal(sure('特別期間中は本プランをご利用いただけない場合がございます'), null);
+  assert.equal(sure('お盆は家族で是非ご利用下さい'), null);
+  assert.equal(sure('繁忙時は組数を制限させて頂きます'), null);
+  // 言い方が決められないが時期の語と料金の語がある文は、表の注記なら安全側で注意する文（告知の欄ではしない）
+  assert.deepEqual(sure('お盆の料金は店舗へお問い合わせください').ids, ['obon']);
+  assert.equal(sure('お盆の料金は店舗へお問い合わせください', false), null);
+  assert.equal(sure('お盆のクーポンは料金から差し引きできません'), null);
+  assert.deepEqual(sure('シルバーウィークは料金が異なります'), { ids: [], undatable: true, strict: true });
+});
+
+test('注意する幅: policies.json の cautions が見本の 5 つと同じ（cautions を渡さない既定は実ファイル）', () => {
+  const real = JSON.parse(readFileSync(join(ROOT, 'data', 'v3', 'policies.json'), 'utf8')).cautions;
+  assert.deepEqual(real.map(({ id, label, from, to }) => ({ id, label, from, to })), fixtureCautions.map(({ id, label, from, to }) => ({ id, label, from, to })));
+  const a = V.convertShop('be-0411', shops['be-0411'], { today: TODAY });
+  const b = V.convertShop('be-0411', shops['be-0411'], { today: TODAY, cautions: fixtureCautions });
+  assert.deepEqual(a, b);
+  // 幅を差し替えれば期間が変わる（変換は渡された cautions を使う）
+  const narrow = V.convertShop('be-0411', shops['be-0411'], { today: TODAY, cautions: fixtureCautions.map((item) => (item.id === 'obon' ? { ...item, from: '08-10', to: '08-12' } : item)) });
+  assert.deepEqual(V.tableFor(narrow.schedule.regular, '2027-08-06').reason, 'period_unknown'); // 夏の幅（natsu）に入る
+  assert.ok(narrow.schedule.regular.periods.some((p) => p.label.includes('お盆')));
+});
+
+// ---- 注意する文の判定の作り直し（U-04 レビューの指摘。単位は文） ----
+// 作った文を本物の convertShop に入れて、GW・お盆・年末年始の日に番号の表が出ない（か店ごと不明）ことを確かめる。
+// 文は、レビューが再現に使った作り文（公式の文の写しではない）
+const GW_DAY = '2027-05-03';
+const OBON_DAY = '2027-08-13';
+const FUYU_DAY = '2027-12-31';
+const NORMAL_DAY = '2027-10-10';
+const dayFor = { gw: GW_DAY, obon: OBON_DAY, fuyu: FUYU_DAY };
+// where: 文を置く場所（note＝表の注記、notice・price_notes＝告知の欄、heading・title＝表の見出し・題）。expected: 不明になる日（残りは今までの表）
+function convertWith(where, text) {
+  const shop = withNote('be-0117', '');
+  if (where === 'note') shop.sections[0].note = text;
+  else if (where === 'notice') shop.notice = text;
+  else if (where === 'price_notes') shop.price_notes = [text];
+  else if (where === 'title') shop.sections[0].title = text;
+  else if (where === 'heading') shop.sections[0].heading = text;
+  return convert(shop, TODAY);
+}
+function expectDark(where, text, ids) {
+  const r = convertWith(where, text);
+  assert.equal(r.status, 'priced', `${where}: ${text}: ${r.reason} ${r.detail ?? ''}`);
+  const plain = convert(withNote('be-0117', ''), TODAY);
+  for (const [id, day] of Object.entries(dayFor)) {
+    const got = V.tableFor(r.schedule.regular, day);
+    if (ids.includes(id)) assert.equal(got.table, null, `${text}: ${day} は不明`);
+    else assert.deepEqual(got, V.tableFor(plain.schedule.regular, day), `${text}: ${day} は今までの表`);
+  }
+  assert.deepEqual(V.tableFor(r.schedule.regular, NORMAL_DAY), V.tableFor(plain.schedule.regular, NORMAL_DAY), `${text}: ふだんの日`);
+  assert.deepEqual(r.tables, plain.tables);
+  return r;
+}
+function expectStops(where, text) {
+  const r = convertWith(where, text);
+  assert.equal(r.status, 'unknown', `${where}: ${text}`);
+  assert.equal(r.reason, 'period_undatable', `${where}: ${text}`);
+}
+function expectSame(where, text) {
+  assert.deepEqual(convertWith(where, text), convert(withNote('be-0117', ''), TODAY), `${where}: ${text}`);
+}
+const ALL = ['gw', 'obon', 'fuyu'];
+
+test('A-01: 表の注記の言い切り「◯◯は特別料金です／にて／での／を頂戴／適用／期間となります」も注意する文（プランの可否の文は対象外のまま）', () => {
+  expectDark('note', 'ゴールデンウィーク・お盆は特別料金です', ['gw', 'obon']);
+  expectDark('note', 'お盆期間は特別料金にてご案内いたします', ['obon']);
+  expectDark('note', '年末年始・お盆・GWは特別料金での営業となります', ALL);
+  expectDark('note', 'GW・お盆は特別料金を頂戴しております', ['gw', 'obon']);
+  expectDark('note', 'お盆・年末年始は特別料金適用', ['obon', 'fuyu']);
+  expectDark('note', 'お盆期間は特別料金期間となります', ALL);
+  for (const text of [
+    '特別料金期間中は実施していない場合がございます',
+    '特別期間中は本プランをご利用いただけない場合がございます',
+    '特別料金期間中はフリータイム終了時間が早まる場合がございます',
+    // 見出しの題（【】の中）だけに時期の語と特別料金がある文は、言い切りの文ではない（日付はその下の文にある）
+    '【夏季特別料金のおしらせ】平素より当店をご利用いただき、誠にありがとうございます',
+  ]) expectSame('note', text);
+});
+
+test('B-01: 時期の語（大晦日・元旦・三が日・盆休み・繁忙日・ハイシーズン・長期休暇）の料金差の文も注意する文', () => {
+  expectDark('note', '大晦日・元旦は料金が異なります', ['fuyu']);
+  expectDark('note', '三が日は料金が異なる場合がございます', ['fuyu']);
+  expectDark('note', '盆休み期間は料金が異なる場合がございます', ['obon']);
+  expectDark('note', '繁忙日は料金が異なる場合がございます', ALL);
+  expectDark('note', 'ハイシーズンは料金が異なる場合がございます', ALL);
+  expectDark('note', '長期休暇期間は料金が異なる場合がございます', ALL);
+  // 名前の無い言い方の追加（レビュー B）: 特定期間・シーズン・季節・ピーク・特別営業期間
+  for (const text of ['・特定期間中は料金が異なる場合がございます', 'サマーシーズンは料金が異なる場合がございます', '季節により料金が異なる場合がございます',
+    'ピーク時期は料金が変更となります', '特別営業期間は料金が異なります']) expectDark('note', text, ALL);
+  // 「繁忙時は組数を制限」のような料金でない文は、料金の差の条件で落ちる
+  expectSame('note', '繁忙時は組数を制限させて頂きます');
+  expectSame('note', '繁忙時間帯は混み合います');
+});
+
+test('B-02: 告知（notice・price_notes）の日付の無い言い切りで料金差を言う文は、店ごと period_undatable。題だけの文は今までどおり', () => {
+  expectStops('notice', 'お盆期間は50円UPとなります');
+  expectStops('notice', '春休み期間は料金が異なります');
+  expectStops('notice', 'GW期間中は室料が変更となります');
+  expectStops('price_notes', '春休み期間は料金が異なります');
+  expectStops('price_notes', 'お盆期間は50円UPとなります');
+  // 今までの止め（isSeasonPrice）はそのまま
+  expectStops('notice', 'お盆・年末年始は特別料金です');
+  expectStops('notice', '【夏季特別料金のおしらせ】');
+  expectStops('price_notes', '年末年始料金期間');
+  // 断り書きは、告知の欄でも注意する幅
+  expectDark('notice', 'お盆・年末年始などの特別期間は料金が異なる場合がございます', ALL);
+  // 料金の差でない告知の言い切りは変えない
+  expectSame('notice', '年末年始は営業時間が変更となります');
+});
+
+test('B-03: 同じ段落に関係の無い日付があっても、その文自身に日付が無ければ注意する文（告知の欄・表の見出し・注記）', () => {
+  const sentence = 'ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます';
+  expectDark('notice', `※2024年4月1日より税込表示に変更しました。${sentence}`, ALL);
+  expectDark('note', `春季・${sentence}。※学生証の有効期限が3月末のものは4/1以降使えません`, ALL);
+  const shop = withNote('be-0117', `春季・${sentence}`);
+  shop.sections[0].heading = '30分料金(2025年4月改定)';
+  const r = convert(shop, TODAY);
+  assert.equal(r.status, 'priced');
+  for (const day of Object.values(dayFor)) assert.equal(V.tableFor(r.schedule.regular, day).table, null, day);
+  // 日付のある文そのものは、今までの読み方に任せる（注意する文にしない）
+  assert.equal(V.cautionOf('2026年12月29日から1月3日はお盆・年末年始などの特別期間で料金が異なる場合がございます', { inNote: true }) !== null, true);
+  assert.deepEqual(cautionsOf({ notice: '', price_notes: [], checked_at: noonOf(TODAY), sections: [{ heading: '', time: '', title: '', header: [], note: '12/29~1/3は特別料金\n年末年始などの特別期間は料金が異なる場合がございます' }] }).ids, CAUTIONS);
+});
+
+test('B-03: 日付つきの表（始まりと終わりのある期間）の注記は、言い切りは見ない（その表の期間の話）。断り書きは足す。期間として読めない日付なら言い切りも足す', () => {
+  const section = (heading, note) => ({ heading, time: '', title: '', header: [], note });
+  const run = (sections) => cautionsOf({ notice: '', price_notes: [], checked_at: noonOf(TODAY), sections });
+  const sure = 'この表は年末年始料金です。年末年始・お盆などの特別期間は料金が異なる場合がございます';
+  const dated = run([section('30分料金(12/29~1/3)', sure)]);
+  assert.deepEqual(dated.texts, ['年末年始・お盆などの特別期間は料金が異なる場合がございます']);
+  const open = run([section('30分料金(2025年4月改定)', sure)]);
+  assert.deepEqual(open.texts, ['この表は年末年始料金です', '年末年始・お盆などの特別期間は料金が異なる場合がございます']);
+  const none = run([section('30分料金', sure)]);
+  assert.equal(none.texts.length, 2);
+  const definiteOnly = run([section('30分料金(12/29~1/3)', 'お盆・特別期間は特別料金になります')]);
+  // 日付の期間が重なる幅（fuyu）だけ外し、残りは足す（U-04 第 2 回）
+  assert.deepEqual(definiteOnly.ids, ['haru', 'gw', 'natsu', 'obon']);
+  const definiteUndated = run([section('30分料金', 'お盆・特別期間は特別料金になります')]);
+  assert.deepEqual(definiteUndated.ids, CAUTIONS);
+});
+
+test('C-01: 表の見出し・題・列見出しの断り書きも注意する文。表名（年末年始料金・月~木(年末)・お盆特別料金）は当てない', () => {
+  expectDark('title', '※GW・お盆期間は料金が異なる場合がございます', ['gw', 'obon']);
+  expectDark('heading', '※GW・お盆期間は料金が異なる場合がございます', ['gw', 'obon']);
+  const names = cautionsOf({ notice: '', price_notes: [], checked_at: noonOf(TODAY),
+    sections: [{ heading: '年末年始料金', time: '', title: '月~木(年末)', header: ['お盆特別料金'], note: '' }] });
+  assert.deepEqual(names.ids, []);
+});
+
+test('C-02: 部屋だけの料金差（「コラボルームは／のみ、／利用時は」）は対象外。部屋の料金を含む・全室の文は注意する文', () => {
+  expectDark('note', '年末年始・お盆・GWなどの特別期間は、パーティールームの料金を含め料金が異なる場合がございます', ALL);
+  expectDark('note', 'お盆期間は、全室料金が異なる場合がございます', ['obon']);
+  for (const text of ['コラボルームのみ、イベント期間は料金が異なります', 'コラボルーム利用時は料金が異なります',
+    'コラボイベント実施中の時、コラボルームは料金が異なります', 'お盆期間中、パーティールームだけ料金が異なります']) expectSame('note', text);
+});
+
+test('C-03: 「GW連休」「年末年始などの連休」はその名前の語。「土日祝・連休」だけは店ごと不明。「連休中日」は時期でない', () => {
+  expectDark('note', 'GWなどの連休は料金が異なる場合がございます', ALL);
+  expectDark('note', 'GW連休は料金が異なる場合がございます', ['gw']);
+  expectStops('note', '土日祝・連休は料金が異なる場合がございます');
+  expectSame('note', '連休中日は土日祝料金となります');
+  expectSame('note', '連休中日は休日料金です');
+});
+
+test('EXP-04: イベント・祭は時期を指す形だけ。店ごと不明にするのは時期の語＋料金の差がそろう文だけ', () => {
+  for (const text of ['貸切・イベント利用の料金は店舗へお問い合わせください', 'イベントでのご利用は料金が異なります', '学園祭の打ち上げプランは料金が異なります']) {
+    expectSame('note', text);
+  }
+  expectStops('note', 'イベント実施中の時は料金が異なる場合があります');
+  expectStops('note', 'イベントにより料金が変更する場合がございます');
+  expectStops('note', '夏祭り期間は料金が異なる場合がございます');
+  // 言い方が決められないだけの文は、幅を決められない語があっても店ごと不明にしない（名前のある語があればその幅だけ）
+  expectSame('note', '近隣イベント実施中の料金はお問い合わせください');
+  expectDark('note', 'お盆・連休の料金は店舗へお問い合わせください', ['obon']);
+  assert.deepEqual(V.cautionOf('お盆・連休の料金は店舗へお問い合わせください', { inNote: true }), { ids: ['obon'], undatable: false, strict: false });
+});
+
+test('EXP-06: 否定の文（通常料金・変わりません・同じ・同額）は対象にしない', () => {
+  for (const text of ['お盆期間中も通常料金です', '年末年始も料金は変わりません', '特別期間中も料金は同じです', 'GW・お盆も同額です']) expectSame('note', text);
+  // 否定に見えて料金の差を言う文は、注意する文のまま（通常の表を出す側に倒さない）
+  for (const [text, ids] of [
+    ['年末年始は通常通り営業いたしますが、料金は異なります', ['fuyu']],
+    ['GWは通常料金ですが、お盆は特別料金です', ['gw', 'obon']],
+    ['お盆期間は土日祝料金と同額です', ['obon']],
+    ['お盆は通常料金ではありません', ['obon']],
+    ['年末年始も土日祝料金と同じです', ['fuyu']],
+  ]) assert.deepEqual(V.cautionOf(text, { inNote: true })?.ids, ids, text);
+});
+
+test('EXP-05: 店に checked_at が無いときの読んだ日は、元データの updated_at。変換した日（today）を変えても本体が同じ', () => {
+  const shop = withNote('be-0117', '春季・ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます');
+  delete shop.checked_at;
+  const rowsAt = (today) => V.convertAll({ updated_at: noonOf('2026-11-30'), shops: { x: shop } }, { today })[0];
+  const a = rowsAt('2026-12-31');
+  const b = rowsAt('2027-01-01');
+  assert.equal(a.status, 'priced');
+  assert.deepEqual(a, b);
+  assert.equal(a.schedule.regular.periods[0].from, '2025-03-15');
+});
+
+test('C-04: notes は先頭の記号（・※◆★）と前後の空白を除いて重複を見る', () => {
+  const text = '春季・ゴールデンウィーク・お盆・年末年始などの特別期間は料金が異なる場合がございます';
+  const r = convert(withNote('be-0117', `・${text}\n※ ${text}\n${text}`), TODAY);
+  assert.deepEqual(r.notes, [text]);
+});
+
+test('D-02: 尻尾の始まりは、Y+2 のいちばん早い始まりと、まとめた幅の最後の終わりの翌日の遅いほう（幅と重ならない）', () => {
+  const cautions = [{ id: 'fuyu', label: '冬', from: '12-20', to: '03-20', basis: 'x' }, { id: 'haru', label: '春', from: '03-01', to: '03-10', basis: 'x' }];
+  const periods = L.addCautionPeriods([], 0, ['fuyu', 'haru'], cautions, '2026-11-30');
+  for (let i = 1; i < periods.length; i += 1) assert.ok(periods[i - 1].to !== null && periods[i - 1].to < periods[i].from, `${i}: 重ならない`);
+  assert.deepEqual(periods.at(-1), { from: '2028-03-21', to: null, table: '?', label: '注意する時期の先（取り直すまで不明）', reason: 'period_unknown' });
+});
+
+// ---- 第 2 回の直し（確認レビュー C。除外はその節だけ取り除いて残りで判定し直す／日付のある文脈は重なる幅の id だけ外す） ----
+const HARU_DAY = '2027-03-25';
+const dayAll = { haru: HARU_DAY, gw: GW_DAY, obon: OBON_DAY, fuyu: FUYU_DAY };
+// where 別の文の置き場で、不明になる幅（ids）と今までの表のままの幅を確かめる
+function expectDarkOf(where, text, ids) {
+  const r = convertWith(where, text);
+  assert.equal(r.status, 'priced', `${where}: ${text}: ${r.reason} ${r.detail ?? ''}`);
+  const plain = convert(withNote('be-0117', ''), TODAY);
+  for (const [id, day] of Object.entries(dayAll)) {
+    const got = V.tableFor(r.schedule.regular, day);
+    if (ids.includes(id)) assert.equal(got.table, null, `${where}: ${text}: ${day} は不明`);
+    else assert.deepEqual(got, V.tableFor(plain.schedule.regular, day), `${where}: ${text}: ${day} は今までの表`);
+  }
+}
+
+test('NEW-01: 否定の節だけ取り除く。同じ文の別の節にある料金の差は落とさない', () => {
+  expectDarkOf('note', 'GWは通常料金ですが、お盆は料金が変わります', ['gw', 'obon']);
+  expectDarkOf('note', '年末年始も料金に変更はございませんが、お盆期間は料金が変更となります', ['fuyu', 'obon']);
+  expectDarkOf('note', 'GW期間も料金は変わりませんが、お盆期間は料金が変更となる場合がございます', ['gw', 'obon']);
+  // 告知の欄: 断り書き（場合がございます）は幅。日付の無い言い切りは今までどおり店ごと不明（否定の節で落ちない）
+  expectDarkOf('notice', 'GW期間も料金は変わりませんが、お盆期間は料金が変更となる場合がございます', ['gw', 'obon']);
+  expectStops('notice', 'GWは通常料金ですが、お盆は料金が変わります');
+  expectStops('notice', '年末年始も料金に変更はございませんが、お盆期間は料金が変更となります');
+  // 否定の文だけのときは今までどおり対象外
+  for (const text of ['お盆期間中も通常料金です', '年末年始も料金は変わりません', 'GW・お盆も同額です']) expectSame('note', text);
+});
+
+test('NEW-02: 部屋だけの節はその節だけ取り除く（のみ・だけで終わる最初の節は文末まで）。除きは部屋だけの話ではない', () => {
+  expectDarkOf('note', 'VIPルームは除き、年末年始・お盆期間は料金が異なる場合がございます', ['fuyu', 'obon']);
+  expectDarkOf('note', 'パーティールームは要予約、年末年始・お盆などの特別期間は料金が異なる場合がございます', ALL.concat('haru'));
+  expectDarkOf('note', 'キッズルームは土日祝のみ営業、お盆・年末年始は料金が異なる場合がございます', ['obon', 'fuyu']);
+  for (const text of ['コラボルームのみ、イベント期間は料金が異なります', 'コラボルーム利用時は料金が異なります', 'お盆期間中、パーティールームだけ料金が異なります']) expectSame('note', text);
+});
+
+test('NEW-03: 特別料金の言い切りは、時期の語が【】の中でも、クーポン・割引・ご利用いただけないが同じ文にあっても当てる', () => {
+  expectDarkOf('note', '【年末年始】特別料金にて営業いたします', ['fuyu']);
+  expectDarkOf('note', '【お盆期間】特別料金でのご案内となります', ['obon']);
+  expectDarkOf('note', '【GW・お盆】特別料金を頂戴しております', ['gw', 'obon']);
+  expectDarkOf('note', 'お盆・年末年始は特別料金のため、クーポン・割引はご利用いただけません', ['obon', 'fuyu']);
+  expectDarkOf('note', 'お盆期間は特別料金にて営業、フリータイムはご利用いただけません', ['obon']);
+  expectDarkOf('note', '年末年始は特別料金の為、各種割引は対象外です', ['fuyu']);
+  // 「特別料金」が【】の中にしか無い題・特別料金期間の中のプランの可否は今までどおり対象外
+  for (const text of ['【夏季特別料金のおしらせ】平素より当店をご利用いただき、誠にありがとうございます',
+    '特別料金期間中は実施していない場合がございます', '特別料金期間中は、本プランをご利用頂けない場合がございます',
+    '特別料金期間中はフリータイム終了時間が早まる場合がございます']) expectSame('note', text);
+});
+
+test('NEW-04: 料金の主語が商品（ドリンク・メニューなど）の節・時期を指さない「季節限定」「シーズンメニュー」「オフシーズン」は当てない', () => {
+  for (const text of ['季節限定ドリンクの価格が変更となりました', 'シーズンメニューの価格を一部変更いたしました']) {
+    const shop = withNote('be-0117', ''); shop.notice = text;
+    assert.deepEqual(convert(shop, TODAY), convert(withNote('be-0117', ''), TODAY), text);
+  }
+  for (const text of ['季節限定メニューの価格は店舗にてご確認ください', 'オフシーズンは料金が安くなります']) expectSame('note', text);
+  // 商品の料金の語だけ取り除き、同じ文の別の節の料金の差は当てる（料金の語は文全体で見るので、商品の節の時期も不明のまま。安全側）
+  expectDarkOf('note', 'GW期間はドリンクの価格が変更となり、お盆期間は料金が異なる場合がございます', ['gw', 'obon']);
+  // 時期を指す形は今までどおり
+  expectDarkOf('note', 'ハイシーズンは料金が異なる場合がございます', ['haru', ...ALL]);
+  expectDarkOf('note', '季節により料金が異なる場合がございます', ['haru', ...ALL]);
+});
+
+test('NEW-05: 学生・学割・会員・シニアの特別料金／特別価格は、特別料金の言い切りに数えない', () => {
+  for (const text of ['学生特別料金は春休み期間もご利用いただけます', '会員特別価格は年末年始も適用されます', 'シニア特別料金はお盆期間も適用されます']) expectSame('note', text);
+});
+
+test('B-02（残り）: 高くなる・+100円・休日料金となります・値上げ・通常料金より100円高くなります も料金の差の語', () => {
+  for (const text of ['春休み期間は料金が高くなります', '夏休み期間は+100円となります', '夏休み期間中は休日料金となります',
+    'お盆期間は通常料金より100円高くなります', 'お盆期間は休日料金となります', '春休み期間は料金が高くなります']) {
+    for (const where of ['notice']) expectStops(where, text);
+  }
+  const shop = withNote('be-0117', ''); shop.price_notes = ['春休み期間は学生料金を値上げいたします'];
+  const r = convert(shop, TODAY);
+  assert.equal(r.reason, 'period_undatable');
+  // 差の語に数えない形
+  for (const text of ['お盆期間は料金が変わりません', 'お盆期間も料金に変更はございません']) expectSame('note', text);
+});
+
+test('B-03（残り）: 日付のある文脈は、日付の期間が重なる幅の id だけ外し、残りは注意する文として当てる', () => {
+  // ① 告知の欄で、ほかの文の日付で期間にされた文
+  const a = withNote('be-0117', '');
+  a.notice = '12月29日～1月3日は特別料金でのご案内となります。特別期間は料金が異なる場合がございます';
+  const ra = convert(a, TODAY);
+  assert.equal(ra.status, 'priced');
+  for (const [id, day] of Object.entries(dayAll)) {
+    const got = V.tableFor(ra.schedule.regular, day);
+    if (id === 'fuyu') assert.notEqual(got.table, null, '年末年始は日付つきの告知に任せる（幅は足さない）');
+    else assert.equal(got.table, null, `${id}: ${day} は不明`);
+  }
+  const found = V.collectCautions(a, V.collectAnnouncements(a, L.dayNumber(TODAY)), { cautions: fixtureCautions, readDate: TODAY });
+  assert.deepEqual(found.ids, ['haru', 'gw', 'natsu', 'obon']);
+  // ② 日付つきの表（見出しに 12/29~1/3）の注記
+  const sec = (note) => ({ notice: '', price_notes: [], checked_at: noonOf(TODAY), sections: [{ heading: '年末年始料金(12/29~1/3)', time: '', title: '', header: [], note }] });
+  const run = (shop) => V.collectCautions(shop, V.collectAnnouncements(shop, L.dayNumber(TODAY)), { cautions: fixtureCautions, readDate: TODAY });
+  assert.deepEqual(run(sec('GW・お盆・年末年始は特別料金となります')).ids, ['gw', 'obon']);
+  assert.deepEqual(run(sec('※GW・お盆は料金が異なります')).ids, ['gw', 'obon']);
+  const own = run(sec('この表は年末年始料金です'));
+  assert.deepEqual(own.ids, []);
+  assert.deepEqual(own.texts, []);
+  // ③ 文自身に日付がある文。名前の無い言い方（特別期間）は日付の期間そのものを指すので広げない。「など」で終わる並びは 5 つ全部（外さない）
+  assert.deepEqual(run(withNote('be-0117', '年末年始(12/29~1/3)・GW・お盆は特別期間として料金が異なる場合がございます')).ids, ['gw', 'obon']);
+  assert.deepEqual(run(withNote('be-0117', '年末年始(12/29~1/3)・GW・お盆などの特別期間は料金が異なる場合がございます')).ids, CAUTIONS);
+  // ① の「など」の形（12/29〜1/3 の告知の後の断り書き）も 5 つ全部
+  for (const text of ['12月29日～1月3日は特別料金でのご案内となります。お盆・GWなどの特別期間は料金が異なる場合がございます',
+    '12月24日・25日はクリスマス特別料金となります。年末年始などの特別期間は料金が異なる場合がございます']) {
+    const n = withNote('be-0117', ''); n.notice = text;
+    assert.deepEqual(run(n).ids, CAUTIONS, text);
+    assert.equal(V.tableFor(convert(n, TODAY).schedule.regular, FUYU_DAY).table, null, text);
+  }
+  assert.deepEqual(run(withNote('be-0117', '※12/24・12/25・年末年始などの特別期間は料金が異なる場合がございます')).ids, CAUTIONS);
+});
+
+test('NEW-06: 告知の日付が読めない店（announcements.undatable）は、注意する文より先に period_undatable', () => {
+  const shop = withNote('be-0117', '');
+  shop.notice = '連休最終日は料金が異なります';
+  const r = convert(shop, TODAY);
+  assert.equal(r.reason, 'period_undatable');
+});
+
+test('第 2 回: 節の切り方・除外の判定（cautionOf の直接）', () => {
+  const ids = (text, inNote = true) => V.cautionOf(text, { inNote })?.ids;
+  assert.deepEqual(ids('GWは通常料金ですが、お盆は料金が変わります'), ['gw', 'obon']);
+  assert.equal(ids('お盆は通常料金のままです'), undefined);
+  assert.deepEqual(ids('お盆は特別料金のため、クーポン・割引はご利用いただけません'), ['obon']);
+  assert.equal(ids('学生特別料金は春休み期間もご利用いただけます'), undefined);
+  assert.deepEqual(ids('お盆期間は特別料金期間となります').length > 0, true);
+  assert.equal(V.cautionOf('お盆期間は料金が変わりません')?.strict, undefined);
+});
+
+// ---- 第 3 回の直し（確認レビュー 2。決まりを絞る） ----
+test('N2-03: 日付のある文の「冬季特別料金期間」「特別料金期間」は、読んだ日が期間の後になっても春・GW・夏・盆を不明にしない', () => {
+  // 実データの 3 店の文の作り直し（be-0945・be-1438 の notice、be-1426 の表の注記）。読んだ日は期間の後
+  const cases = [
+    ['notice', '※12/1(火)～1/11(月)まで冬季特別料金期間となり表記の料金とは異なります'],
+    ['notice', '11/27(金)～1/11(月)まで冬季特別料金期間となり、記載の料金とは異なります'],
+    ['note', '※11/28-1/4の特別料金期間中は、24時からの実施、または対象外となる場合がございます'],
+  ];
+  for (const read of ['2027-01-15', '2027-02-20', '2027-06-01']) {
+    for (const [where, text] of cases) {
+      const shop = withNote('be-0117', '', read);
+      if (where === 'note') shop.sections[0].note = text; else shop.notice = text;
+      const r = convert(shop, read);
+      const plain = convert(withNote('be-0117', '', read), read);
+      assert.equal(r.status, plain.status, `${read}: ${text}`);
+      if (r.status !== 'priced') continue;
+      for (const day of ['2027-03-25', GW_DAY, '2027-07-25', OBON_DAY]) {
+        assert.deepEqual(V.tableFor(r.schedule.regular, day), V.tableFor(plain.schedule.regular, day), `${read}: ${text}: ${day}`);
+      }
+    }
+  }
+  // 名前の語が直前に付く名前の無い言い方は、その名前の id だけ。名前の語が離れていれば 5 つ全部、「など」で終わる並びも 5 つ全部
+  assert.deepEqual(L.cautionWordsOf('冬季特別料金期間は料金が異なります').ids, ['fuyu']);
+  assert.deepEqual(L.cautionWordsOf('夏季の特別期間は料金が異なります').ids, ['natsu']);
+  assert.deepEqual(L.cautionWordsOf('お盆特別料金期間は料金が異なります').ids, ['obon']);
+  assert.deepEqual(L.cautionWordsOf('年末年始特別期間は料金が異なります').ids, ['fuyu']);
+  assert.deepEqual(L.cautionWordsOf('お盆・特別期間は料金が異なります').ids, CAUTIONS);
+  assert.deepEqual(L.cautionWordsOf('年末年始などの特別期間は料金が異なります').ids, CAUTIONS);
+  // その文自身に日付があれば、名前の無い言い方は日付の期間そのものを指す（広げない）
+  assert.equal(V.cautionOf('11/28-1/4の特別料金期間中は料金が異なります', { inNote: true, ownDate: true }), null);
+  assert.deepEqual(V.cautionOf('11/28-1/4の特別料金期間中は料金が異なります', { inNote: true })?.ids, CAUTIONS);
+  // プランの可否（「対象外となる」「24時からの実施」）は、特別料金期間（中）の形だけのとき言い切りに数えない
+  expectSame('note', '特別料金期間中は、24時からの実施、または対象外となる場合がございます');
+  expectDarkOf('note', '年末年始は特別料金の為、各種割引は対象外となります', ['fuyu']);
+});
+
+test('N2-04(i): 「など・等」で終わる断り書きは、日付のある文脈（文自身・同じ段落・日付つきの表）でもどの id も外さない', () => {
+  const run = (shop) => V.collectCautions(shop, V.collectAnnouncements(shop, L.dayNumber(TODAY)), { cautions: fixtureCautions, readDate: TODAY });
+  for (const text of ['12月24日・25日はクリスマス特別料金となります。年末年始などの特別期間は料金が異なる場合がございます',
+    '12月29日～1月3日は特別料金でのご案内となります。お盆・GWなどの特別期間は料金が異なる場合がございます']) {
+    const n = withNote('be-0117', ''); n.notice = text;
+    assert.deepEqual(run(n).ids, CAUTIONS, text);
+    assert.equal(V.tableFor(convert(n, TODAY).schedule.regular, FUYU_DAY).table, null, text);
+  }
+  assert.deepEqual(run(withNote('be-0117', '※12/24・12/25・年末年始などの特別期間は料金が異なる場合がございます')).ids, CAUTIONS);
+  assert.deepEqual(run(withNote('be-0117', '年末年始(12/29~1/3)・GW・お盆などの特別期間は料金が異なる場合がございます')).ids, CAUTIONS);
+  // 「など・等」の無い文と言い切りは、重なる id を外す（535f13a のまま）
+  const n = withNote('be-0117', ''); n.notice = '12月29日～1月3日は特別料金でのご案内となります。特別期間は料金が異なる場合がございます';
+  assert.deepEqual(run(n).ids, ['haru', 'gw', 'natsu', 'obon']);
+});
+
+test('N2-01: 否定の節を取り除いても、料金の話であることは残す（後ろの節が料金の語を省いても当たる）', () => {
+  expectDarkOf('note', 'GWは通常料金ですが、年末年始は異なります', ['fuyu', 'gw']);
+  expectDarkOf('note', 'お盆期間は料金は変わりませんが、年末年始は異なります', ['fuyu', 'obon']);
+  expectDarkOf('note', 'GWは通常料金ですが、年末年始は割増となります', ['fuyu', 'gw']);
+  expectDarkOf('note', '年末年始も料金に変更はございませんが、お盆は変わります', ['fuyu', 'obon']);
+  expectDarkOf('notice', 'GW期間は通常料金ですが、年末年始は異なる場合がございます', ['fuyu', 'gw']);
+  // 否定だけの文は今までどおり対象外
+  for (const text of ['GWは通常料金です', 'お盆期間は料金は変わりません', '年末年始は通常料金と同額です']) expectSame('note', text);
+});
+
+test('N2-02: 商品の料金は、その語のまとまりだけ取り除く（同じ節の「ルーム料金」は残る）', () => {
+  expectDarkOf('note', '年末年始はルーム料金・飲み放題料金が異なります', ['fuyu']);
+  expectDarkOf('note', 'お盆期間は室料および飲み放題料金が変更となります', ['obon']);
+  expectDarkOf('note', '年末年始・お盆期間は、ルーム料金・飲み放題料金が異なります', ['fuyu', 'obon']);
+  expectDarkOf('notice', 'GW・お盆などの特別期間はルーム料金・飲み放題料金が異なる場合がございます', ['haru', ...ALL]);
+  // 商品の料金だけの文は対象外
+  expectSame('note', '年末年始はドリンク料金が異なります');
+  expectSame('note', 'お盆期間中は、メニュー価格が異なる場合がございます');
+  for (const text of ['季節限定ドリンクの価格が変更となりました', 'シーズンメニューの価格を一部変更いたしました']) {
+    const shop = withNote('be-0117', ''); shop.notice = text;
+    assert.deepEqual(convert(shop, TODAY), convert(withNote('be-0117', ''), TODAY), text);
+  }
+});
+
+test('N2-05: 部屋の節で文末まで捨てるのは、部屋の語の直後が「のみ・だけ」のときだけ', () => {
+  expectSame('note', 'コラボルームのみ、イベント期間は料金が異なります');
+  expectDarkOf('note', 'VIPルームは会員様のみ、年末年始・お盆期間は料金が異なる場合がございます', ['fuyu', 'obon']);
+  expectDarkOf('note', 'パーティールームは10名様以上のみ、GW・お盆などの特別期間は料金が異なる場合がございます', ['haru', ...ALL]);
+});
+
+// ---- 第 4 回の直し（確認レビュー 3。指揮役） ----
+test('N3-01: 文の日付が期間として読めなかったときは、名前の無い言い方を数える（その日付の日に通常の表を出さない）', () => {
+  for (const text of ['12/29~1/3のハイシーズンは料金が高くなります', '12/29~1/3の特定期間は料金が加算されます']) {
+    const r = convert(withNote('be-0117', text), TODAY);
+    assert.equal(r.status, 'priced', text);
+    assert.equal(V.tableFor(r.schedule.regular, FUYU_DAY).table, null, text);
+  }
+  // 日付が期間として読めた文（N2-03 の実データの形）は、今までどおり広げない
+  assert.equal(V.cautionOf('11/28-1/4の特別料金期間中は料金が異なります', { inNote: true, ownDate: true }), null);
+});
+
+test('N3-02: 「◯◯は特別料金期間となり、△△は対象外となります」は注意する文（述語の形）。「特別料金期間中は…対象外」だけの文は対象外のまま', () => {
+  const ids = (text) => V.cautionOf(text, { inNote: true })?.ids;
+  // 「特別料金期間」は名前の無い言い方なので、5 つの幅が全部不明になる（安全側）
+  assert.deepEqual(ids('年末年始は特別料金期間となり、フリータイムは対象外となります'), CAUTIONS);
+  assert.deepEqual(ids('年末年始は特別料金期間のため、フリータイムは18時からの実施となります'), CAUTIONS);
+  assert.deepEqual(ids('GW・お盆は特別料金期間となり、各種パックは対象外となります'), CAUTIONS);
+  assert.equal(ids('特別料金期間中は、24時からの実施、または対象外となる場合がございます'), undefined);
+  assert.equal(ids('特別料金期間中は実施していない場合がございます'), undefined);
+});
+
+test('N3-03: 「ルーム・ドリンク料金」の並びは、商品の語だけを消して料金の語を残す', () => {
+  const ids = (text) => V.cautionOf(text, { inNote: true })?.ids;
+  assert.deepEqual(ids('年末年始はルーム・ドリンク料金が異なります'), ['fuyu']);
+  assert.deepEqual(ids('年末年始はお部屋・ドリンクの料金が異なります'), ['fuyu']);
+  assert.deepEqual(ids('GW・お盆・年末年始はルーム・飲み放題料金が変更となります'), ['gw', 'obon', 'fuyu']);
+  assert.equal(ids('お盆期間はドリンク料金が変更となります'), undefined);
+});
