@@ -4,11 +4,11 @@
   "bigecho": {
    "good": {
     "day": "2026-12-16",
-    "priced": 64,
+    "priced": 65,
     "unknown": {
-     "period_no_table": 327,
+     "period_no_table": 324,
      "period_undatable": 18,
-     "unreadable": 15
+     "unreadable": 16
     }
    },
    "peak": {
@@ -65,7 +65,7 @@
    "collapse": {
     "cause": "period",
     "last": "2026-12-16",
-    "runs": 7,
+    "runs": 8,
     "since": "2026-12-11"
    },
    "good": {
@@ -85,10 +85,10 @@
     "day": "2026-12-16",
     "priced": 276,
     "unknown": {
-     "not_collected": 4,
-     "notice_unclear": 99,
+     "not_collected": 3,
+     "notice_unclear": 103,
      "period_undatable": 12,
-     "unreadable": 340
+     "unreadable": 337
     }
    },
    "peak": {
@@ -101,7 +101,7 @@
     "broken": 3,
     "cause": "broken",
     "last": "2026-12-16",
-    "runs": 17,
+    "runs": 18,
     "since": "2026-12-04"
    },
    "good": {
@@ -118,7 +118,7 @@
    "collapse": {
     "cause": "period",
     "last": "2026-12-16",
-    "runs": 11,
+    "runs": 12,
     "since": "2026-12-08"
    },
    "good": {
