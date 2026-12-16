@@ -3,6 +3,11 @@
 カラオケナビが使う店舗と料金のデータを公開するリポジトリです。
 GitHub Actions が毎日 04:10（日本時間）に各チェーンの公式サイトから作ります。
 
+## 資料
+- [保守の手順書](docs/ops/MAINTAINER.md)・[保守の記録](docs/ops/maintenance-log.md)
+- [作業状況](docs/_work/STATE.md)・[全店の料金を数字で取る計画](docs/_work/PLAN.md)
+- 店舗データはこのリポジトリで管理する。アプリ（aiking-01/jankara）は、ここで配るデータを参照して使う
+
 ## アプリへ配るもの（`dist/`）
 
 | ファイル | 内容 |
