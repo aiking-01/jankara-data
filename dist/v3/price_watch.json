@@ -3,37 +3,39 @@
  "names": {
   "bigecho": {
    "good": {
-    "day": "2026-12-18",
+    "day": "2026-12-19",
     "priced": 64,
     "unknown": {
-     "period_no_table": 327,
+     "period_no_table": 328,
      "period_undatable": 18,
-     "unreadable": 16
+     "unreadable": 15
     }
    },
    "peak": {
-    "day": "2026-12-04",
-    "priced": 80
+    "day": "2026-12-19",
+    "priced": 64
    }
   },
   "cotedazur": {
    "good": {
-    "day": "2026-12-13",
-    "priced": 74,
+    "day": "2026-12-19",
+    "priced": 66,
     "unknown": {
-     "not_collected": 4
+     "not_collected": 12
     }
    },
    "peak": {
-    "day": "2026-12-04",
-    "priced": 77
+    "day": "2026-12-19",
+    "priced": 66
    }
   },
   "jankara": {
    "good": {
-    "day": "2026-12-11",
-    "priced": 214,
-    "unknown": {}
+    "day": "2026-12-19",
+    "priced": 142,
+    "unknown": {
+     "period_no_table": 72
+    }
    },
    "peak": {
     "day": "2026-12-11",
@@ -64,8 +66,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-18",
-    "runs": 11,
+    "last": "2026-12-19",
+    "runs": 12,
     "since": "2026-12-11"
    },
    "good": {
@@ -74,21 +76,17 @@
     "unknown": {
      "unreadable": 23
     }
-   },
-   "peak": {
-    "day": "2026-12-04",
-    "priced": 173
    }
   },
   "maneki": {
    "good": {
-    "day": "2026-12-18",
-    "priced": 276,
+    "day": "2026-12-19",
+    "priced": 277,
     "unknown": {
-     "not_collected": 2,
-     "notice_unclear": 105,
-     "period_undatable": 12,
-     "unreadable": 337
+     "not_collected": 4,
+     "notice_unclear": 107,
+     "period_undatable": 11,
+     "unreadable": 333
     }
    },
    "peak": {
@@ -100,8 +98,8 @@
    "collapse": {
     "broken": 3,
     "cause": "broken",
-    "last": "2026-12-18",
-    "runs": 21,
+    "last": "2026-12-19",
+    "runs": 22,
     "since": "2026-12-04"
    },
    "good": {
@@ -115,24 +113,14 @@
    }
   },
   "utahiro": {
-   "collapse": {
-    "cause": "period",
-    "last": "2026-12-18",
-    "runs": 15,
-    "since": "2026-12-08"
-   },
    "good": {
-    "day": "2026-12-06",
-    "priced": 12,
+    "day": "2026-12-19",
+    "priced": 8,
     "unknown": {
-     "period_no_table": 47,
+     "period_no_table": 51,
      "period_undatable": 2,
      "unreadable": 7
     }
-   },
-   "peak": {
-    "day": "2026-12-04",
-    "priced": 23
    }
   }
  }
