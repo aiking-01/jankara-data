@@ -1433,3 +1433,220 @@ test('注意する幅: 幅を決められない語（連休）の断り書きは
   shop.news.push({ date: '2026-11-25', text: HEDGE_TEXT });
   assert.deepEqual(convertShop(ASAKUSABASHI, shop, { today: '2026-11-30', looks: LOOKS }), convertShop(ASAKUSABASHI, shop, { today: '2027-06-01', looks: LOOKS }));
 });
+
+// ---- 期間の列の表（2026-12-19 の実データの 4 店。tests/fixtures/v3/maneki/shops-20261219.json） ----
+// 30 分の行の列の見出しが曜日ではなく期間（「12月11日～12月25日」「12月26日～1月11日」）の表。期待する金額は、PDF の文字を高さで行に並べた
+// 写し（文字と左端の座標）から、見出しの列の真下の金額を手で読んだもの（変換とは別の読み方）
+const fixture4 = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'maneki', 'shops-20261219.json'), 'utf8'));
+const rangeShop = (id, change = (shop) => shop) => {
+  const shop = change(structuredClone(fixture4.shops[id]));
+  return convertShop(id, shop, {
+    today: fixture4.today, readDate: readDateOf(shop, { updatedAt: fixture4.updated_at, today: fixture4.today }), looks: new Set(fixture4.looks),
+  });
+};
+// 表 → [帯の始まり, 終わり, 会員の金額] の並び
+const rangeAmounts = (table) => table.plans.map((plan) => {
+  assert.equal(plan.rows.length, 1);
+  assert.deepEqual(plan.rows[0].days, ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']);
+  return [table.bands[plan.band].from, table.bands[plan.band].to, plan.rows[0].prices[table.customers.indexOf('会員')]];
+});
+const rangeOn = (row, kind, date) => {
+  const period = row.schedule[kind].periods.find((item) => item.from <= date && date <= item.to);
+  return period ? period.table : row.schedule[kind].base;
+};
+
+test('期間の列の表: 期間ごとの表を、その期間の日にだけ置く。期間の外は "?"（町田鶴川店。年をまたぐ期間、切れた金額「1」「,485」）', () => {
+  const row = rangeShop('mn-machida-tsurukawa-store');
+  assert.deepEqual(validateRow(row, { name: 'maneki', idType: 'str' }), []);
+  assert.equal(row.status, 'priced');
+  assert.equal(row.schedule.regular.base, '?');
+  assert.equal(row.schedule.solo.base, '?');
+  const regular = row.schedule.regular.periods.map((period) => [period.from, period.to, period.label]);
+  assert.deepEqual(regular, [['2026-12-11', '2026-12-25', '12月11日~12月25日の料金表'], ['2026-12-26', '2027-01-11', '12月26日~1月11日の料金表']]);
+  const at = (kind, date) => rangeAmounts(row.tables[rangeOn(row, kind, date)]);
+  assert.deepEqual(at('regular', '2026-12-20'), [['09:00', '18:00', 440], ['18:00', '29:00', 660]]);
+  assert.deepEqual(at('regular', '2027-01-02'), [['09:00', '18:00', 660], ['18:00', '29:00', 990]]);
+  assert.deepEqual(at('solo', '2026-12-20'), [['09:00', '18:00', 660], ['18:00', '29:00', 990]]);
+  assert.deepEqual(at('solo', '2027-01-02'), [['09:00', '18:00', 990], ['18:00', '29:00', 1485]]);
+  for (const date of ['2026-12-10', '2027-01-12']) {
+    assert.equal(rangeOn(row, 'regular', date), '?', date);
+    assert.equal(rangeOn(row, 'solo', date), '?', date);
+  }
+  assert.deepEqual(row.order_requirements.map((item) => item.code), ['one_drink']);
+  assert.equal(row.min_stay, 60);
+  assert.deepEqual(row.notices.map((notice) => [notice.from, notice.to]), [['2026-12-11', '2026-12-25'], ['2026-12-26', '2027-01-11']]);
+  // 変換する日に依らない
+  assert.deepEqual(convertShop('mn-machida-tsurukawa-store', structuredClone(fixture4.shops['mn-machida-tsurukawa-store']), {
+    today: '2027-03-01', readDate: readDateOf(fixture4.shops['mn-machida-tsurukawa-store'], { updatedAt: fixture4.updated_at, today: '2027-03-01' }), looks: new Set(),
+  }), row);
+});
+
+test('期間の列の表: 期間が 1 つだけの表（町田1号店）は、その期間だけ置き、ほかの日は "?"', () => {
+  const row = rangeShop('mn-machida-1st-store');
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(row.schedule.regular.periods.map((period) => [period.from, period.to]), [['2026-12-11', '2026-12-25']]);
+  assert.deepEqual(rangeAmounts(row.tables[rangeOn(row, 'regular', '2026-12-24')]), [['07:00', '18:00', 440], ['18:00', '31:00', 880]]);
+  assert.deepEqual(rangeAmounts(row.tables[rangeOn(row, 'solo', '2026-12-24')]), [['07:00', '18:00', 660], ['18:00', '31:00', 990]]);
+  assert.equal(rangeOn(row, 'regular', '2026-12-26'), '?');
+});
+
+test('期間の列の表: 金額の検査に通らない期間だけ "?"、ほかの期間は置く（淵野辺北口店。12/26〜1/11 の 1 名様 1,650 円が v2 の 30 分の上限を超える）', () => {
+  const row = rangeShop('mn-fuchinobe-kitaguchi-store');
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(rangeAmounts(row.tables[rangeOn(row, 'regular', '2026-12-20')]), [['11:00', '18:00', 660], ['18:00', '29:00', 880]]);
+  assert.deepEqual(rangeAmounts(row.tables[rangeOn(row, 'solo', '2026-12-20')]), [['11:00', '18:00', 990], ['18:00', '29:00', 1320]]);
+  for (const kind of ['regular', 'solo']) {
+    const late = row.schedule[kind].periods.find((period) => period.from === '2026-12-26');
+    assert.deepEqual([late.to, late.table, late.reason], ['2027-01-11', '?', 'period_unknown']);
+  }
+});
+
+test('期間の列の表: 見出しの行に期間と曜日が混ざる表は読まない（日野駅前店の夜の 1 名様が「月～木」「金・祝前・土・日・祝」）', () => {
+  const row = rangeShop('mn-hino-ekimae-store');
+  assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'unreadable', 'range-columns-mixed']);
+});
+
+test('期間の列の表: 期間の中に告知の期間があれば、その日は "?"。表の見出しの期間は告知として読まない', () => {
+  const row = rangeShop('mn-machida-tsurukawa-store', (shop) => {
+    shop.news.push({ date: '2026-12-10', text: '12月28日～1月3日は年末年始特別料金となります' });
+    return shop;
+  });
+  assert.equal(row.status, 'priced');
+  for (const kind of ['regular', 'solo']) {
+    assert.equal(rangeOn(row, kind, '2026-12-27') === '?', false, kind);
+    for (const date of ['2026-12-28', '2027-01-03']) assert.equal(rangeOn(row, kind, date), '?', `${kind} ${date}`);
+    assert.equal(rangeOn(row, kind, '2027-01-04') === '?', false, kind);
+  }
+});
+
+test('期間の列の表: 読んだ日にどの期間も終わっていれば period_no_table。PDF の日付から遠い期間は年を決めない', () => {
+  const ended = rangeShop('mn-machida-tsurukawa-store', (shop) => ({ ...shop, checked_at: Date.parse('2027-01-12T03:00:00Z') / 1000 }));
+  assert.deepEqual([ended.status, ended.reason, ended.detail], ['unknown', 'period_no_table', 'range-columns-ended 12月26日~1月11日']);
+  const far = rangeShop('mn-machida-tsurukawa-store', (shop) => ({ ...shop, last_modified: 'Thu, 10 Jun 2027 18:12:51 GMT', checked_at: Date.parse('2027-06-11T03:00:00Z') / 1000 }));
+  assert.deepEqual([far.status, far.reason], ['unknown', 'unreadable']);
+  assert.match(far.detail, /^range-columns-date /);
+});
+
+test('期間の列の表: 片方の期間の金額を消すときは、切れた金額の塊ごと消す（片方だけ残すと「1」円などの別の金額になる）', () => {
+  // 12月26日～1月11日 の夜の 1 名様「1」「,485」の「1」だけ左へずらしても、塊の中心で列を決めるので同じ結果
+  const moved = rangeShop('mn-machida-tsurukawa-store', (shop) => {
+    for (const page of shop.tables) for (const token of page) if (token[0] === '1' && token[1] > 450 && token[2] > 350 && token[2] < 370) { token[1] -= 1; token[3] -= 1; }
+    return shop;
+  });
+  assert.deepEqual(moved, rangeShop('mn-machida-tsurukawa-store'));
+  // 金額の切れ目が離れていて塊にならないなら、「1」と「,485」は別の文字のまま。どちらの期間でも金額の数が見出しと合わず、その期間は読まない
+  const apart = rangeShop('mn-machida-tsurukawa-store', (shop) => {
+    for (const page of shop.tables) for (const token of page) if (token[0] === '1' && token[1] > 450 && token[2] > 350 && token[2] < 370) { token[1] -= 30; token[3] -= 30; }
+    return shop;
+  });
+  const amounts = apart.status === 'priced' ? apart.tables.flatMap(rangeAmounts).map((item) => item[2]) : [];
+  assert.ok(!amounts.includes(1), JSON.stringify(amounts));
+});
+
+// レビュー（2026-12-19）の指摘の直し。どれも、表から決まらない日に金額を出さない
+const TSURUKAWA = 'mn-machida-tsurukawa-store';
+const norm = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
+const mid = (token) => (token[2] + token[4]) / 2;
+
+test('期間の列の表: 1 名様の欄が一部の期間にしか無ければ、欄の無い期間の 1 名様は "?"（通常の表を当てない）', () => {
+  const row = rangeShop(TSURUKAWA, (shop) => {
+    // 1 名様の 12月26日～1月11日 の列（見出しと金額）を消し、2 名様の見出しを「会員」に、1 名様の断り書きの行を消す
+    shop.tables = shop.tables.map((page) => page.filter((token) => !(token[1] >= 445 && mid(token) > 200 && mid(token) < 420) && !(token[2] > 730 && token[2] < 745))
+      .map((token) => (norm(token[0]) === '会員(2名様以上)' ? ['会員', ...token.slice(1)] : token)));
+    // PDF のページの文からも、消した 2 つの見出しの文字を消す（残すと、見出しより多い同じ期間の文字として告知に読まれる）
+    const notice = shop.notices.find((item) => item.table);
+    for (let i = 0; i < 2; i += 1) notice.text = notice.text.replace(/12月26日[～~]1月11日(?![\s\S]*12月26日[～~]1月11日)/, ' ');
+    return shop;
+  });
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(rangeAmounts(row.tables[rangeOn(row, 'solo', '2026-12-20')]), [['09:00', '18:00', 660], ['18:00', '29:00', 990]]);
+  assert.deepEqual(rangeAmounts(row.tables[rangeOn(row, 'regular', '2027-01-02')]), [['09:00', '18:00', 660], ['18:00', '29:00', 990]]);
+  const late = row.schedule.solo.periods.find((period) => period.from === '2026-12-26');
+  assert.deepEqual([late.to, late.table, late.reason], ['2027-01-11', '?', 'period_unknown']);
+});
+
+test('期間の列の表: 料金表のページの文で、見出しと同じ期間を文の中に書いた告知は消さずに読む（その期間に表の金額を出さない）', () => {
+  const row = rangeShop(TSURUKAWA, (shop) => {
+    const notice = shop.notices.find((item) => item.table);
+    notice.text += ' 12月26日～1月11日は室料30分毎に+110円となります';
+    return shop;
+  });
+  assert.ok(row.status !== 'priced' || rangeOn(row, 'regular', '2027-01-02') === '?', JSON.stringify(row.schedule ?? row.detail));
+  // 見出しの数より多く、期間だけの文字が出てくるときも、多い分は告知として読む
+  const extra = rangeShop(TSURUKAWA, (shop) => {
+    shop.notices.find((item) => item.table).text += ' 12月26日～1月11日';
+    return shop;
+  });
+  assert.ok(extra.status !== 'priced' || rangeOn(extra, 'regular', '2027-01-02') === '?');
+});
+
+test('期間の列の表: ほかの期間の列で消すのは 30 分の金額のマスだけ。帯の注記の「+110」は消さず、どちらの期間も帯の注記で読まない', () => {
+  const row = rangeShop(TSURUKAWA, (shop) => {
+    shop.tables[0].push(['※フリータイム以外は', 180, 302, 240, 310], ['+110', 246, 302, 262, 310], ['円', 263, 302, 268, 310]);
+    return shop;
+  });
+  assert.ok(row.status !== 'priced' || ['2026-12-20', '2027-01-02'].every((date) => rangeOn(row, 'regular', date) === '?'), JSON.stringify(row.schedule ?? row.detail));
+});
+
+test('期間の列の表: 見出しの「〜」（波ダッシュ）も「～」と同じに読む', () => {
+  const wave = rangeShop(TSURUKAWA, (shop) => {
+    for (const page of shop.tables) for (const token of page) if (/^\d+月\d+日～\d+月\d+日$/.test(token[0])) token[0] = token[0].replace('～', '〜');
+    for (const notice of shop.notices) notice.text = notice.text.replace(/(\d日)～(\d)/g, '$1〜$2');
+    return shop;
+  });
+  assert.deepEqual(wave, rangeShop(TSURUKAWA));
+});
+
+test('期間の列の表: PDF の日付と表の文の「時点」の日で年が食い違えば読まない（古い中身の PDF の日付が新しくなったとき）', () => {
+  const row = rangeShop(TSURUKAWA, (shop) => ({ ...shop, last_modified: 'Sat, 20 Nov 2027 03:00:00 GMT', checked_at: Date.parse('2027-11-25T03:00:00Z') / 1000 }));
+  assert.deepEqual([row.status, row.reason], ['unknown', 'unreadable']);
+  assert.match(row.detail, /^range-columns-year /);
+});
+
+test('期間の列の表: 別の帯の列の見出しが曜日なら、どの期間の金額か決まらないので読まない', () => {
+  const row = rangeShop(TSURUKAWA, (shop) => {
+    // 昼の帯の見出しの行（期間の見出しが 4 つ）を、曜日の見出し 2 組にする
+    const days = ['月～金・祝前', '土・日・祝', '月～金・祝前', '土・日・祝'];
+    for (const page of shop.tables) {
+      const heads = page.filter((token) => /^\d+月\d+日～\d+月\d+日$/.test(token[0]) && mid(token) < 220).sort((a, b) => a[1] - b[1]);
+      heads.forEach((token, i) => { token[0] = days[i]; });
+    }
+    return shop;
+  });
+  assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'unreadable', 'range-columns-mixed']);
+});
+
+test('期間の列の表: 1 名様の欄のある期間が読めなければ、読めた期間の 1 名様にも通常の表を当てない', () => {
+  const row = rangeShop(TSURUKAWA, (shop) => {
+    // 1 名様の 12月11日～12月25日 の列を消し、12月26日～1月11日 の昼の 1 名様を 1,650 円（v2 の上限の外）にして、その期間を読めなくする
+    shop.tables = shop.tables.map((page) => page.filter((token) => !(token[1] >= 340 && token[1] < 445 && mid(token) > 200 && mid(token) < 420) && !(token[2] > 730 && token[2] < 745))
+      .map((token) => (norm(token[0]) === '会員(2名様以上)' ? ['会員', ...token.slice(1)] : token))
+      .map((token) => (token[0] === '990' && token[1] > 455 && mid(token) < 240 ? ['1,650', ...token.slice(1)] : token)));
+    const notice = shop.notices.find((item) => item.table);
+    for (let i = 0; i < 2; i += 1) notice.text = notice.text.replace(/12月11日[～~]12月25日(?![\s\S]*12月11日[～~]12月25日)/, ' ');
+    return shop;
+  });
+  assert.equal(row.status, 'priced');
+  assert.deepEqual(rangeAmounts(row.tables[rangeOn(row, 'regular', '2026-12-20')]), [['09:00', '18:00', 440], ['18:00', '29:00', 660]]);
+  assert.equal(rangeOn(row, 'solo', '2026-12-20'), '?');
+  assert.equal(rangeOn(row, 'regular', '2027-01-02'), '?');
+});
+
+test('期間の列の表: 列の見出しでない期間だけの文字（下に金額のマスが無い）があれば、何の期間か決まらないので読まない', () => {
+  const row = rangeShop(TSURUKAWA, (shop) => {
+    shop.tables[0].push(['12月26日～1月11日', 60, 500, 122, 506], ['室料30分毎に+110円となります', 130, 500, 230, 506]);
+    shop.notices.find((item) => item.table).text += ' 12月26日～1月11日 室料30分毎に+110円となります';
+    return shop;
+  });
+  assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'unreadable', 'range-columns-stray 12月26日~1月11日']);
+});
+
+test('期間の列の表: 期間だけの文字と下の金額のマスのあいだに別の文字（別の塊の曜日の見出しなど）があれば、列の見出しとみなさない', () => {
+  // 朝うたの曜日の見出し（「月～金・祝前」）より上に置いた期間の文字。下の最初の金額の行（朝うたの 165 円）とは横に重なる
+  const row = rangeShop(TSURUKAWA, (shop) => {
+    shop.tables[0].push(['12月26日～1月11日', 140, 95, 195, 101], ['室料30分毎に+110円となります', 200, 95, 300, 101]);
+    shop.notices.find((item) => item.table).text += ' 12月26日～1月11日 室料30分毎に+110円となります';
+    return shop;
+  });
+  assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'unreadable', 'range-columns-stray 12月26日~1月11日']);
+});

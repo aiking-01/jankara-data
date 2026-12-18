@@ -27,10 +27,11 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { commonLooks, convertManeki, EXTRACT_VERSION } from '../web/maneki.js';
+import { parseDays } from '../web/bigecho.js';
 import { implausiblePrice } from '../plausible.mjs';
 import { loadCautions } from './common.mjs';
 import {
-  addCautionPeriods, addDays, cautionWordsOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, parseLastEntry, parseWindow, periodsFromDays,
+  addCautionPeriods, addDays, cautionWordsOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, mergePeriods, parseLastEntry, parseWindow, periodsFromDays,
   pickRows, presentCustomers, rowsFromV2, unknownOrder, validateRow, WEEK, writeLines,
 } from './lib.mjs';
 
@@ -1273,6 +1274,271 @@ function rowFromCalendar(id, shop, readDay) {
   return row;
 }
 
+// ---- 期間の列の表（2026-12） ----
+// 年末年始などに、30 分の行の列の見出しを曜日（「月～金・祝前」）ではなく期間（「12月11日～12月25日」「12月26日～1月11日」）にした表。
+// v2 の読み方は曜日の見出しが無いので no-day-heads で読まない。v3 は見出しの期間ごとに、その期間の見出しを「全日」にし、ほかの期間の
+// 見出しとその列の金額を消した写しを作り、古い形の表の読み方（v2 の convertManeki と rowFromV2）をそのまま通す（帯の注記・最終受付・
+// 金額の幅・見出しと金額の数の照合・表の注記・告知の検査を省かない）。期間の表は、その期間の日にだけ置く。
+// 期間の外は "?"（その PDF に通常の表は無い。base "?"）。読めない期間・金額の検査に通らない期間は "?"。
+// 表から決まらない形は店ごと読まない: 見出しの行に期間と曜日が混ざる（日野駅前店の夜の 1 名様が「月～木」「金・祝前・土・日・祝」）、
+// 期間ごとに読んだ表に曜日の行（別の帯の曜日の見出し）が残る（range-columns-mixed）。1 名様の欄が一部の期間にしか無ければ、
+// 欄の無い期間の 1 名様は "?"（SPEC 5.8: 店に 1 名様の料金があるのに、ある期間に 1 名様の欄が無ければ、その期間の solo は "?"）。
+// 年は表の日（PDF の日付、無ければ読んだ日）に最も近い年。表の下の「YYYY/M/D時点」を基準にしても同じ年になることを確かめる。
+const RANGE_HEAD = /^(\d{1,2})月(\d{1,2})日[~〜](\d{1,2})月(\d{1,2})日$/;
+const RANGE_IN_TEXT = /(?<=^|\s)(\d{1,2})月(\d{1,2})日[~〜](\d{1,2})月(\d{1,2})日(?=\s|$)/g;
+const RANGE_PIECE = /^(?:[\d,]+|未実施)$/; // 金額のマスの文字（切れた「1」「,485」を含む）
+const RANGE_PRICE = /^(?:\d{1,3}(?:,\d{3})*|未実施)$/; // つないだ金額のマス（v2 の PRICE と CLOSED）
+const RANGE_AS_OF = /(20\d{2})\/(\d{1,2})\/(\d{1,2})時点/;
+const RANGE_GAP = 40; // v2 の COLUMN_GAP と同じ（金額と見出しの中心がこれより離れていれば別の列）
+const RANGE_ROW = 40; // 見出しの行から、その下の金額の行までの高さの上限（v2 の priceRow の label.bottom + 40 と同じ幅）
+const RANGE_NEAR = 92; // 表の日から期間までの日数の上限。これより離れた期間は年を決められないとみなす
+const RANGE_LONGEST = 92; // 1 つの期間の日数の上限
+const RANGE_SAME = ['order_requirements', 'drink_bar', 'min_stay', 'fees', 'fee_overlap', 'notes', 'notices'];
+const pad2 = (value) => String(value).padStart(2, '0');
+// 見出しの期間の比べる形（「〜」「～」「~」をそろえ、数字の先頭の 0 を外す）。期間の見出しでなければ null
+const rangeKey = (text) => {
+  const match = RANGE_HEAD.exec(norm(text));
+  return match ? `${Number(match[1])}月${Number(match[2])}日~${Number(match[3])}月${Number(match[4])}日` : null;
+};
+
+// 「12月26日~1月11日」→ { from, to, start, end }（start・end は日の番号）。年の無い日付は reference（日の番号）に最も近い年の期間。
+// 終わりの月日が始まりより前なら終わりは翌年。決められなければ null
+function rangeDays(key, reference, near = RANGE_NEAR) {
+  const [m1, d1, m2, d2] = RANGE_HEAD.exec(key).slice(1).map(Number);
+  const year = Number(fromDayNumber(reference).slice(0, 4));
+  let best = null;
+  for (const start of [year - 1, year, year + 1]) {
+    const end = m2 * 100 + d2 < m1 * 100 + d1 ? start + 1 : start;
+    const from = `${start}-${pad2(m1)}-${pad2(d1)}`;
+    const to = `${end}-${pad2(m2)}-${pad2(d2)}`;
+    if (!isDate(from) || !isDate(to)) continue;
+    const [a, b] = [dayNumber(from), dayNumber(to)];
+    const distance = reference < a ? a - reference : reference > b ? reference - b : 0;
+    if (!best || distance < best.distance) best = { from, to, start: a, end: b, distance };
+  }
+  if (!best || best.distance > near || best.end - best.start + 1 > RANGE_LONGEST) return null;
+  return { from: best.from, to: best.to, start: best.start, end: best.end };
+}
+
+const rangeTokens = (raw) => raw.map((token, index) => ({ index, text: norm(token[0]), key: rangeKey(token[0]), left: token[1], top: token[2], right: token[3], bottom: token[4] }));
+const centerOfY = (token) => (token.top + token.bottom) / 2;
+
+// 期間の見出しと同じ行に曜日の見出しがあるか
+function rangeMixed(pages) {
+  return pages.some((raw) => {
+    const tokens = rangeTokens(raw);
+    const heads = tokens.filter((token) => token.key);
+    return tokens.some((token) => !token.key && parseDays(token.text)
+      && heads.some((head) => Math.abs(centerOfY(head) - centerOfY(token)) < 4));
+  });
+}
+
+// 1 ページの期間の見出しと金額のマス。cells は、v2 の joinNumbers と同じ決まりでつないだ塊（「1」「,485」）のうち、つないだ形が
+// 金額か「未実施」のもの。lines は期間の見出しの行ごとの { heads, row }。row は見出しの行の下の最初の金額の行（見出しの下端から
+// RANGE_ROW 以内で、行の高さの差 7 以内。v2 の priceRow と同じ）のマス。columns は列の見出し（その行に横に重なるマスがあり、
+// 見出しとそのマスのあいだに、どちらかと横に重なる別の文字が無い見出し。あいだに曜日の見出しや別の塊の行があれば列とみなさない）
+function rangeLayout(raw) {
+  const tokens = rangeTokens(raw);
+  const heads = tokens.filter((token) => token.key);
+  const groups = [];
+  for (const token of tokens.filter((item) => RANGE_PIECE.test(item.text)).sort((a, b) => a.left - b.left)) {
+    const group = token.text !== '未実施' && groups.find((items) => {
+      const last = items.at(-1);
+      return last.text !== '未実施' && Math.abs(centerOfY(last) - centerOfY(token)) < 6 && token.left - last.right > -2 && token.left - last.right < 4;
+    });
+    if (group) group.push(token);
+    else groups.push([token]);
+  }
+  const cells = groups.map((items) => ({
+    items, text: items.map((token) => token.text).join(''),
+    left: Math.min(...items.map((token) => token.left)), right: Math.max(...items.map((token) => token.right)),
+    top: Math.min(...items.map((token) => token.top)), bottom: Math.max(...items.map((token) => token.bottom)),
+  })).filter((cell) => RANGE_PRICE.test(cell.text));
+  const lines = [];
+  for (const head of heads) {
+    const line = lines.find((item) => Math.abs(centerOfY(item.heads[0]) - centerOfY(head)) < 4);
+    if (line) line.heads.push(head);
+    else lines.push({ heads: [head], row: [] });
+  }
+  const overlaps = (a, b) => Math.min(a.right, b.right) > Math.max(a.left, b.left);
+  const columns = new Set();
+  for (const line of lines) {
+    const bottom = Math.max(...line.heads.map((head) => head.bottom));
+    const below = cells.filter((cell) => cell.top > bottom - 1 && cell.top - bottom < RANGE_ROW);
+    if (!below.length) continue;
+    const first = Math.min(...below.map(centerOfY));
+    line.row = below.filter((cell) => Math.abs(centerOfY(cell) - first) < 7);
+    for (const head of line.heads) {
+      const direct = (cell) => overlaps(head, cell) && !tokens.some((token) => token.index !== head.index && !cell.items.includes(token)
+        && token.top >= head.bottom - 1 && token.bottom <= cell.top + 1 && (overlaps(token, head) || overlaps(token, cell)));
+      if (line.row.some(direct)) columns.add(head.index);
+    }
+  }
+  return { heads, lines, columns, overlaps };
+}
+
+// keep の期間だけを残した PDF の文字の並び。keep の見出しは「全日」、ほかの期間の見出しと、その見出しの列の 30 分の金額を消す。
+// 消す金額は、期間の見出しの行の下の最初の金額の行（rangeLayout の row）にあって、中心が最も近い見出しがほかの期間で、
+// その見出しと横に重なる金額のマスだけ（帯の注記の「+110」などの数字は消さない）。切れた金額は塊ごと消す（片方だけ消すと別の金額になる）
+function rangeVariant(pages, keep) {
+  return pages.map((raw) => {
+    const { lines, overlaps } = rangeLayout(raw);
+    const drop = new Set();
+    for (const line of lines) {
+      for (const cell of line.row) {
+        const near = line.heads.reduce((best, head) => (Math.abs(centerX(head) - centerX(cell)) < Math.abs(centerX(best) - centerX(cell)) ? head : best));
+        if (near.key !== keep && overlaps(near, cell) && Math.abs(centerX(near) - centerX(cell)) < RANGE_GAP) for (const token of cell.items) drop.add(token.index);
+      }
+    }
+    return raw.flatMap((token, index) => {
+      const key = rangeKey(token[0]);
+      if (key) return key === keep ? [['全日', ...token.slice(1)]] : [];
+      return drop.has(index) ? [] : [token];
+    });
+  });
+}
+
+// 料金表のページの文（notices の table: true。PDF のページの文字を空白でつないだもの）から、表の見出しの期間の文字を、
+// 見出しの数だけ消す（counts: 期間 → 表の中の見出しの数）。消すのは前後が空白か文の端の、期間だけの文字（見出しの文字そのもの）。
+// 見出しは表そのものの期間なので告知の期間として読まない（読むと、表を載せた日より前に始まる期間として店ごと period_no_table になる）。
+// 見出しより多く出てくる同じ期間の文字、文の中の期間（「12月26日～1月11日は…」）、料金表でないページの文と店ページのお知らせは、
+// そのまま告知として読む
+function withoutRangeHeads(notices, counts) {
+  const left = new Map(counts);
+  return (notices ?? []).map((notice) => {
+    if (!notice?.table || typeof notice.text !== 'string') return notice;
+    const text = notice.text.normalize('NFKC').replace(RANGE_IN_TEXT, (match) => {
+      const key = rangeKey(match);
+      if (!left.get(key)) return match;
+      left.set(key, left.get(key) - 1);
+      return ' ';
+    });
+    return { ...notice, text };
+  });
+}
+
+// 期間ごとに読んだ v2 の表が、どの帯も「全日」の 1 行だけか（期間の列の下に、別の帯の曜日の見出しが残っていない）
+const allDaysOnly = (converted) => [...(converted.regular ?? []), ...(converted.solo ?? [])]
+  .every((table) => table.plans.every((plan) => plan.days.length === 1 && plan.days[0].day === '全日'));
+
+// 表の下の「＊掲載の価格は、2026/12/11時点のものです」の日（日の番号）。無ければ null
+function asOfDay(pages) {
+  const text = norm(pages.flatMap((raw) => raw.map((token) => token[0])).join(''));
+  const match = RANGE_AS_OF.exec(text);
+  if (!match) return null;
+  const date = `${match[1]}-${pad2(match[2])}-${pad2(match[3])}`;
+  return isDate(date) ? dayNumber(date) : null;
+}
+
+// 期間の列の表の店の行。期間の見出しが無ければ null（呼んだ側が元の理由で unknown にする）
+function rowFromRangeColumns(id, shop, readDay, looks, cautions) {
+  const pages = (shop.tables ?? []).filter((raw) => raw?.length);
+  const counts = new Map();
+  let stray = null;
+  for (const raw of pages) {
+    const { heads, columns } = rangeLayout(raw);
+    for (const head of heads) {
+      if (columns.has(head.index)) counts.set(head.key, (counts.get(head.key) ?? 0) + 1);
+      else stray ??= head.key;
+    }
+  }
+  if (!counts.size && !stray) return null;
+  // 列の見出しでない期間だけの文字（題・注記の行の期間など）は、何の期間か表から決まらない（消しても告知として読んでも誤りうる）
+  if (stray) return unknown(id, 'unreadable', `range-columns-stray ${stray}`);
+  const reference = pdfDay(shop) ?? readDay;
+  const asOf = asOfDay(pages);
+  const ranges = [];
+  for (const key of counts.keys()) {
+    const days = rangeDays(key, reference);
+    if (!days) return unknown(id, 'unreadable', `range-columns-date ${key}`);
+    // 表の文の「時点」の日から決めても同じ年か（古い中身の PDF の日付が新しくなったときに、前の年の表を次の年の期間に置かない）
+    // （「時点」の日からは年だけを決める。近さの上限は掛けない）
+    if (asOf !== null && rangeDays(key, asOf, Infinity)?.from !== days.from) return unknown(id, 'unreadable', `range-columns-year ${key}`);
+    ranges.push({ key, ...days });
+  }
+  ranges.sort((a, b) => a.start - b.start);
+  if (ranges.some((range, i) => i > 0 && range.start <= ranges[i - 1].end)) return unknown(id, 'unreadable', 'range-columns-overlap');
+  if (rangeMixed(pages)) return unknown(id, 'unreadable', 'range-columns-mixed');
+  // 読んだ日にはどの期間も終わっていた（公式が期間の後も古い表を載せている）: 使える表が無い（SPEC 5.8 の「終わった項目」と同じ）
+  if (ranges.every((range) => range.end < readDay)) return unknown(id, 'period_no_table', `range-columns-ended ${ranges.at(-1).key}`);
+  const notices = withoutRangeHeads(shop.notices, counts);
+  const parts = [];
+  for (const range of ranges) {
+    const tables = rangeVariant(pages, range.key);
+    const converted = convertManeki(tables, { ...shop, notices: [], news: [] }, {
+      today: fromDayNumber(readDay), commonLooks: looks, explicitDays: true, soloColumns: true,
+    });
+    if (converted.reason === 'tax-excluded') return unknown(id, 'tax_excluded', converted.reason);
+    if (converted.reason) {
+      parts.push({ range, failed: converted.reason });
+      continue;
+    }
+    if (!allDaysOnly(converted)) return unknown(id, 'unreadable', 'range-columns-mixed');
+    const row = rowFromV2(id, { ...shop, tables, notices }, converted, readDay, cautions);
+    // その期間の金額だけの問題（金額の幅・表の形）はその期間を "?"。告知・注記の理由は店全体のことなので店を unknown
+    if (row.status !== 'priced') {
+      if (row.reason === 'implausible' || row.reason === 'conversion_error') parts.push({ range, failed: `${row.reason} ${row.detail}` });
+      else return row;
+      continue;
+    }
+    parts.push({ range, row });
+  }
+  const done = parts.filter((item) => item.row);
+  if (!done.length) return unknown(id, 'unreadable', `range-columns ${parts.map((item) => `${item.range.key}: ${item.failed}`).join(' / ')}`);
+  const sameKey = (row) => JSON.stringify(RANGE_SAME.map((key) => row[key] ?? null));
+  if (new Set(done.map((item) => sameKey(item.row))).size > 1) return unknown(id, 'unreadable', 'range-columns-differ');
+  const raw = [];
+  for (const item of done) {
+    item.offset = raw.length;
+    raw.push(...item.row.tables);
+  }
+  // どの期間にも 1 名様の欄・注記が無ければ schedule.solo を作らない（v2 と同じく 1 名様は通常の表）。
+  // ある期間にだけあれば、無い期間の 1 名様は "?"（公式の表に無い。通常の表を当てない）。読めない期間があるときは、その期間に
+  // 1 名様の欄があったかもしれないので、読めた期間の 1 名様も通常の表を当てず、欄の無い期間は "?"
+  const withSolo = done.some((item) => item.row.schedule.solo) || done.length < parts.length;
+  const kinds = withSolo ? ['regular', 'solo'] : ['regular'];
+  const schedule = {};
+  for (const kind of kinds) {
+    const days = [];
+    for (const { range, row, offset } of parts) {
+      const label = `${range.key}の料金表`;
+      for (let n = range.start; n <= range.end; n += 1) {
+        const date = fromDayNumber(n);
+        if (!row) {
+          days.push({ date, table: '?', label: `${label}（読めない）`, reason: 'period_unknown' });
+          continue;
+        }
+        const partOf = row.schedule[kind];
+        if (!partOf) {
+          days.push({ date, table: '?', label: `${label}（1名様の料金は公式の表に無い）`, reason: 'period_unknown' });
+          continue;
+        }
+        const period = partOf.periods.find((item) => (item.from === null || item.from <= date) && (item.to === null || date <= item.to));
+        const table = period ? period.table : partOf.base;
+        if (table === '?') days.push({ date, table: '?', label: period?.label ?? `${label}（1名様は公式の表から決まらない）`, reason: period?.reason ?? 'period_unknown' });
+        else if (Number.isInteger(table)) days.push({ date, table: offset + table, label });
+        else return unknown(id, 'conversion_error', `range-columns-table ${JSON.stringify(table)}`);
+      }
+    }
+    schedule[kind] = { base: '?', periods: periodsFromDays(days) };
+  }
+  // どの期間からも指されない表は外し、同じ表はまとめる（指されない表は検査に通らない）
+  const used = [...new Set(Object.values(schedule).flatMap((item) => item.periods.map((period) => period.table)).filter(Number.isInteger))].sort((a, b) => a - b);
+  if (!used.length) return unknown(id, 'notice_unclear', 'range-columns-all-days-unknown');
+  const { tables, index } = dedupeTables(used.map((at) => raw[at]));
+  for (const item of Object.values(schedule)) {
+    for (const period of item.periods) if (Number.isInteger(period.table)) period.table = index[used.indexOf(period.table)];
+    item.periods = mergePeriods(item.periods);
+  }
+  const row = { id, status: 'priced', tables, schedule };
+  for (const key of RANGE_SAME) if (done[0].row[key] !== undefined) row[key] = structuredClone(done[0].row[key]);
+  row.notices = dedupeNotices([
+    ...ranges.map((range) => ({ text: `${range.key}の料金表（公式の料金表 PDF）`, from: range.from, to: range.to })),
+    ...(row.notices ?? []),
+  ]);
+  return row;
+}
+
 // ---- 全店 ----
 
 // 店を読んだ日（日本時間 "YYYY-MM-DD"）: 店の checked_at、無ければ元データの updated_at（どちらも UNIX 秒）、どちらも無ければ today
@@ -1324,6 +1590,11 @@ export function convertShop(id, shop, { today, readDate = readDateOf(shop, { tod
   // soloColumns: 「会員(1名様利用)」などの 1 名様の列・1 名様のページも読む（v3 だけ。v2 は変えない）
   const converted = convertManeki(shop.tables, { ...shop, notices: [], news: [] }, { today: readDate, commonLooks: looks, explicitDays: true, soloColumns: true });
   if (converted.reason) {
+    // 曜日の見出しの代わりに期間の見出しを並べた表（年末年始など）は、期間ごとに読む（rowFromRangeColumns）
+    if (converted.reason === 'no-day-heads') {
+      const ranged = rowFromRangeColumns(id, shop, day, looks, cautions);
+      if (ranged) return ranged;
+    }
     if (converted.reason === 'tax-excluded') return unknown(id, 'tax_excluded', converted.reason);
     return unknown(id, 'unreadable', converted.reason);
   }
