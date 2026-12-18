@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
-import { convertKanShop } from '../scripts/web/ocr.js';
+import { convertKanShop, todayJst } from '../scripts/web/ocr.js';
 import { checkLines, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import { buildRow, convertKan as convertKanAt, convertShop as convertShopAt, kanLastSeen, readDateOf, readOne, readShop } from '../scripts/v3/kan.mjs';
 
@@ -50,16 +50,24 @@ test('v2: 今の元データから convert.mjs と同じ手順で作った kan.j
   const source = JSON.parse(readFileSync(SOURCE, 'utf8'));
   const fields = ['regular', 'solo', 'week', 'flat', 'minStay', 'alerts', 'source_rates'];
   const isEmpty = (value) => value === undefined || value === null || (Array.isArray(value) && !value.length);
-  const shops = {};
-  for (const [id, shop] of Object.entries(source.shops)) {
-    if (shop.chain !== 'カラオケ館') continue;
-    const converted = convertKanShop(shop, { today: TODAY, now: source.updated_at });
-    if (converted.reason || implausiblePrice(converted)) continue;
-    shops[id] = { checked_at: shop.checked_at };
-    for (const field of fields) if (!isEmpty(converted[field])) shops[id][field] = converted[field];
-  }
-  const made = Buffer.from(JSON.stringify({ updated_at: source.updated_at, shops }), 'utf8');
-  assert.ok(made.equals(readFileSync(BUILD)), 'v2 の出力が build/kan.json と違います');
+  const make = (now) => {
+    const shops = {};
+    for (const [id, shop] of Object.entries(source.shops)) {
+      if (shop.chain !== 'カラオケ館') continue;
+      const converted = convertKanShop(shop, { today: todayJst(process.env, now * 1000), now });
+      if (converted.reason || implausiblePrice(converted)) continue;
+      shops[id] = { checked_at: shop.checked_at };
+      for (const field of fields) if (!isEmpty(converted[field])) shops[id][field] = converted[field];
+    }
+    return Buffer.from(JSON.stringify({ updated_at: source.updated_at, shops }), 'utf8');
+  };
+  // convert.mjs は時計の今（と JST の今日）で変換する（14 日画像を確かめていない店を外す）。build/kan.json は、
+  // 元データを書いた時刻か、この試験の少し前（同じ流れの convert.mjs。1 時間前まで）に変換したもの。
+  // 元データの時刻だけで比べると、元データが 14 日より古い日（OCR が続けて止まった・時計を先にずらして流す future-tests.yml）に、
+  // convert.mjs は古い店を外し、この試験は外さないので、時計だけで落ちた（2026-12-17 の先の日付の試験）
+  const clock = Math.floor(Date.now() / 1000);
+  const build = readFileSync(BUILD);
+  assert.ok([source.updated_at, clock, clock - 3600].some((now) => make(now).equals(build)), 'v2 の出力が build/kan.json と違います');
 });
 
 // ---- 実データ ----
