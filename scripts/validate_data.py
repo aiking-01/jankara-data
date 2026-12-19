@@ -2197,6 +2197,28 @@ def _v3_expiry(label: str, text, today: date, expired: list, soon: list) -> None
         soon.append(f"{label}（{text}）")
 
 
+def _v3_holiday_cover_alert(holidays: dict, settings, today: date) -> str | None:
+    """祝日の一覧（holidays.years）が、今日から予約の先（settings.horizon_days）と知らせの余裕（V3_POLICY_NOTICE_DAYS）までを覆うか。
+    覆わなければ知らせの文。common.mjs は、一覧に今年が無いと common を作らない（v3 が止まる）。来年が無いときの common.mjs の
+    警告は ::warning:: だけで、人の手の無い運用では誰も気づかないので、ここで知らせる（期限の 90 日ほど前から。PLAN 8.2「祝日の一覧」）。
+    年は足さない: 翌年の春分・秋分は前の年の 2 月の官報で決まり、その前に足すと推測になる。"""
+    years = [year for year in (holidays.get("years") or []) if isinstance(year, int) and not isinstance(year, bool)]
+    if not years:
+        return f"v3: {V3_POLICIES} の holidays.years を読めません。祝日の一覧が無いと common が作れません"
+    horizon = settings.get("horizon_days") if isinstance(settings, dict) else None
+    if not isinstance(horizon, int) or isinstance(horizon, bool) or horizon < 0:
+        horizon = 60
+    last = max(years)
+    if today.year not in years:
+        return (f"v3: 祝日の一覧（{V3_POLICIES} の holidays.years）に今年（{today.year}）が無いので、common が作れず v3 が止まっています。"
+                "内閣府の「国民の祝日」の一覧で確かめて年を足してください")
+    if (today + timedelta(days=horizon + V3_POLICY_NOTICE_DAYS)).year > last:
+        return (f"v3: 祝日の一覧（{V3_POLICIES} の holidays.years）が {last + 1} 年を含みません。{last + 1}-01-01 から common が作れず "
+                f"v3 が止まります（その前から、予約の先の {last + 1} 年の日は祝日を言えません）。内閣府の「国民の祝日」の一覧"
+                f"（{last + 1} 年の春分・秋分は {last} 年 2 月の官報）で確かめて、holidays.years に足してください")
+    return None
+
+
 def _v3_policy_alerts(root: Path, today: date) -> list[str]:
     """規則・祝日の一覧の根拠の期限（IFAIL-04）。過ぎると common.mjs が規則を unknown にし、警告を出すだけで終わる。"""
     path = root / V3_POLICIES
@@ -2224,6 +2246,9 @@ def _v3_policy_alerts(root: Path, today: date) -> list[str]:
     if soon:
         alerts.append(f"v3: 規則の根拠の期限が {V3_POLICY_NOTICE_DAYS} 日以内です（{len(soon)} 件）: "
                       f"{'、'.join(soon[:10])}。過ぎると common で unknown になります")
+    cover = _v3_holiday_cover_alert(holidays, doc.get("settings"), today)
+    if cover:
+        alerts.append(cover)
     if "expires" in holidays:
         late, near = [], []
         _v3_expiry("祝日の一覧の照合", holidays["expires"], today, late, near)

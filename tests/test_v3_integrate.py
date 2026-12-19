@@ -503,11 +503,37 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertTrue(any(m.startswith("v3/bigecho: 金額のある店が v2 の公開より大きく少ない（1 / v2 40 店）")
                             and "主な理由は壊れによる不明" in m for m in report.alerts), report.alerts)
 
-    def write_policies(self, rules: dict, holidays_expires="2027-06-30"):
+    def write_policies(self, rules: dict, holidays_expires="2027-06-30", years=(2026, 2027), settings=None):
         path = self.root / "data" / "v3" / "policies.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"holidays": {"years": [2026], "expires": holidays_expires},
-                                    "chains": {"kan": {"rules": rules}}}), encoding="utf-8")
+        doc = {"holidays": {"years": list(years), "expires": holidays_expires}, "chains": {"kan": {"rules": rules}}}
+        if settings is not None:
+            doc["settings"] = settings
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_holiday_years_that_do_not_cover_the_horizon_are_alerted(self):
+        # PLAN 8.2「祝日の一覧」: 一覧に今年が無いと common.mjs が common を作らない（v3 が止まる）。来年が無いときの common.mjs の
+        # 警告は ::warning:: だけなので、予約の先（horizon_days）と余裕の 30 日が一覧の外に出た日から、検査が知らせる
+        self.write_policies({}, holidays_expires="2099-12-31", years=(2027, 2028), settings={"horizon_days": 60})
+        self.assertEqual(v._v3_policy_alerts(self.root, date(2028, 10, 2)), [])  # 10/2 + 90 日 = 12/31
+        alerts = v._v3_policy_alerts(self.root, date(2028, 10, 3))
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertIn("2029 年を含みません", alerts[0])
+        self.assertIn("2029-01-01 から common が作れず", alerts[0])
+        alerts = v._v3_policy_alerts(self.root, date(2029, 1, 1))
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertIn("今年（2029）が無い", alerts[0])
+        # horizon_days が無い・形の違う値は 60 日として読む
+        self.write_policies({}, holidays_expires="2099-12-31", years=(2027, 2028), settings={"horizon_days": "x"})
+        self.assertEqual(v._v3_policy_alerts(self.root, date(2028, 10, 2)), [])
+        self.assertEqual(len(v._v3_policy_alerts(self.root, date(2028, 10, 3))), 1)
+        # 長い horizon_days は、その分早く知らせる
+        self.write_policies({}, holidays_expires="2099-12-31", years=(2027, 2028), settings={"horizon_days": 120})
+        self.assertTrue(v._v3_policy_alerts(self.root, date(2028, 8, 4)))
+        self.assertEqual(v._v3_policy_alerts(self.root, date(2028, 8, 2)), [])
+        # 年を読めないときも知らせる（common が作れない）
+        self.write_policies({}, holidays_expires="2099-12-31", years=())
+        self.assertTrue(any("holidays.years を読めません" in m for m in v._v3_policy_alerts(self.root, date(2028, 1, 1))))
 
     def test_policy_expiry_is_alerted_before_and_after_the_date(self):
         # IFAIL-04: 規則の根拠の期限を過ぎると common が unknown に変わる。過ぎた日も、近づいた日も知らせる
