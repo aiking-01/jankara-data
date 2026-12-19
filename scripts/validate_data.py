@@ -980,6 +980,8 @@ def _utahiro_built(item, key, issues):
 
 # カラオケ館の今の画像の印（ocr/plan.py）。sha256 か、画像がないときの印
 KAN_LATEST_KEY = re.compile(r"[0-9a-f]{64}|missing|not-image")
+# カラオケ館の読んだ画像の URL（店番号と画像の番号。ocr/plan.py の KAN_IMAGE_URL と同じ）
+KAN_IMAGE_URL = re.compile(r"https://karaokekan\.net/shop2price/image/([0-9]+)/(0|[1-9][0-9]{0,8})")
 
 
 def _ocr(item, old, key, issues):
@@ -992,11 +994,18 @@ def _ocr(item, old, key, issues):
     if not isinstance(reads, list) or not 1 <= len(reads) <= 2:
         issues.append(f"{key}: OCR 回数が不正")
         return
+    # カラオケ館は、公式の店ページが 30 分料金のタブに見せている画像を読む（2026-12-20。告知の画像のことがあり、表が無い）。
+    # 表の無い読み取りは、変換（scripts/v3/kan.mjs の readNotice）が決まった 1 つの告知の文と 2 回の一致を確かめたときだけ使い、金額は出さない
+    table_required = item.get("chain") != "カラオケ館"
     for read in reads:
-        if not isinstance(read, str) or not 20 <= len(read) <= 200000 or "<table" not in read.lower():
+        if not isinstance(read, str) or not 20 <= len(read) <= 200000 or (table_required and "<table" not in read.lower()):
             issues.append(f"{key}: OCR が料金表 HTML を返していません")
             break
     url = item.get("url")
+    if item.get("chain") == "カラオケ館":
+        found = KAN_IMAGE_URL.fullmatch(url) if isinstance(url, str) else None
+        if not found or key != f"kan-{found.group(1)}":
+            issues.append(f"{key}: OCR 取得元 URL がその店の料金の画像ではありません")
     if url and (urlsplit(url).scheme != "https" or urlsplit(url).hostname not in (
         "karaokekan.net", "karaokekan.jp", "www.karaokemanekineko.jp")):
         issues.append(f"{key}: OCR 取得元 URL が不正")

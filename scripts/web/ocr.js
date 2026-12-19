@@ -433,8 +433,14 @@ export function convertKanOcr(reads, { today = todayJst() } = {}) {
 
 const timeOf = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
 
-// 読み取る画像の番号（ocr/plan.py の KAN_IMAGE の末尾。30 分料金のタブの画像とは限らない）
-export const KAN_READ_IMAGE = 0;
+// 読み取った画像の番号（ocr.json の店の url の末尾 .../shop2price/image/<店番号>/<番号>）。2026-12-20 から ocr/plan.py は、
+// 公式の店ページが 30 分料金のタブに見せている画像（tabs[0]）を取って読む（前は番号 0 だけ）。url の形が違えば null。
+// url の欄の無い記録は番号 0 とみなす（前の読み方。検査 validate_data.py の _ocr は、館の記録に店の画像の url を求める）
+export function kanReadImage(shop) {
+  if (shop?.url === undefined) return 0;
+  const found = /^https:\/\/karaokekan\.net\/shop2price\/image\/(\d+)\/(0|[1-9]\d{0,8})$/.exec(typeof shop?.url === 'string' ? shop.url : '');
+  return found ? Number(found[2]) : null;
+}
 // 公式の店ページが 30 分料金のタブに今見せている画像が、読み取った画像だと確かめられた店だけ配る（2026-12-10）。
 // ocr.json の page は ocr/plan.py が店ページから読んだ記録（checked_at＝確かめた時刻、tabs＝料金のタブの画像の番号（2〜8 個）。
 // 読めなかったときは tabs の代わりに error）。次のどれかなら理由を返す（画像の中身は読んでいないので、告知とは断定しない）。
@@ -444,7 +450,7 @@ export const KAN_READ_IMAGE = 0;
 //   page-unread   店ページを読めなかった（error の鍵がある。tabs があっても読めなかった扱い）
 //   page-stale    確かめた時刻が STALE_DAYS を過ぎている（または未来）
 //   page-tabs     料金のタブが 3 つではない（30 分料金・フリータイム料金・店舗限定の並びと確かめられない）
-//   page-image    30 分料金のタブの画像が、読み取った画像ではない
+//   page-image    30 分料金のタブの画像が、読み取った画像（url の番号）ではない（タブの画像が替わって、まだ取れていない・読めていない店）
 export function kanPageProblem(shop, now = Math.floor(Date.now() / 1000)) {
   const page = shop?.page;
   const isObject = page && typeof page === 'object' && !Array.isArray(page);
@@ -467,8 +473,9 @@ export function kanPageProblem(shop, now = Math.floor(Date.now() / 1000)) {
   if (page.tabs.length !== 3) {
     return { reason: 'page-tabs', detail: `公式のページの料金のタブが 3 つではありません（${page.tabs.length} 個）` };
   }
-  if (page.tabs[0] !== KAN_READ_IMAGE) {
-    return { reason: 'page-image', detail: `公式のページが 30 分料金のタブに、読み取った料金表（番号 ${KAN_READ_IMAGE}）とは別の画像（番号 ${page.tabs[0]}）を見せています。画像の中身は読んでいません（期間の料金の告知の画像のことがあります）` };
+  const read = kanReadImage(shop);
+  if (page.tabs[0] !== read) {
+    return { reason: 'page-image', detail: `公式のページが 30 分料金のタブに、読み取った画像（番号 ${read ?? '不明'}）とは別の画像（番号 ${page.tabs[0]}）を見せています。その画像はまだ読めていません` };
   }
   return null;
 }

@@ -32,11 +32,14 @@
 //    朝の表の「ドリンクバー付」の下だけの「学生」、帯の後ろの「土・日・祝(9:00~18:00)」（広いだけ）、
 //    ダーツのフリータイムの注記、学生が 3 時間パックと同料金になる日の注記（学生の列を "?"）。
 //    資料: jankara/docs/_work/intensive/chain-kan-ocr.md
+// 7. 30 分料金のタブの告知の画像（2026-12-20。ocr/plan.py はタブが見せている画像を読む）: 2 回の読み取りが、どちらも決まった 1 文
+//    「〜までの料金につきましては、店舗に直接お問い合わせください。」だけで期間が同じなら、画像を確かめた日が期間の中のとき contact_only、
+//    前は period_no_table、後は notice_unclear（readNotice・noticeRow。scripts/v3/POLICIES.md 2.5）。料金表の画像は、番号に関わらず同じ読み
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { convertKanShop, kanPageProblem, todayJst, withoutPeriods } from '../web/ocr.js';
+import { convertKanShop, kanPageProblem, kanReadImage, periodDays, todayJst, withoutPeriods } from '../web/ocr.js';
 import { CUSTOMERS, dedupeTables, jstDate, labelToDays, parseWindow, unknownOrder, writeLines } from './lib.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -935,9 +938,67 @@ export function readDateOf(shop, { updatedAt = null, today = todayJst() } = {}) 
   return today;
 }
 
+// ---- 30 分料金のタブの告知の画像（2026-12-20） ----
+// 公式の店ページが 30 分料金のタブに、料金表の代わりに「2026年11月27日〜2027年1月11日までの料金につきましては、店舗に直接お問い合わせください。」
+// の画像を見せる店がある（2026-12-10 に 3 店で確かめた。同じ画像を多くの店が使う）。ocr/plan.py はタブが見せている画像を取って 2 回読む。
+// 2 回の読み取りの文が、どちらもこの 1 つの文だけ（タグ・空白を除き NFKC）で、期間（始めと終わりの日付）が同じときだけ告知と読む。
+// ほかの文が 1 文字でもあれば告知と読まない（その店は配らないまま。readNotice は null）
+const NOTICE_DATE = String.raw`(?:(\d{4})[年/])?(\d{1,2})[月/](\d{1,2})日?(?:\([月火水木金土日祝]\))?`;
+const NOTICE = new RegExp(String.raw`^${NOTICE_DATE}(?:~|〜|-|ー|から)${NOTICE_DATE}までの料金につきましては、?店舗に直接お問い?合わせ(?:ください|下さい)。?$`);
+const NOTICE_MAX_DAYS = 400; // これより長い期間は年の読み違いとみなして読まない
+const NOTICE_OVERNIGHT = 1; // 夜の帯は翌朝まで続くので、終わりの日の翌日も期間の中とみなす（ocr.js の OVERNIGHT_DAYS と同じ）
+const dayOf = (date) => Date.UTC(...date.split('-').map((part, at) => Number(part) - (at === 1 ? 1 : 0))) / (DAY_SECONDS * 1000);
+const isoOf = (day) => new Date(day * DAY_SECONDS * 1000).toISOString().slice(0, 10);
+
+// 告知の画像の 2 回の読み取りから期間を読む。readDate は画像を読んだ日（年の無い日付の年を決める基準）。
+// 告知と読めなければ null。2 回とも告知の文で期間が違えば { reason: 'notice-differ' }。読めれば { from, to }（YYYY-MM-DD）
+export function readNotice(reads, readDate) {
+  if (!Array.isArray(reads) || reads.length < 2 || !reads.every((html) => typeof html === 'string')) return null;
+  const periods = [];
+  for (const html of reads) {
+    const match = NOTICE.exec(norm(textOf(html)));
+    if (!match) return null;
+    const period = periodDays(match, readDate);
+    if (!period || period[1] - period[0] > NOTICE_MAX_DAYS) return null;
+    periods.push(period);
+  }
+  if (periods.some(([from, to]) => from !== periods[0][0] || to !== periods[0][1])) return { reason: 'notice-differ' };
+  return { from: isoOf(periods[0][0]), to: isoOf(periods[0][1]) };
+}
+
+// 料金表と読めなかった店で、読み取りが告知の画像かを見る。告知・読めない別の画像なら unknown の行、そうでなければ null（今までの理由のまま）。
+//   期間の中（読んだ日が始め〜終わりの翌日）: contact_only（公式に数字なし。期間と確かめた日を detail に）
+//   期間の前: period_no_table（期間の告知だけを見せていて、今の料金表を見せていない）
+//   期間の後: notice_unclear（終わった告知を見せたまま。読み直すまで）
+//   2 回の期間が違う・番号 0 でない画像で表も告知の文も無い: notice_unclear（unreadable は v3 の見張りが壊れに数える。番号 0 の画像は今までどおり）
+function noticeRow(id, shop, readDate) {
+  const number = kanReadImage(shop);
+  const where = `公式の店ページの 30 分料金のタブ（画像 番号 ${number}）`;
+  const row = (reason, detail) => ({ id, status: 'unknown', reason, detail: detail.slice(0, 190) });
+  const notice = readNotice(shop.reads, readDate);
+  if (notice?.reason) return { row: row('notice_unclear', `${where}の告知の 2 回の読み取りで、期間が違います`), reason: 'notice-differ' };
+  if (notice) {
+    const span = `${notice.from}〜${notice.to}`;
+    const day = dayOf(readDate);
+    if (day < dayOf(notice.from)) {
+      return { row: row('period_no_table', `${where}は、料金表の代わりに告知を見せています: ${span} の料金は店舗に直接お問い合わせ（期間の前。確かめた日 ${readDate}）`), reason: 'notice-before' };
+    }
+    if (day <= dayOf(notice.to) + NOTICE_OVERNIGHT) {
+      return { row: row('contact_only', `${where}の告知: ${span} の料金は店舗に直接お問い合わせ（2 回の読み取りが一致。確かめた日 ${readDate}）`), reason: 'notice' };
+    }
+    return { row: row('notice_unclear', `${where}は、期間（${span}）の終わった告知を見せています（確かめた日 ${readDate}）`), reason: 'notice-ended' };
+  }
+  const reads = Array.isArray(shop.reads) ? shop.reads.filter((html) => typeof html === 'string') : [];
+  if (number !== 0 && reads.length && !reads.some((html) => /<table/i.test(html))) {
+    return { row: row('notice_unclear', `${where}の画像を読みましたが、料金表とも決まった告知の文とも読めません: ${norm(textOf(reads[0])).slice(0, 60)}`), reason: 'tab-unread' };
+  }
+  return null;
+}
+
 const SHOP_REASON = {
   'image-changed': 'unreadable',
-  // 公式の店ページが 30 分料金のタブに別の画像を見せている店。期間の料金の告知の可能性があるが、画像の中身は読んでいないので断定しない。
+  // 公式の店ページが 30 分料金のタブに、読み取った画像とは別の画像を見せている店（タブの画像が替わり、まだ取れていない・読めていない）。
+  // 期間の料金の告知の可能性があるが、画像の中身は読んでいないので断定しない。
   // unreadable にすると v3 の見張り（validate_data.py の _v3_broken_reason）が壊れと数え、告知の期間のあいだ毎回 ::error:: になる
   'page-image': 'notice_unclear',
   'single-read': 'unreadable',
@@ -956,8 +1017,9 @@ export function convertShop(id, shop, { today = todayJst(), updatedAt = null, no
   // 画像の中身は読んでいないので、期間料金の告知とは断定しない。別の画像を見せている店（page-image）は notice_unclear、ほかは unreadable（理由は detail）
   const problem = kanPageProblem(shop, now);
   if (problem) return { row: unknown(problem.reason, problem.detail), reason: problem.reason };
-  const read = readShop(shop.reads, { today: readDateOf(shop, { updatedAt, today }) });
-  if (read.reason) return { row: unknown(read.reason, read.detail ?? read.reason), reason: read.reason };
+  const readDate = readDateOf(shop, { updatedAt, today });
+  const read = readShop(shop.reads, { today: readDate });
+  if (read.reason) return noticeRow(id, shop, readDate) ?? { row: unknown(read.reason, read.detail ?? read.reason), reason: read.reason };
   let built;
   try {
     built = buildRow(id, read);

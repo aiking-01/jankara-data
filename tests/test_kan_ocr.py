@@ -254,36 +254,81 @@ class PlanTests(unittest.TestCase):
         # 通信は店の数まで（画像 3 + ページ 3）
         self.assertEqual(asked + len(self.page_urls), 6)
 
-    def test_the_tab_image_number_is_recorded_as_is_and_the_image_of_a_shop_showing_another_image_is_not_fetched(self):
+    def test_the_image_the_first_tab_shows_is_fetched_and_the_same_image_is_read_once(self):
+        # 30 分料金のタブが番号 1 の画像を見せている店は、番号 1 の画像を取る（2026-12-20。前は取らなかった）
         asked, checks = self.run_main([response(jpeg())] * 3, page=lambda number: shop_page(number, (1, 4, 7)))
         self.assertEqual([checks[f"kan-{n}"]["page"]["tabs"] for n in (1, 2, 3)], [[1, 4, 7]] * 3)
-        # 30 分料金のタブが読み取る画像（番号 0）でない店は配らないので、その回の画像は取らない（通信が減る）
-        self.assertEqual((asked, [key for check in checks.values() for key in check if key != "page"]), (0, []))
-        self.assertIn("3 kan images skipped", self.output)
-        self.assertIn("0 kan shops with the read image", self.output)
+        self.assertEqual(self.image_urls, [f"https://karaokekan.net/shop2price/image/{n}/1" for n in (1, 2, 3)])
+        self.assertEqual([checks[f"kan-{n}"]["url"] for n in (1, 2, 3)], self.image_urls)
+        # 3 店とも同じ画像（告知の画像は多くの店が同じ画像を使う）。読むのは 1 店だけで、残りは merge.py が読み取りを写す
+        targets = json.loads((self.work / "targets.json").read_text(encoding="utf-8"))
+        self.assertEqual([(target["id"], target["url"]) for target in targets], [("kan-1", "https://karaokekan.net/shop2price/image/1/1")])
+        self.assertIn("2 kan images copied from the same image", self.output)
+        self.assertIn("3 kan shops with an image other than 0 in tab 1", self.output)
+        # 通信は店の数の 2 倍まで（ページ 3 + 画像 3）
+        self.assertEqual(asked + len(self.page_urls), 6)
 
-    def test_the_image_is_skipped_by_the_stored_page_record_too_but_not_when_the_page_is_unreadable_or_missing(self):
+    def test_an_image_whose_reads_are_already_stored_is_not_read_again(self):
+        data = jpeg("black")
+        key = hashlib.sha256(data).hexdigest()
+        source = {"chain": "カラオケ館", "url": "https://karaokekan.net/shop2price/image/9/1", "key": key, "reads": ["a", "b"], "checked_at": NOW}
+        tab1 = lambda number: shop_page(number, (1, 4, 7))  # noqa: E731
+        # 保存してある別の店（kan-9）が同じ画像を読んでいれば読まない（写すのは merge.py）
+        asked, checks = self.run_main([response(data)], stored={"kan-9": source}, page=tab1, shops=1)
+        self.assertEqual(json.loads((self.work / "targets.json").read_text(encoding="utf-8")), [])
+        self.assertEqual(checks["kan-1"]["key"], key)
+        self.assertIn("1 kan images copied", self.output)
+        # 写せない記録（読み取りが 1 つ・key が sha256 でない・チェーンが違う・checked_at が無い）しか無ければ読む
+        for bad in ({"reads": ["a"]}, {"key": "x"}, {"chain": "まねきねこ"}, {"checked_at": None}, {"reads": ["a", 1]}):
+            self.run_main([response(data)], stored={"kan-9": {**source, **bad}}, page=tab1, shops=1)
+            self.assertEqual(len(json.loads((self.work / "targets.json").read_text(encoding="utf-8"))), 1, bad)
+            self.assertIn("0 kan images copied", self.output)
+        # 自分の記録と同じ画像は、今までどおり読まず、写しにも数えない（url が替わっていれば merge.py が直す）
+        own = {**source, "url": "https://karaokekan.net/shop2price/image/1/0"}
+        self.run_main([response(data)], stored={"kan-1": own}, page=tab1, shops=1)
+        self.assertIn("targets: 0 images", self.output)
+        self.assertIn("0 kan images copied", self.output)
+        # 違う画像は 1 店ずつ読む
+        self.run_main([response(jpeg(color)) for color in ("red", "blue", "green")], page=lambda number: shop_page(number, (2, 5, 8)))
+        self.assertEqual(len(json.loads((self.work / "targets.json").read_text(encoding="utf-8"))), 3)
+
+    def test_the_image_follows_the_page_of_this_run_or_the_stored_page_and_the_stored_url_when_the_page_is_unreadable(self):
         now = int(time.time())
-        other = {"checked_at": now - 5 * 86400, "tabs": [1, 4, 7]}  # 古い（ページは取り直す）が、30 分料金のタブは別の画像
-        # 保存してある記録が別の画像を見せている店: ページは取り直し、画像は取らない。ページが通信の失敗でも同じ
-        for page in (lambda number: shop_page(number, (1, 4, 7)), lambda number: requests.ReadTimeout("slow")):
-            asked, _ = self.run_main([response(jpeg())], stored={"kan-1": {"page": other}}, page=page, shops=1)
-            self.assertEqual((asked, len(self.page_urls)), (0, 1))
-        # この回に番号 0 と読めたら、保存してある記録に関わらず画像を取る
-        asked, checks = self.run_main([response(jpeg())], stored={"kan-1": {"page": other}}, shops=1)
-        self.assertEqual((asked, checks["kan-1"]["page"]["tabs"]), (1, [0, 3, 6]))
-        # ページを読めなかった店（この回・保存してある記録）と、記録の無い店の画像は、今までどおり取る
-        asked, _ = self.run_main([response(jpeg())], page=lambda number: shop_page(number, panes=[]), shops=1)
-        self.assertEqual(asked, 1)
-        asked, _ = self.run_main([response(jpeg())], stored={"kan-1": {"page": {"checked_at": now - 3600, "error": "x"}}},
-                                 page=lambda number: requests.ReadTimeout("slow"), shops=1)
-        self.assertEqual(asked, 1)
-        asked, _ = self.run_main([response(jpeg())], page=lambda number: requests.ReadTimeout("slow"), shops=1)
-        self.assertEqual(asked, 1)
-        # ページを確かめて間もなく、別の画像と分かっている店: ページも画像も取らない
-        recent = {"checked_at": now - 3600, "tabs": [1, 4, 7]}
-        asked, checks = self.run_main([], stored={"kan-1": {"page": recent}}, shops=1)
+        other = {"checked_at": now - 5 * 86400, "tabs": [1, 4, 7]}  # 古い（ページは取り直す）。30 分料金のタブは番号 1
+        image = lambda n: f"https://karaokekan.net/shop2price/image/1/{n}"  # noqa: E731
+        timeout = lambda number: requests.ReadTimeout("slow")  # noqa: E731
+        # この回に読めたページの番号を取る（保存してある記録に関わらず）
+        self.run_main([response(jpeg())], stored={"kan-1": {"page": other}}, shops=1)
+        self.assertEqual(self.image_urls, [image(0)])
+        self.run_main([response(jpeg())], stored={"kan-1": {"page": other}}, page=lambda number: shop_page(number, (2, 5, 8)), shops=1)
+        self.assertEqual(self.image_urls, [image(2)])
+        # ページが通信の失敗なら、保存してあるページの記録の番号
+        self.run_main([response(jpeg())], stored={"kan-1": {"page": other}}, page=timeout, shops=1)
+        self.assertEqual(self.image_urls, [image(1)])
+        # ページを読めなかった店（この回・保存してある記録）は、前に読んだ画像（記録の url）、記録が無ければ番号 0
+        read_one = {"url": image(1), "page": {"checked_at": now - 3600, "error": "x"}}
+        self.run_main([response(jpeg())], stored={"kan-1": read_one}, page=timeout, shops=1)
+        self.assertEqual(self.image_urls, [image(1)])
+        self.run_main([response(jpeg())], stored={"kan-1": {"url": image(2)}}, page=lambda number: shop_page(number, panes=[]), shops=1)
+        self.assertEqual(self.image_urls, [image(2)])
+        for url in ("https://karaokekan.net/shop2price/image/9/1", "https://karaokekan.net/shop2price/image/1/01", 5):  # 別の店・形の違う url
+            self.run_main([response(jpeg())], stored={"kan-1": {"url": url}}, page=timeout, shops=1)
+            self.assertEqual(self.image_urls, [image(0)], url)
+        self.run_main([response(jpeg())], page=timeout, shops=1)
+        self.assertEqual(self.image_urls, [image(0)])
+        # 画像を確かめて間もない店でも、タブの番号が読んだ画像と違えば取る（番号が替わった）。同じなら取らない
+        key = hashlib.sha256(jpeg()).hexdigest()
+        recent = {"key": key, "latest_key": key, "verified_at": now - 3600, "page": {"checked_at": now - 3600, "tabs": [1, 4, 7]}}
+        asked, checks = self.run_main([response(jpeg())], stored={"kan-1": {**recent, "url": image(0)}}, shops=1)
+        self.assertEqual((asked, self.page_urls, self.image_urls), (1, [], [image(1)]))
+        self.assertEqual(checks["kan-1"]["url"], image(1))
+        asked, checks = self.run_main([], stored={"kan-1": {**recent, "url": image(1)}}, shops=1)
         self.assertEqual((asked, self.page_urls, checks), (0, [], {}))
+        # url の欄の無い記録は番号 0 を読んだもの（前の読み方）
+        asked, _ = self.run_main([], stored={"kan-1": {**recent, "page": {"checked_at": now - 3600, "tabs": [0, 4, 7]}}}, shops=1)
+        self.assertEqual(asked, 0)
+        asked, _ = self.run_main([response(jpeg())], stored={"kan-1": recent}, shops=1)
+        self.assertEqual(asked, 1)
 
     def test_an_unreadable_page_is_recorded_as_an_error_without_tabs(self):
         pages = {"1": shop_page(1, panes=[]), "2": response(b"", 404), "3": shop_page(3, (0, 3, 6))}
@@ -628,7 +673,8 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(all("tabs" in shop["page"] for shop in stored.values()), {key: shop["page"] for key, shop in stored.items()})
 
     def test_shops_whose_tab_1_is_another_image_do_not_take_the_front_of_the_order_every_run(self):
-        # 別の画像の店（kan-1・2）は画像を確かめないので、画像を確かめた時刻は進まない。それを見ると毎回先頭になり、後ろの店が届かなくなる
+        # 別の画像の店（kan-1・2）も、その画像を取って確かめた時刻が進む（2026-12-20 から。画像が読んだものと同じなら、merge.py が
+        # 記録の url をタブの番号に直す）。前は画像を取らず、画像の時刻を見ると毎回先頭になったので、ページの時刻だけを見ていた
         day, t0, key = 86400, 1_900_000_000, hashlib.sha256(jpeg()).hexdigest()
         stored = {}
         for n in range(1, 7):
@@ -640,16 +686,16 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(all(stored[f"kan-{n}"]["page"]["checked_at"] >= t0 for n in range(3, 7)),
                         {key: shop["page"]["checked_at"] - t0 for key, shop in stored.items()})
 
-    def test_the_shops_with_the_read_image_are_counted_like_the_delivery_condition(self):
-        # 保存してあるページの記録で数える店（この回は通信の失敗で読めなかった）: 14 日を過ぎた・タブが 3 つでない・error は数えない
+    def test_the_shops_with_another_image_in_the_first_tab_are_counted(self):
+        # 保存してあるページの記録で数える店（この回は通信の失敗で読めなかった）: 14 日を過ぎた・error・番号 0 は数えない
         now = int(time.time())
-        stored = {"kan-1": {"page": {"checked_at": now - 20 * 86400, "tabs": [0, 3, 6]}},      # 14 日を過ぎた
-                  "kan-2": {"page": {"checked_at": now - 5 * 86400, "tabs": [0, 3, 6, 9]}},   # タブが 3 つでない
-                  "kan-3": {"page": {"checked_at": now - 5 * 86400, "tabs": [0, 3, 6]}},      # 数える
+        stored = {"kan-1": {"page": {"checked_at": now - 20 * 86400, "tabs": [1, 3, 6]}},      # 14 日を過ぎた
+                  "kan-2": {"page": {"checked_at": now - 5 * 86400, "tabs": [1, 3, 6, 9]}},   # 数える（タブの数は問わない）
+                  "kan-3": {"page": {"checked_at": now - 5 * 86400, "tabs": [0, 3, 6]}},      # 番号 0
                   "kan-5": {"page": {"checked_at": now - 5 * 86400, "error": "x"}}}           # 読めなかった
-        page = lambda number: shop_page(number) if number == "4" else requests.ReadTimeout("slow")  # noqa: E731
+        page = lambda number: shop_page(number, (2, 5, 8)) if number == "4" else requests.ReadTimeout("slow")  # noqa: E731
         self.run_main([response(jpeg())] * 5, stored=stored, page=page, shops=5)
-        self.assertIn("2 kan shops with the read image in tab 1", self.output.splitlines()[-1])  # kan-3 とこの回に読めた kan-4
+        self.assertIn("2 kan shops with an image other than 0 in tab 1", self.output.splitlines()[-1])  # kan-2 とこの回に読めた kan-4
 
     def test_the_error_text_is_cut_by_check_page_itself(self):
         pages = {}
@@ -730,8 +776,8 @@ class PlanTests(unittest.TestCase):
         # ページが読めなかった店も、同じ鍵（後ろに固めない）
         self.assertEqual(plan.kan_order({"verified_at": 90, "page": {"checked_at": 70, "error": "x"}}), 70)
         self.assertEqual(plan.kan_order({"verified_at": True, "page": "x"}), 0)
-        # タブ 1 が番号 0 でない店は、画像を確かめないので、画像を確かめた時刻を見ない
-        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [1, 4, 7]}}), 70)
+        # タブ 1 が番号 0 でない店も、その画像を取るので、画像とページの古いほう（2026-12-20 から）
+        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [1, 4, 7]}}), 10)
         self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [0, 4, 7]}}), 10)
 
     def test_after_a_deadline_the_next_run_starts_with_the_shops_that_were_not_reached(self):
@@ -755,13 +801,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([url.rsplit("/", 1)[1] for url in self.page_urls], ["3", "4", "5", "1", "2"])
 
     def test_the_targets_line_counts_the_shops_by_what_was_found(self):
-        self.run_main([response(jpeg())] * 4, page=lambda number: shop_page(number, (0, 3, 6) if int(number) % 2 else (1, 4, 7)))
+        answers = [response(jpeg(color)) for color in ("red", "blue", "red", "green")]  # kan-3 は kan-1 と同じ画像
+        self.run_main(answers, page=lambda number: shop_page(number, (0, 3, 6) if int(number) % 2 else (1, 4, 7)))
         line = self.output.splitlines()[-1]
-        self.assertTrue(line.startswith("targets: 2 images"), line)
-        self.assertIn("2 kan images checked", line)  # ページだけの店は数えない
-        self.assertIn("2 kan images skipped", line)
+        self.assertTrue(line.startswith("targets: 3 images, 6 reads"), line)
+        self.assertIn("4 kan images checked", line)
+        self.assertIn("1 kan images copied from the same image", line)
         self.assertIn("4 kan pages checked (0 unreadable)", line)
-        self.assertIn("2 kan shops with the read image in tab 1", line)
+        self.assertIn("2 kan shops with an image other than 0 in tab 1", line)
         self.assertIn("0 kan shops not reached", line)
 
     def test_the_error_text_of_a_page_is_cut_at_200_characters(self):
@@ -1213,6 +1260,61 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(shops["kan-2"]["verified_at"], NOW - 86400)
 
 
+    def test_the_reads_of_the_same_image_are_copied_from_a_stored_shop_or_a_read_of_this_run(self):
+        image = lambda shop, n: f"https://karaokekan.net/shop2price/image/{shop}/{n}"  # noqa: E731
+        page = {"checked_at": NOW, "tabs": [1, 4, 7]}
+        # kan-2 の画像（b）を、タブが番号 1 になった kan-1 が見せている。読んでいないが、kan-2 の読み取りを写す（page は残す）
+        self.run_merge({"kan-1": {"key": "b" * 64, "at": NOW, "url": image(1, 1), "page": page}})
+        shop = self.document()["shops"]["kan-1"]
+        self.assertEqual(shop, {"chain": "カラオケ館", "url": image(1, 1), "key": "b" * 64, "reads": ["x", "y"], "checked_at": NOW - 30 * 86400,
+                                "page": page, "latest_key": "b" * 64, "verified_at": NOW})
+        # この回に読んだ別の店（kan-2 の新しい画像 c）の読み取りを、同じ画像の kan-3（記録の無い店）と kan-1 に写す
+        result = [{"id": "kan-2", "chain": "カラオケ館", "url": image(2, 2), "key": "c" * 64, "reads": ["p", "q"], "checked_at": NOW}]
+        shops = self.run_merge({"kan-2": {"key": "c" * 64, "at": NOW, "url": image(2, 2)}, "kan-3": {"key": "c" * 64, "at": NOW, "url": image(3, 1)},
+                                "kan-1": {"key": "c" * 64, "at": NOW + 1, "url": image(1, 1)}}, result)
+        self.assertEqual({key: (shops[key]["url"], shops[key]["reads"], shops[key]["verified_at"]) for key in ("kan-1", "kan-2", "kan-3")},
+                         {"kan-1": (image(1, 1), ["p", "q"], NOW + 1), "kan-2": (image(2, 2), ["p", "q"], NOW), "kan-3": (image(3, 1), ["p", "q"], NOW)})
+        self.assertEqual(shops["kan-1"]["page"], page)
+
+    def test_without_a_source_or_a_valid_url_nothing_is_copied_and_the_image_counts_as_changed(self):
+        image = "https://karaokekan.net/shop2price/image/1/1"
+        for check in ({"key": "d" * 64, "at": NOW, "url": image},                                         # 写せる読み取りが無い
+                      {"key": "b" * 64, "at": NOW},                                                       # url が無い（古い plan）
+                      {"key": "b" * 64, "at": NOW, "url": "https://karaokekan.net/shop2price/image/2/1"},  # 別の店の画像
+                      {"key": "b" * 64, "at": NOW, "url": "https://karaokekan.net/shop2price/image/1/01"},
+                      {"key": "missing", "at": NOW, "url": image}):
+            self.setUp()
+            shops = self.run_merge({"kan-1": check})
+            self.assertEqual((shops["kan-1"]["key"], shops["kan-1"]["latest_key"]), ("a" * 64, check["key"]), check)
+            self.assertNotIn("verified_at", shops["kan-1"])
+            self.assertNotIn("url", shops["kan-1"])
+        # 記録の無い店も、写せなければ作らない。まねきねこの記録からは写さない
+        self.setUp()
+        shops = self.run_merge({"kan-5": {"key": "d" * 64, "at": NOW, "url": "https://karaokekan.net/shop2price/image/5/1"},
+                                "kan-6": {"key": "pdf#1", "at": NOW, "url": "https://karaokekan.net/shop2price/image/6/1"}})
+        self.assertNotIn("kan-5", shops)
+        self.assertNotIn("kan-6", shops)
+
+    def test_the_url_follows_the_tab_when_the_same_image_moved_to_another_number(self):
+        shops = self.run_merge({"kan-2": {"key": "b" * 64, "at": NOW, "url": "https://karaokekan.net/shop2price/image/2/2"}})
+        self.assertEqual((shops["kan-2"]["url"], shops["kan-2"]["reads"], shops["kan-2"]["verified_at"]),
+                         ("https://karaokekan.net/shop2price/image/2/2", ["x", "y"], NOW))
+        # 画像が違えば url は直さない（変換は image-changed で配らない）
+        shops = self.run_merge({"kan-2": {"key": "e" * 64, "at": NOW + 5, "url": "https://karaokekan.net/shop2price/image/2/1"}})
+        self.assertEqual(shops["kan-2"]["url"], "https://karaokekan.net/shop2price/image/2/2")
+
+    def test_copyable_records(self):
+        good = {"chain": "カラオケ館", "key": "a" * 64, "reads": ["x", "y"], "checked_at": NOW}
+        self.assertTrue(merge.copyable(good))
+        for bad in ({"chain": "まねきねこ"}, {"key": "A" * 64}, {"key": "missing"}, {"reads": ["x"]}, {"reads": "xy"}, {"reads": ["x", None]},
+                    {"checked_at": 0}, {"checked_at": True}, {"checked_at": "1"}):
+            self.assertFalse(merge.copyable({**good, **bad}), bad)
+        self.assertFalse(merge.copyable(None))
+        self.assertTrue(merge.valid_url("kan-12", "https://karaokekan.net/shop2price/image/12/3"))
+        for key, url in (("kan-12", "https://karaokekan.net/shop2price/image/1/3"), ("kan-12", "http://karaokekan.net/shop2price/image/12/3"),
+                         ("kan-12", "https://karaokekan.net/shop2price/image/12/3?x"), ("kan-12", None), ("kan-12", "https://karaokekan.net/shop2price/image/12/1234567890")):
+            self.assertFalse(merge.valid_url(key, url), url)
+
 class RefreshStopTests(unittest.TestCase):
     """update.py（refresh）は、ocr.json の stopped を読むだけ。待っているあいだはカラオケ館の一覧を取り直さず、止められても ocr.json を書かない"""
 
@@ -1309,6 +1411,26 @@ class ValidateTests(unittest.TestCase):
             v._ocr({**base, "page": page}, None, "kan-1", issues)
             self.assertTrue(issues, page)
 
+    def test_kan_reads_without_a_table_are_kept_and_the_url_must_be_the_image_of_that_shop(self):
+        import validate_data as v
+
+        notice = '<div data-label="Text"><p>2026年11月27日～2027年1月11日までの料金につきましては、店舗に直接お問い合わせください。</p></div>'
+        for url in ("https://karaokekan.net/shop2price/image/1/0", "https://karaokekan.net/shop2price/image/1/12"):
+            issues = []
+            v._ocr({"chain": "カラオケ館", "reads": [notice] * 2, "url": url}, None, "kan-1", issues)
+            self.assertEqual(issues, [], url)
+        for url in (None, "https://karaokekan.net/shop2price/image/2/1", "https://karaokekan.net/shop2price/image/1/01",
+                    "https://karaokekan.jp/shop/detail/1", "https://karaokekan.net/shop2price/image/1/1234567890"):
+            issues = []
+            v._ocr({"chain": "カラオケ館", "reads": [notice] * 2, **({"url": url} if url else {})}, None, "kan-1", issues)
+            self.assertTrue(issues, url)
+        # 短すぎる読み取りと、まねきねこの表の無い読み取りは今までどおり通さない
+        issues = []
+        v._ocr({"chain": "カラオケ館", "reads": ["x"] * 2, "url": "https://karaokekan.net/shop2price/image/1/1"}, None, "kan-1", issues)
+        self.assertTrue(issues)
+        issues = []
+        v._ocr({"chain": "まねきねこ", "reads": [notice], "url": "https://www.karaokemanekineko.jp/x.pdf"}, None, "mn-1", issues)
+        self.assertTrue(issues)
 
 class WorkflowTests(unittest.TestCase):
     def test_publish_runs_even_when_no_image_changed(self):

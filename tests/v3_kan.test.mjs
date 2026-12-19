@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
 import { convertKanShop, todayJst } from '../scripts/web/ocr.js';
 import { checkLines, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
-import { buildRow, convertKan as convertKanAt, convertShop as convertShopAt, kanLastSeen, readDateOf, readOne, readShop } from '../scripts/v3/kan.mjs';
+import { buildRow, convertKan as convertKanAt, convertShop as convertShopAt, kanLastSeen, readDateOf, readNotice, readOne, readShop } from '../scripts/v3/kan.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const TODAY = '2026-11-30';
@@ -255,12 +255,12 @@ test('公式の店ページ: 30 分料金のタブが読み取った画像（番
     assert.equal(result.row.status, 'unknown', JSON.stringify(tabs));
     assert.equal(result.row.reason, 'notice_unclear');
     assert.equal(result.reason, 'page-image');
-    assert.ok(result.row.detail.length <= 190 && result.row.detail.includes('画像の中身は読んでいません'), result.row.detail);
+    assert.ok(result.row.detail.length <= 190 && result.row.detail.includes('その画像はまだ読めていません'), result.row.detail);
     assert.ok(!/告知です|期間の料金です/.test(result.row.detail), result.row.detail);
     assert.deepEqual(validateRow(result.row, { name: 'kan', idType: 'str' }), []);
   }
   assert.equal(convertShop('kan-1', { ...base, page: { ...PAGE, tabs: [1, 4, 7] } }, { today: TODAY }).row.detail,
-    '公式のページが 30 分料金のタブに、読み取った料金表（番号 0）とは別の画像（番号 1）を見せています。画像の中身は読んでいません（期間の料金の告知の画像のことがあります）');
+    '公式のページが 30 分料金のタブに、読み取った画像（番号 0）とは別の画像（番号 1）を見せています。その画像はまだ読めていません');
   // タブが 3 つでない店（30 分料金のタブが 0 でも配らない）は unreadable（新しい理由 page-tabs）
   for (const tabs of [[0, 3], [0, 3, 6, 9], [0, 1, 2, 3, 4, 5, 6, 7]]) {
     const result = convertShop('kan-1', { ...base, page: { ...PAGE, tabs } }, { today: TODAY });
@@ -671,4 +671,93 @@ test('特別期間: 期間の言葉・日付の文も、言葉の一覧に無い
   assert.equal(reasonOf(day, late('18:00~5:00', ['1ドリンク制'], ['会員', '一般'], [['12/31', '¥400', '¥540']])), 'day-label');
   assert.equal(reasonOf(day, late('18:00~5:00', ['年末年始 1ドリンク制'], ['会員', '一般'])), 'unknown-head');
   assert.equal(reasonOf(day, late('18:00~5:00', ['1ドリンク制'], ['年末年始会員', '一般'])), 'customer-head');
+});
+
+// ---- 30 分料金のタブの告知の画像（2026-12-20。ocr/plan.py はタブが見せている画像を読む）----
+
+const NOTICE_TEXT = '2026年11月27日～2027年1月11日までの料金につきましては、店舗に直接お問い合わせください。';
+const noticeRead = (text = NOTICE_TEXT) => `<div data-bbox="40 120 960 380" data-label="Text"><p>${text}</p></div>`;
+const atDay = (date) => Date.UTC(...date.split('-').map((part, at) => Number(part) - (at === 1 ? 1 : 0)), 3) / 1000;  // その日の 12:00（日本時間）
+const tabShop = (reads, { image = 1, date = '2026-12-22', tabs = [image, 4, 8] } = {}) => ({
+  chain: 'カラオケ館', url: `https://karaokekan.net/shop2price/image/66/${image}`, key: 'c'.repeat(64), latest_key: 'c'.repeat(64),
+  verified_at: atDay(date), checked_at: atDay('2026-11-01'), reads, page: { checked_at: atDay(date), tabs },
+});
+const convertAt = (shop, date) => convertShopAt('kan-66', shop, { now: atDay(date) + 3600, today: '2030-01-01' });
+
+test('告知の画像: 2 回の読み取りがどちらも決まった 1 つの文だけで、期間が同じときだけ告知と読む', () => {
+  const period = { from: '2026-11-27', to: '2027-01-11' };
+  assert.deepEqual(readNotice(both(noticeRead()), '2026-12-22'), period);
+  // 改行・タグ・全角と半角・波ダッシュの違い、曜日の括弧、年の無い日付（読んだ日に近い年）
+  for (const text of ['2026年11月27日〜2027年1月11日までの料金につきましては、<br>店舗に直接お問い合わせください。',
+    '２０２６年１１月２７日（金）～２０２７年１月１１日（月）までの料金につきましては、店舗に直接お問い合わせください',
+    '11月27日~1月11日までの料金につきましては店舗に直接お問合わせ下さい。', '2026/11/27~2027/1/11までの料金につきましては、店舗に直接お問い合わせください。']) {
+    assert.deepEqual(readNotice(both(noticeRead(text)), '2026-12-22'), period, text);
+  }
+  // ほかの文が 1 文字でもある・表がある・片方だけ告知・1 回しか読んでいない・日付が無い・ありえない日付・長すぎる期間は告知と読まない
+  for (const reads of [both(noticeRead(`${NOTICE_TEXT}年末年始は特別料金です。`)), both(noticeRead(`お知らせ${NOTICE_TEXT}`)),
+    both(`${noticeRead()}${table('11:00~18:00', [''], ['会員', '一般'], [['全日', '¥150', '¥200']])}`), [noticeRead(), noticeRead('お知らせ')],
+    [noticeRead()], both(noticeRead('までの料金につきましては、店舗に直接お問い合わせください。')),
+    both(noticeRead('2026年11月31日～2027年1月11日までの料金につきましては、店舗に直接お問い合わせください。')),
+    both(noticeRead('2026年11月27日～2028年1月11日までの料金につきましては、店舗に直接お問い合わせください。')), null, [1, 2]]) {
+    assert.equal(readNotice(reads, '2026-12-22'), null, JSON.stringify(reads));
+  }
+  assert.deepEqual(readNotice([noticeRead(), noticeRead(NOTICE_TEXT.replace('11日', '12日'))], '2026-12-22'), { reason: 'notice-differ' });
+});
+
+test('告知の画像: 期間の中は contact_only（公式に数字なし）、前は period_no_table、終わった後は notice_unclear。基準は画像を確かめた日', () => {
+  const shop = (date) => tabShop(both(noticeRead()), { date });
+  const inside = convertAt(shop('2026-12-22'), '2026-12-22');
+  assert.equal(inside.reason, 'notice');
+  assert.deepEqual(inside.row, { id: 'kan-66', status: 'unknown', reason: 'contact_only',
+    detail: '公式の店ページの 30 分料金のタブ（画像 番号 1）の告知: 2026-11-27〜2027-01-11 の料金は店舗に直接お問い合わせ（2 回の読み取りが一致。確かめた日 2026-12-22）' });
+  assert.deepEqual(validateRow(inside.row, { name: 'kan', idType: 'str' }), []);
+  // 変換する日（today・now）ではなく、画像を確かめた日で決まる（変換した日が期間の後でも、確かめ直すまで同じ）
+  assert.deepEqual(convertAt(shop('2026-12-22'), '2027-01-02').row, inside.row);
+  // 終わりの日と、その翌日（夜の帯は翌朝まで）は期間の中
+  assert.equal(convertAt(shop('2027-01-11'), '2027-01-11').row.reason, 'contact_only');
+  assert.equal(convertAt(shop('2027-01-12'), '2027-01-12').row.reason, 'contact_only');
+  const ended = convertAt(shop('2027-01-13'), '2027-01-13');
+  assert.deepEqual([ended.row.reason, ended.reason], ['notice_unclear', 'notice-ended']);
+  assert.match(ended.row.detail, /期間（2026-11-27〜2027-01-11）の終わった告知/);
+  const before = convertAt(shop('2026-11-26'), '2026-11-26');
+  assert.deepEqual([before.row.reason, before.reason], ['period_no_table', 'notice-before']);
+  assert.match(before.row.detail, /期間の前/);
+  assert.equal(convertAt(shop('2026-11-27'), '2026-11-27').row.reason, 'contact_only');
+  // 年の無い告知も、確かめた日に近い年で読む
+  const yearless = tabShop(both(noticeRead('11月27日～1月11日までの料金につきましては、店舗に直接お問い合わせください。')), { date: '2026-12-22' });
+  assert.match(convertAt(yearless, '2026-12-22').row.detail, /2026-11-27〜2027-01-11/);
+  for (const result of [ended, before]) assert.deepEqual(validateRow(result.row, { name: 'kan', idType: 'str' }), []);
+});
+
+test('告知の画像: 期間が違う・表も告知の文も無い別の画像は notice_unclear。番号 0 の画像と、画像・ページの確かめの条件は今までどおり', () => {
+  const differ = convertAt(tabShop([noticeRead(), noticeRead(NOTICE_TEXT.replace('11日', '12日'))]), '2026-12-22');
+  assert.deepEqual([differ.row.reason, differ.reason], ['notice_unclear', 'notice-differ']);
+  const other = convertAt(tabShop(both(noticeRead('年末年始の営業時間のお知らせ'))), '2026-12-22');
+  assert.deepEqual([other.row.reason, other.reason], ['notice_unclear', 'tab-unread']);
+  assert.match(other.row.detail, /料金表とも決まった告知の文とも読めません: 年末年始の営業時間のお知らせ/);
+  // 番号 0 の画像（今までの料金表の画像）で表が無ければ、今までの理由のまま（unreadable）
+  const zero = convertAt(tabShop(both(noticeRead('年末年始の営業時間のお知らせ')), { image: 0 }), '2026-12-22');
+  assert.deepEqual([zero.row.reason, zero.reason], ['unreadable', 'not-30min']);
+  // 番号 0 の画像でも、決まった告知の文なら告知
+  assert.equal(convertAt(tabShop(both(noticeRead()), { image: 0 }), '2026-12-22').row.reason, 'contact_only');
+  // 表のある読み取りが 2 回で違う別の画像は、今までの理由のまま
+  const tables = [page(day, night), page(day.replace('¥150', '¥160'), night)];
+  assert.equal(convertAt(tabShop(tables), '2026-12-22').row.reason, 'unreadable');
+  // 画像が替わって読めていない・タブが別の画像・ページが古い店は、告知でも今までどおり（告知の読みより先）
+  assert.equal(convertAt({ ...tabShop(both(noticeRead())), latest_key: 'd'.repeat(64) }, '2026-12-22').row.detail, 'image-changed');
+  assert.equal(convertAt(tabShop(both(noticeRead()), { tabs: [2, 5, 8] }), '2026-12-22').reason, 'page-image');
+  assert.equal(convertAt(tabShop(both(noticeRead())), '2027-01-22').reason, 'page-stale');
+});
+
+test('タブが番号 0 でない料金表の画像を見せている店は、同じ検証（2 回の一致・検算）で配る', () => {
+  const reads = fixtures['kan-1'].reads;
+  const zero = convertAt(tabShop(reads, { image: 0 }), '2026-12-22');
+  const two = convertAt(tabShop(reads, { image: 2, tabs: [2, 5, 8] }), '2026-12-22');
+  assert.equal(two.row.status, 'priced');
+  assert.deepEqual(two.row, zero.row);
+  // 館の全店でも、理由の数え方が分かれる
+  const result = convertKanAt({ shops: { 'kan-66': tabShop(both(noticeRead())), 'kan-67': { ...tabShop(both(noticeRead('お知らせ'))), url: 'https://karaokekan.net/shop2price/image/67/1' } } },
+    { now: atDay('2026-12-22') + 3600, today: '2030-01-01' });
+  assert.deepEqual(result.reasons, { notice: 1, 'tab-unread': 1 });
+  assert.deepEqual(result.rows.map((row) => row.reason), ['contact_only', 'notice_unclear']);
 });

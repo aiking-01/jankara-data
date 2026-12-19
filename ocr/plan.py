@@ -2,6 +2,11 @@
 """OCR で読む画像を決めて、作業フォルダに置く。
 
 対象は、カラオケ館の全店の 30 分料金の画像。前回読んだものと同じ画像（画像の sha256 で判断）は読み直さない。
+2026-12-20 から、取る画像は、公式の店ページが 30 分料金のタブ（tabs[0]）に見せている画像（.../shop2price/image/<店番号>/<番号>。
+この回に読めたページ、なければ保存してあるページの記録の番号。ページが読めなかった・記録の無い店は、前に読んだ画像（記録の url）、
+それも無ければ番号 0）。告知の画像は多くの店が同じ画像を使うので、同じ画像（sha256 が同じ）は 1 回だけ読む: 写せる読み取り（merge.copyable）が
+保存してある画像と、この回に読む画像は、2 店目からは読まず、merge.py が同じ画像の読み取りを写す。kan_checks.json の画像の記録には、取った URL（url）も書く
+（読んだ画像と同じなら merge.py が記録の url を直す）。読んだ画像の番号とタブの番号が違う店は、確かめて 2 日たっていなくても取る。
 まねきねこは対象にしない（OCR の結果を金額に使う変換がなく、PDF を取り直すだけ公式サイトへの負担になるため）。
 maneki_targets は残してあるが呼ばない。source/ocr.json に残っているまねきねこの行は消さない（消すと ocr の店数が
 大きく減り、validate_data.py が ocr.json ごと前回に戻してカラオケ館の更新も止まる）。
@@ -13,9 +18,9 @@ verified_at に移す（画像が読んだものと同じなら verified_at を�
 あわせて、店ごとに公式の店ページ（karaokekan.jp/shop/detail/<店番号>）を取り（ページを確かめて 2 日たっていない店は取らない。
 画像を確かめない店でも、ページの記録が古ければ取る）、料金のタブ（id="tabPriceCont1"〜、2〜8 個）の画像の番号
 （.../shop2price/image/<店番号>/<番号>）を読んで kan_checks.json の page（checked_at と tabs）に書く（2026-12-10）。
-このサイトは、今読んでいる画像（番号 0）ではなく、告知の画像（「期間の料金は店舗にお問い合わせください」）を 30 分料金のタブに
+このサイトは、それまで読んでいた画像（番号 0）ではなく、告知の画像（「期間の料金は店舗にお問い合わせください」）を 30 分料金のタブに
 見せていた（3 店で確認）。scripts/web/ocr.js と scripts/v3/kan.mjs は、タブがちょうど 3 つで、30 分料金のタブ（tabs[0]）の画像が、
-読み取った画像（番号 0）だと確かめられた店だけ金額を配る。
+読み取った画像（記録の url の番号）だと確かめられた店だけ金額を配る（告知の画像の読み方は scripts/v3/kan.mjs の readNotice）。
 - ページは、HTML のコメント・script・style・noscript を除いてから読む。次を全部満たすときだけ tabs を書く: 入れ物 id="tabPriceCont1"〜n が
   順に 1 つずつ（2 ≦ n ≦ 8）／各タブの見出しのボタン（data-bs-target="#tabPriceContN"、N は 1〜n）が 1 つずつで、タブがちょうど 3 つなら見出しが
   順に「30分料金」「フリータイム料金」「店舗限定」、3 つでないなら、タブ 1 の見出しが「30分料金」／料金表の区画（class に shop-card-tab-container を
@@ -53,14 +58,11 @@ verified_at に移す（画像が読んだものと同じなら verified_at を�
     達したときも、止められたとみなして記録を作る（途中で止められた回の次は、取れなかった店が failing になって先頭に並ぶため）
   - 待ちが明けた後の 1 回に取る店の上限（site_stop.quota）は、かけない。カラオケ館の実行は 3 日ごとで、普段から 1 回に全店を回すので、
     「普段の割り当て」は全店。全店の 3 分の 1 にすると、2 回目の止めの後から 14 日を超えて配られない店が出る
-- 30 分料金のタブの画像が番号 0 でない店（その店のページの記録は、この回に読めたものか保存してあるもの）は、その回の画像を取らない
-  （配らない店の画像を確かめても意味が無く、公式への通信も減る）。ページが読めなかった店・記録の無い店の画像は取る
-- 店は、確かめた時刻の古い順に回す（記録の無い店が先）。時刻は、保存してあるページの記録が別の画像（タブ 1 が番号 0 でない）の店は
-  ページを確かめた時刻（画像は確かめないので、画像の時刻は見ない。進まない画像の時刻で毎回先頭になり、後ろの店が届かなくなるのを防ぐ）、
-  それ以外は min(画像を確かめた時刻, ページを確かめた時刻)。ページが読めなかった店も、同じ鍵で普通に回る（後ろに固めない。
+- 店は、確かめた時刻の古い順に回す（記録の無い店が先）。時刻は min(画像を確かめた時刻, ページを確かめた時刻)
+  （2026-12-20 から、どの店もタブの画像を取るので、画像の時刻も進む）。ページが読めなかった店も、同じ鍵で普通に回る（後ろに固めない。
   固めると、締め切りが続く間、毎回取られない）。締め切りで届かなかった店は、次の回の先頭になる
-- 1 回の実行で増える通信は、店の数（195）回まで（画像の取得と同じ間隔 DELAY。通信の失敗の読み直し、最大 3 回を除く。
-  ページを確かめてから MIN_AGE 以内の店は取らない）
+- 1 回の実行の通信は、店ページが店の数（195）回まで、画像も店の数まで（1 店 1 枚。間隔 DELAY。通信の失敗の読み直し、最大 3 回を除く。
+  確かめてから MIN_AGE 以内の店は取らない）。12-10〜12-19 は、タブが番号 0 でない店の画像を取らなかったので約 203 回、2026-12-20 から約 390 回
 - 通信の失敗（タイムアウト、接続エラー、本文の欠け、5xx など）の店は書かない。前回の記録が残り、14 日で配られなくなる
 - 画像がもうない（404・410）か画像でない応答は、その日のうちに料金なしにする（読んだ画像と一致しない印を書く）。
   ただし、それが 1 回の実行で多い（続けて 5 店、または取った店の 1 割を超えて 5 店以上）ときは、サイトの作り替えや
@@ -92,11 +94,16 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import net  # noqa: E402
 import site_stop  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import merge  # noqa: E402  ocr/merge.py（読み取りを写せる記録の決まり copyable を同じにする）
+
 OCR_FILE = ROOT / "source" / "ocr.json"
 USER_AGENT = "jankara-price-navi/1.0 (personal price comparison)"
 DELAY = 1.0
 LONG_SIDE = 1800  # 縦長の料金表を、数字が潰れない大きさにそろえる
-KAN_IMAGE = "https://karaokekan.net/shop2price/image/{number}/0"  # 読み取る画像。公式のページが 30 分料金のタブに見せているとは限らない
+KAN_IMAGE = "https://karaokekan.net/shop2price/image/{number}/{image}"  # 読み取る画像。番号 image は、店ページの 30 分料金のタブ（tabs[0]）の画像
+# 店の記録（ocr.json の url）の形。merge.py・scripts/web/ocr.js の kanReadImage と同じ（番号は 9 桁まで）
+KAN_IMAGE_URL = re.compile(r"https://karaokekan\.net/shop2price/image/([0-9]+)/(0|[1-9][0-9]{0,8})")
 KAN_PAGE = "https://karaokekan.jp/shop/detail/{number}"
 # 店ページの料金のタブ。入れ物（div の id）は 1 から順に 2〜8 個。HTML のコメント・script・style・noscript は、先に取り除いてから読む
 PAGE_HIDDEN = re.compile(r"<!--.*?-->|<(script|style|noscript)\b[^>]*>.*?</\1\s*>", re.S | re.I)
@@ -235,15 +242,19 @@ def kan_targets() -> list[dict]:
     return [{
         "id": shop["id"],
         "chain": "カラオケ館",
-        "url": KAN_IMAGE.format(number=shop["id"].removeprefix("kan-")),
+        "url": KAN_IMAGE.format(number=shop["id"].removeprefix("kan-"), image=0),  # 取る前に、店ページの記録で決め直す（image_url）
         "key": None,  # 画像を取得してから決める
         "reads": 2,
     } for shop in shops if shop.get("chain") == "カラオケ館"]
 
 
-def recently_verified(record: dict | None, now: float) -> bool:
-    """読んだ画像と同じだと MIN_AGE 以内に確かめた店か。画像が変わってまだ読めていない店は毎回取る"""
+def recently_verified(record: dict | None, now: float, url: str | None = None) -> bool:
+    """読んだ画像と同じだと MIN_AGE 以内に確かめた店か。画像が変わってまだ読めていない店と、
+    読んだ画像（記録の url）が今取るべき画像（url。30 分料金のタブの画像）と違う店は毎回取る"""
     if not record or record.get("latest_key") != record.get("key"):
+        return False
+    # url の欄の無い記録は番号 0 の画像を読んだもの（前の読み方。scripts/web/ocr.js の kanReadImage と同じ）
+    if url is not None and record.get("url", re.sub(r"/[0-9]+$", "/0", url)) != url:
         return False
     verified = record.get("verified_at")
     return isinstance(verified, int) and now - verified < MIN_AGE
@@ -407,17 +418,15 @@ def check_page(fetcher: net.Fetcher, shop_id: str, pages: dict) -> bool:
 
 
 def kan_order(record: dict | None) -> int:
-    """回す順番の鍵（小さいほうが先）。記録の無い店が先、確かめた時刻の古い店が先。ページが読めなかった店も同じ鍵で普通に回る。
-    保存してあるページの記録が別の画像（タブ 1 が番号 0 でない）の店は、画像を確かめないので、ページを確かめた時刻だけを見る
-    （進まない画像の確かめた時刻で毎回先頭になり、後ろの店が締め切りで届かなくなるのを防ぐ）。それ以外は、画像とページの古いほう"""
+    """回す順番の鍵（小さいほうが先）。記録の無い店が先、確かめた時刻の古い店が先（画像とページの古いほう）。
+    ページが読めなかった店も同じ鍵で普通に回る。2026-12-20 から、どの店も 30 分料金のタブの画像を取るので、画像の時刻も毎回進む
+    （前は、タブが番号 0 でない店の画像を取らなかったので、その店はページの時刻だけを見ていた）"""
     record = record if isinstance(record, dict) else {}
     page = record.get("page") if isinstance(record.get("page"), dict) else {}
 
     def at(value) -> int:
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
-    if shows_other_image(page):
-        return at(page.get("checked_at"))
     return min(at(record.get("verified_at")), at(page.get("checked_at")))
 
 
@@ -435,10 +444,26 @@ def failing_shops(targets: list, stored: dict) -> set:
     return {key for key, at in orders.items() if at == 0 or at < newest - FAILING_GAP}
 
 
-def shows_other_image(page) -> bool:
-    """店ページの記録が、30 分料金のタブ（tabs[0]）に読み取る画像（番号 0）とは別の画像を見せているか"""
-    tabs = page.get("tabs") if isinstance(page, dict) else None
-    return isinstance(tabs, list) and bool(tabs) and isinstance(tabs[0], int) and not isinstance(tabs[0], bool) and tabs[0] != 0
+def tab_image(page) -> int | None:
+    """店ページの記録の、30 分料金のタブ（tabs[0]）の画像の番号。読めた記録（tabs があり error が無い）でなければ None"""
+    if not isinstance(page, dict) or "error" in page:
+        return None
+    tabs = page.get("tabs")
+    if isinstance(tabs, list) and tabs and isinstance(tabs[0], int) and not isinstance(tabs[0], bool) and tabs[0] >= 0:
+        return tabs[0]
+    return None
+
+
+def image_url(shop_id: str, page, record) -> str:
+    """取る画像の URL。店ページの記録（この回に読んだものか保存してあるもの）の 30 分料金のタブの画像。
+    ページが読めなかった・記録の無い店は、前に読んだ画像（記録の url。同じ店の形のときだけ）、それも無ければ番号 0"""
+    number = shop_id.removeprefix("kan-")
+    shown = tab_image(page)
+    if shown is None:
+        url = record.get("url") if isinstance(record, dict) else None
+        found = KAN_IMAGE_URL.fullmatch(url) if isinstance(url, str) else None
+        shown = int(found.group(2)) if found and found.group(1) == number else 0
+    return KAN_IMAGE.format(number=number, image=shown)
 
 
 def has_page_success(page) -> bool:
@@ -446,19 +471,26 @@ def has_page_success(page) -> bool:
     return isinstance(page, dict) and isinstance(page.get("tabs"), list)
 
 
-def check_kan(fetcher: net.Fetcher, target: dict, stored: dict, checks: dict, work: Path) -> bool:
-    """カラオケ館の 1 店の画像を取り、確かめた結果を checks に書く。読む対象なら画像を置いて True。"""
+def check_kan(fetcher: net.Fetcher, target: dict, stored: dict, checks: dict, work: Path, known: set | None = None) -> bool:
+    """カラオケ館の 1 店の画像（target["url"]）を取り、確かめた結果（sha256・時刻・取った URL）を checks に書く。読む対象なら画像を置いて True。
+    known は、読み取りを写せる画像の sha256（保存してある記録で写せるもの・この回に読む画像）。同じ画像は読まずに False を返し、
+    merge.py が同じ画像の読み取りを写す（告知の画像は多くの店が同じ画像を使う）。known に無い画像を読むときは known に足す"""
     data = fetch(fetcher, target["url"])
     image = kan_image(data) if data is not None else None
     if image is None:
         # 画像は取れたが料金がない。読んだ画像とは一致しない印を書き、その日のうちに料金なしにする
-        checks[target["id"]] = {"key": "missing" if data is None else "not-image", "at": int(time.time())}
+        checks[target["id"]] = {"key": "missing" if data is None else "not-image", "at": int(time.time()), "url": target["url"]}
         print(f"::warning::{target['id']}: 料金の画像がありません ({'なし' if data is None else '画像でない応答'})", flush=True)
         return False
     target["key"] = hashlib.sha256(data).hexdigest()
-    checks[target["id"]] = {"key": target["key"], "at": int(time.time())}
-    if stored.get(target["id"], {}).get("key") == target["key"]:
-        return False
+    checks[target["id"]] = {"key": target["key"], "at": int(time.time()), "url": target["url"]}
+    record = stored.get(target["id"])
+    if isinstance(record, dict) and record.get("key") == target["key"]:
+        return False  # 読んだ画像と同じ（URL が替わっていれば、merge.py が記録の url を直す）
+    if known is not None:
+        if target["key"] in known:
+            return False
+        known.add(target["key"])
     target["file"] = f"{target['id']}.jpg"
     image.save(work / target["file"], quality=92)
     return True
@@ -478,15 +510,17 @@ def main() -> None:
         (work / "targets.json").write_text("[]", encoding="utf-8")
         (work / "kan_checks.json").write_text("{}", encoding="utf-8")
         print("targets: 0 images, 0 reads, 0 failed, 0 kan images checked, 0 kan shops skipped (checked recently), "
-              "0 kan images skipped (tab 1 is not the read image), 0 kan pages checked (0 unreadable), "
-              "0 kan shops with the read image in tab 1, 0 kan shops not reached, 0 bytes", flush=True)
+              "0 kan images copied from the same image, 0 kan pages checked (0 unreadable), "
+              "0 kan shops with an image other than 0 in tab 1, 0 kan shops not reached, 0 bytes", flush=True)
         return
     stored = load_stored()
     fetcher = net.Fetcher(USER_AGENT, label="ocr/plan")
-    chosen, checks, failed, skipped, notice_skipped = [], {}, 0, 0, 0
+    chosen, checks, failed, skipped, copied = [], {}, 0, 0, 0
+    # 読み取りを写せる画像の sha256（merge.copyable と同じ決まり。同じ画像は 1 回だけ読む）
+    known = {record["key"] for record in stored.values() if merge.copyable(record)}
     page_host = urlsplit(KAN_PAGE).hostname
     # 店ページ（karaokekan.jp）と画像（karaokekan.net）は 1 つのサイトとして扱う。どちらかに断られたら、両方とも取らない
-    site_hosts = {page_host, urlsplit(KAN_IMAGE.format(number=0)).hostname}
+    site_hosts = {page_host, urlsplit(KAN_IMAGE.format(number=0, image=0)).hostname}
     refused = set()  # 断られたサイト。残りの店ページも画像も取らない
     stop_status = None  # 止められた理由（"HTTP 429" など）。あれば止めの記録を作る
     answered = denied = False  # いまの店で、断られずに答えが取れたか・断られたか（次の店の前に、続いた数へ反映する）
@@ -503,8 +537,12 @@ def main() -> None:
         return (target["chain"] == "カラオケ館" and not pages_stopped and page_host not in refused and target["id"] not in pages
                 and not recently_page_checked(stored.get(target["id"]), now))
 
+    def current_url(target) -> str:
+        """この店で取る画像の URL（店ページの記録が見せている 30 分料金のタブの画像）"""
+        return image_url(target["id"], pages.get(target["id"]) or stored_page(target), stored.get(target["id"]))
+
     def image_wanted(target) -> bool:
-        return not (target["chain"] == "カラオケ館" and recently_verified(stored.get(target["id"]), now))
+        return not (target["chain"] == "カラオケ館" and recently_verified(stored.get(target["id"]), now, current_url(target)))
 
     # 確かめた時刻の古い店から回す（締め切りで届かなかった店が、次の回の先頭になる）。同じ鍵の店は chains.json の順のまま
     targets = sorted(kan_targets(), key=lambda target: kan_order(stored.get(target["id"])))
@@ -515,7 +553,7 @@ def main() -> None:
 
     def contacts(target) -> bool:
         """この店は、いまの状態でページか画像を取りに行くか"""
-        return page_wanted(target) or (image_wanted(target) and not shows_other_image(pages.get(target["id"]) or stored_page(target)))
+        return page_wanted(target) or image_wanted(target)
 
     def not_reached(start: int) -> int:
         return sum(1 for target in targets[start:] if target["chain"] == "カラオケ館" and contacts(target))
@@ -592,17 +630,22 @@ def main() -> None:
                               f"{len(later)} 店に確かめていない印を書きます", flush=True)
                     else:
                         print(f"::warning::店のページの通信の失敗が {page_net_streak} 店続いたので、残りの店のページは取りません", flush=True)
-            if need_image and is_kan and shows_other_image(pages.get(target["id"]) or stored_page(target)):
-                # 30 分料金のタブが別の画像（告知など）の店は配らないので、画像を確かめる意味が無い
-                notice_skipped += 1
-                need_image = False
+            if is_kan:
+                # 店ページが 30 分料金のタブに見せている画像を取る（この回に読んだページ、なければ保存してあるページの記録）。
+                # 番号が替わった店は、前に確かめた時刻に関わらず取る
+                target["url"] = current_url(target)
+                need_image = image_wanted(target)
             host = urlsplit(target["url"]).hostname
             if not need_image or host in refused:
                 continue
             try:
                 if is_kan:
-                    chosen_now = check_kan(fetcher, target, stored, checks, work)
+                    chosen_now = check_kan(fetcher, target, stored, checks, work, known)
                     answered = True
+                    found = checks.get(target["id"], {}).get("key")
+                    record = stored.get(target["id"])
+                    if not chosen_now and found in known and not (isinstance(record, dict) and record.get("key") == found):
+                        copied += 1  # 同じ画像の読み取りを merge.py が写す
                     if checks.get(target["id"], {}).get("key") in ("missing", "not-image"):
                         gone.append(target["id"])
                         streak += 1
@@ -655,19 +698,17 @@ def main() -> None:
     (work / "kan_checks.json").write_text(json.dumps(checks, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     reads = sum(target["reads"] for target in chosen)
     unread = sum(1 for page in pages.values() if "tabs" not in page)
-    # 30 分料金のタブが読み取る画像（番号 0）の店。この回に読めたページか保存してあるページで、タブがちょうど 3 つ、確かめてから 14 日以内
-    # （配る条件 kanPageProblem と同じ。変換が決める画像の確かめの古さなどは見ない）
-    ready = 0
+    # 30 分料金のタブが番号 0 でない画像を見せている店（この回に読めたページか保存してあるページで、確かめてから 14 日以内）。
+    # 年末年始などの告知の画像のことが多い（2026-12-10 に 3 店で確かめた）
+    other = 0
     for target in targets:
         page = pages.get(target["id"]) or stored_page(target)
-        tabs = page.get("tabs") if isinstance(page, dict) else None
         checked = page.get("checked_at") if isinstance(page, dict) else None
         fresh = isinstance(checked, int) and not isinstance(checked, bool) and -86400 <= now - checked <= PAGE_STALE_DAYS * 86400
-        ready += bool(fresh and isinstance(tabs, list) and len(tabs) == 3 and isinstance(tabs[0], int) and not isinstance(tabs[0], bool)
-                      and tabs[0] == 0 and "error" not in page)
+        other += bool(fresh and tab_image(page) not in (None, 0))
     print(f"targets: {len(chosen)} images, {reads} reads, {failed} failed, {kan_checked} kan images checked, "
-          f"{skipped} kan shops skipped (checked recently), {notice_skipped} kan images skipped (tab 1 is not the read image), "
-          f"{len(pages)} kan pages checked ({unread} unreadable), {ready} kan shops with the read image in tab 1, "
+          f"{skipped} kan shops skipped (checked recently), {copied} kan images copied from the same image, "
+          f"{len(pages)} kan pages checked ({unread} unreadable), {other} kan shops with an image other than 0 in tab 1, "
           f"{unreached} kan shops not reached, {fetcher.bytes:,} bytes", flush=True)
 
 
