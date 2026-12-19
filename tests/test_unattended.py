@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import publish  # noqa: E402
 import seen  # noqa: E402
@@ -227,28 +229,57 @@ class QuarantineTests(unittest.TestCase):
 
 
 class RateLimitTests(unittest.TestCase):
-    def test_429_waits_and_reads_the_shop_again(self):
-        import update_prices
-        calls = []
+    """429・503 は、待たず・読み直さずに 1 回で止める（site_stop.py。以前は Retry-After を待って同じ店を読み直していた）。"""
 
+    @staticmethod
+    def session(*statuses):
         class Response:
             def __init__(self, status, headers=None):
                 self.status_code, self.headers, self.text, self.encoding = status, headers or {}, "<html></html>", None
 
-        responses = [Response(429, {"Retry-After": "7"}), Response(200)]
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise requests.HTTPError(f"HTTP {self.status_code}")
+
+        responses = [Response(status, {"Retry-After": "7"}) for status in statuses]
         session = mock.Mock()
         session.get.side_effect = lambda *args, **kwargs: responses.pop(0)
-        with mock.patch.object(update_prices, "rate_limit_waited", 0),                 mock.patch.object(update_prices.time, "sleep", side_effect=calls.append):
-            self.assertEqual(update_prices.fetch(session, 4, None), "<html></html>")
-        self.assertEqual(calls, [7])
+        return session
 
-    def test_429_beyond_the_wait_budget_stops_the_crawl(self):
+    def test_429_stops_at_once_without_waiting_or_reading_the_shop_again(self):
         import update_prices
-        session = mock.Mock()
-        session.get.return_value = mock.Mock(status_code=429, headers={})
-        with mock.patch.object(update_prices, "rate_limit_waited", update_prices.RATE_LIMIT_BUDGET),                 mock.patch.object(update_prices.time, "sleep"):
-            with self.assertRaises(update_prices.RateLimited):
+        session = self.session(429, 200)
+        with mock.patch.object(update_prices.time, "sleep") as sleep:
+            with self.assertRaises(update_prices.Throttled) as stop:
                 update_prices.fetch(session, 4, None)
+        self.assertEqual(stop.exception.status, "HTTP 429")
+        self.assertEqual(session.get.call_count, 1)  # Retry-After があっても読み直さない
+        sleep.assert_not_called()
+
+    def test_503_also_stops_at_once_but_other_5xx_are_still_read_again(self):
+        import update_prices
+        session = self.session(503, 200)
+        with mock.patch.object(update_prices.time, "sleep") as sleep:
+            with self.assertRaises(update_prices.Throttled) as stop:
+                update_prices.fetch(session, 4, None)
+            self.assertEqual((stop.exception.status, session.get.call_count), ("HTTP 503", 1))
+            sleep.assert_not_called()
+            session = self.session(500, 502, 504)  # 500・502・504 は今までどおり retries 回まで読み直して、通信の失敗
+            with self.assertRaises(requests.HTTPError):
+                update_prices.fetch(session, 4, None)
+            self.assertEqual(session.get.call_count, update_prices.RETRIES)
+            session = self.session(502, 200)
+            self.assertEqual(update_prices.fetch(session, 4, None), "<html></html>")
+            self.assertEqual(session.get.call_count, 2)
+
+    def test_403_is_a_failure_of_the_shop_and_is_not_read_again(self):
+        import update_prices
+        session = self.session(403, 200)
+        with mock.patch.object(update_prices.time, "sleep"):
+            with self.assertRaises(update_prices.Forbidden):
+                update_prices.fetch(session, 4, None)
+        self.assertEqual(session.get.call_count, 1)
+        self.assertTrue(issubclass(update_prices.Forbidden, requests.RequestException))  # 店の失敗として扱える
 
 
 class CrawlPlanTests(unittest.TestCase):

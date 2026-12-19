@@ -51,7 +51,7 @@ REFRESHED = frozenset({"jankara", "bigecho", "maneki", "megabig",
 # 名前 → 止めの記録のある元データ（source の中）
 STOP_FILES = {"utahiro": "utahiro_prices.json", "bigecho": "chain_prices.json", "maneki": "maneki_prices.json",
               "megabig": "megabig_prices.json", "joysound": "joysound_prices.json", "joyjoy": "joyjoy_prices.json",
-              "cotedazur": "cotedazur_prices.json"}
+              "cotedazur": "cotedazur_prices.json", "jankara": "prices.json", "kan": "ocr.json"}
 STOP_GRACE = 28 * 3600
 STOP_ALERT_COUNT = 3
 STOP_ALERT_HOURS = 36

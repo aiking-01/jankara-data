@@ -90,7 +90,7 @@ def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: i
     （割り当ての数ずつ、3 日かかる。G1-conv-02）。効くのは、先にする店とそうでない店が混ざるときだけ。
 
     failing_last=True なら、選んだ店のうち前から失敗している店（failing）を、そうでない店の後ろに回す（並べ替えだけで、店の集合と数は
-    変えない。site_stop.Streak を使う 6 チェーンが使う。ジャンカラ・歌広場は使わず、順番は変わらない）。"""
+    変えない。site_stop.Streak を使うチェーン（6 チェーンとジャンカラ）が使う。歌広場は使わず、順番は変わらない）。"""
     ids = list(ids)
     now = int(time.time()) if now is None else now
     loaded = state is None
@@ -117,7 +117,7 @@ def due(ids: Iterable, record: Callable[[str], dict | None], source: str, now: i
         # 公式サイトに止められた後の歌広場と 6 チェーンが使う（site_stop.quota）
         chosen = chosen[:max(0, limit)]
     if failing_last:
-        # 選んだ店のうち、前から失敗している店を後ろに回す（店の集合と数は変えない。歌広場・ジャンカラは使わない）
+        # 選んだ店のうち、前から失敗している店を後ろに回す（店の集合と数は変えない。歌広場は使わない）
         chosen = put_failing_last(chosen, failing(source, state))
     seen.attempted(state, source, chosen, now)
     if loaded and recording():

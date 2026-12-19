@@ -36,8 +36,23 @@ verified_at に移す（画像が読んだものと同じなら verified_at を�
   保存してある page が成功の記録の店にだけ、通信せずに error を書く（前回の成功の記録を残さない＝その日から配らない）。
   記録の無い店・error の店には書かない（守るべき前回の成功が無い。次の回に普通に取りに行く）。
   通信の失敗が続けて MASS_GONE 店あれば、取るのをやめるが、何も書かない（前回の記録が残り、14 日で配られなくなる）
-- 403・429・503 は断られているので、karaokekan.net（画像）と karaokekan.jp（店ページ）を 1 つのサイトとして、残りのページも画像も取らない
-  （別の経路では試さない。前回の記録は残る）
+- 403・429・503（断られた。karaokekan.net（画像）と karaokekan.jp（店ページ）は 1 つのサイトとして扱う）は、別の経路では試さず、
+  前回の記録を残す。決まりは scripts/site_stop.py（ほかのチェーンと同じ）:
+  - 429・503 は 1 回で止められたとみなす。403 は店ごとの失敗（failed に数える）で、別々の店で FORBIDDEN_IN_A_ROW 店続いたときだけ
+    止められたとみなす（site_stop.Streak。同じ店のページと画像の 403 は 1 店。
+    ページと画像のどちらかが 403 でない答えを返した店があれば数え直す。403 を返した店の画像は、同じ回には取らない）。
+    1 回の 403 が MAX_FORBIDDEN_IN_RUN に達したら残りは取らない（止めの記録は作らない。::warning::）
+  - 止められたら、その回の残りのページも画像も取らず、記録 site_stop.after_stop を kan_checks.json の最上位の "stopped" に入れる。
+    merge.py が source/ocr.json の最上位の stopped に移す（書くのは OCR の流れ＝この plan.py と merge.py だけ。update.py の refresh は読むだけ。
+    refresh も ocr.json を書くと、OCR の積みと rebase でぶつかる。scripts/push_data.sh の冒頭）。それまでに取れた店は、今まで通りに続く
+  - 待ちの時期（ocr.json の stopped が active）は、1 回も通信せず、targets.json（[]）と kan_checks.json（{}）だけ書いて終わる（merge は今の stopped を残す）
+  - 前から確かめられていない店（記録の無い店と、確かめた時刻がいちばん新しい店より FAILING_GAP 以上古い店。failing_shops）の 403 は、
+    その回の最初の答えの前でも数えない（1 回の上限 MAX_FORBIDDEN_IN_RUN には数える。site_stop.Streak の failing_never_counts）。
+    回す順（確かめた時刻の古い店が先）では、403 を返し続ける店ほど先頭に来るので、ほかのチェーンのように後ろに回す（failing_last）代わり。
+    サイト全体が止めているときは、記録の新しい店の 403 が 3 店続いた時点で止まる。その回に答えが 1 つも無いまま 403 が 1 回の上限に
+    達したときも、止められたとみなして記録を作る（途中で止められた回の次は、取れなかった店が failing になって先頭に並ぶため）
+  - 待ちが明けた後の 1 回に取る店の上限（site_stop.quota）は、かけない。カラオケ館の実行は 3 日ごとで、普段から 1 回に全店を回すので、
+    「普段の割り当て」は全店。全店の 3 分の 1 にすると、2 回目の止めの後から 14 日を超えて配られない店が出る
 - 30 分料金のタブの画像が番号 0 でない店（その店のページの記録は、この回に読めたものか保存してあるもの）は、その回の画像を取らない
   （配らない店の画像を確かめても意味が無く、公式への通信も減る）。ページが読めなかった店・記録の無い店の画像は取る
 - 店は、確かめた時刻の古い順に回す（記録の無い店が先）。時刻は、保存してあるページの記録が別の画像（タブ 1 が番号 0 でない）の店は
@@ -75,6 +90,7 @@ from PIL import Image, UnidentifiedImageError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import net  # noqa: E402
+import site_stop  # noqa: E402
 
 OCR_FILE = ROOT / "source" / "ocr.json"
 USER_AGENT = "jankara-price-navi/1.0 (personal price comparison)"
@@ -129,13 +145,27 @@ class FetchFailed(Exception):
 
 
 class Refused(Exception):
-    """公式サイトに断られた。残りの画像は取らない。"""
+    """公式サイトに断られた（403・429・503）。status は "HTTP 403" など（止められた記録に書く）。"""
+
+    def __init__(self, status: str):
+        super().__init__(status)
+        self.status = status
+        self.forbidden = status.endswith(" 403")  # 403 だけは、別々の店で続いたときに止められたとみなす（site_stop.Streak）
 
 
 def load_stored() -> dict:
     if not OCR_FILE.exists():
         return {}
     return json.loads(OCR_FILE.read_text(encoding="utf-8")).get("shops", {})
+
+
+def load_stopped():
+    """source/ocr.json の最上位の `stopped`（公式サイトに止められた記録。形は site_stop.read が確かめる）。無い・読めないときは None"""
+    try:
+        document = json.loads(OCR_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return document.get("stopped") if isinstance(document, dict) else None
 
 
 def fetch(fetcher: net.Fetcher, url: str, *, pdf: bool = False, html: bool = False):
@@ -391,6 +421,20 @@ def kan_order(record: dict | None) -> int:
     return min(at(record.get("verified_at")), at(page.get("checked_at")))
 
 
+FAILING_GAP = 86400  # 確かめた時刻が、いちばん新しい店よりこれだけ古い店は「前から確かめられていない店」（実行は 3 日ごと）
+
+
+def failing_shops(targets: list, stored: dict) -> set:
+    """前から確かめられていない店（ID）: 記録の無い店と、確かめた時刻（kan_order の鍵）が、いちばん新しい店より FAILING_GAP 以上古い店。
+    ほかのチェーンの crawl_plan.failing（seen.json の失敗の回数）の代わり（カラオケ館は seen.json を使わない）。403 を返し続ける店は、
+    記録が進まないので古いまま残り、並べ方（確かめた時刻の古い順）では毎回先頭に来る。その店の 403 を数えると、その回の最初の答えより前に
+    3 店で止められたとみなし、チェーン全体を止め続ける（待ちが 2 日・7 日・30 日と伸び、全店が配られなくなる）。
+    締め切りで届かなかった店もここに入るが、数えないだけで、回す順（先頭）は変えない"""
+    orders = {target["id"]: kan_order(stored.get(target["id"])) for target in targets if target["chain"] == "カラオケ館"}
+    newest = max(orders.values(), default=0)
+    return {key for key, at in orders.items() if at == 0 or at < newest - FAILING_GAP}
+
+
 def shows_other_image(page) -> bool:
     """店ページの記録が、30 分料金のタブ（tabs[0]）に読み取る画像（番号 0）とは別の画像を見せているか"""
     tabs = page.get("tabs") if isinstance(page, dict) else None
@@ -426,14 +470,26 @@ SHAPE_STOPPED = "店のページの形の失敗が続いたので、確かめて
 def main() -> None:
     work = Path(sys.argv[1])
     work.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    # 公式サイトに止められて待っているあいだ（site_stop.py）は、1 回も通信しない。空の targets と checks を置いて、後ろの段（read・merge）を
+    # いつも通りに流す（merge は、今の ocr.json の stopped をそのまま残す）
+    stopped, waiting = site_stop.check(load_stopped(), int(now), lambda message: print(message, flush=True), "カラオケ館")
+    if waiting:
+        (work / "targets.json").write_text("[]", encoding="utf-8")
+        (work / "kan_checks.json").write_text("{}", encoding="utf-8")
+        print("targets: 0 images, 0 reads, 0 failed, 0 kan images checked, 0 kan shops skipped (checked recently), "
+              "0 kan images skipped (tab 1 is not the read image), 0 kan pages checked (0 unreadable), "
+              "0 kan shops with the read image in tab 1, 0 kan shops not reached, 0 bytes", flush=True)
+        return
     stored = load_stored()
     fetcher = net.Fetcher(USER_AGENT, label="ocr/plan")
     chosen, checks, failed, skipped, notice_skipped = [], {}, 0, 0, 0
-    now = time.time()
     page_host = urlsplit(KAN_PAGE).hostname
     # 店ページ（karaokekan.jp）と画像（karaokekan.net）は 1 つのサイトとして扱う。どちらかに断られたら、両方とも取らない
     site_hosts = {page_host, urlsplit(KAN_IMAGE.format(number=0)).hostname}
     refused = set()  # 断られたサイト。残りの店ページも画像も取らない
+    stop_status = None  # 止められた理由（"HTTP 429" など）。あれば止めの記録を作る
+    answered = denied = False  # いまの店で、断られずに答えが取れたか・断られたか（次の店の前に、続いた数へ反映する）
     gone, streak, site_down = [], 0, False  # 画像がない・画像でない応答の店、その続いた数、サイト全体の異常か
     pages = {}  # 店ページから読んだタブの画像の番号（店ごと）。読めなかった店は error
     page_streak, page_net_streak, pages_stopped = 0, 0, False  # ページの形の失敗・通信の失敗の続いた数、ページの取得をやめたか
@@ -452,9 +508,48 @@ def main() -> None:
 
     # 確かめた時刻の古い店から回す（締め切りで届かなかった店が、次の回の先頭になる）。同じ鍵の店は chains.json の順のまま
     targets = sorted(kan_targets(), key=lambda target: kan_order(stored.get(target["id"])))
+    # 403 は、全チェーンと同じく別々の店のページ・画像で続いたときだけ「止められた」（1 店だけの 403 はその店の失敗）。429・503 は 1 回で止められたとみなす。
+    # 前から確かめられていない店（failing_shops）の 403 は数えない（1 回の上限には数える）。この並べ方では、403 を返し続ける店ほど先頭に来るため
+    forbidden = site_stop.Streak(failing=failing_shops(targets, stored), failing_never_counts=True)
     position, unreached = 0, 0
+
+    def contacts(target) -> bool:
+        """この店は、いまの状態でページか画像を取りに行くか"""
+        return page_wanted(target) or (image_wanted(target) and not shows_other_image(pages.get(target["id"]) or stored_page(target)))
+
+    def not_reached(start: int) -> int:
+        return sum(1 for target in targets[start:] if target["chain"] == "カラオケ館" and contacts(target))
+
+    def refuse(target, error: Refused, what: str) -> bool:
+        """公式サイトに断られた。残りの店のページも画像も取らないなら True（403 が 1 店だけなら False。その店の失敗で、前回の記録は残る）"""
+        nonlocal failed, stop_status, denied
+        failed += 1
+        denied = True
+        if error.forbidden:
+            if forbidden.forbidden(target["id"]):
+                stop_status = error.status
+                reason = (f"別々の店で {forbidden.count} 店続いた" if forbidden.count >= site_stop.FORBIDDEN_IN_A_ROW
+                          else f"この回は答えが 1 つも無いまま 403 が {forbidden.total} 回に達した")
+                print(f"::warning::{target['id']}: {what}が 403 で、{reason}ので、公式サイトに止められたとみなします。"
+                      "残りの店のページも画像も取りません", flush=True)
+            elif forbidden.exceeded:
+                print(f"::warning::カラオケ館: この回の 403 が {forbidden.total} 回に達したので、残りの店のページも画像も取りません"
+                      "（止めの記録は書きません）", flush=True)
+            else:
+                print(f"::warning::{target['id']}: {what}が 403 でした（別々の店で {forbidden.count} 店続いています。"
+                      f"{site_stop.FORBIDDEN_IN_A_ROW} 店続くと止められたとみなします）。この店は前回の記録を残します", flush=True)
+                return False
+        else:
+            stop_status = error.status
+            print(f"::warning::{target['id']}: {what}が {error} で、公式サイトに断られたので、残りの店のページも画像も取りません", flush=True)
+        refused.update(site_hosts)
+        return True
+
     try:
         for position, target in enumerate(targets):
+            if answered and not denied:
+                forbidden.ok()  # 前の店は、断られずに答えが取れた（同じ店のページか画像のどちらかが 403 なら、数え直さない）
+            answered = denied = False
             is_kan = target["chain"] == "カラオケ館"
             need_image = image_wanted(target)
             need_page = page_wanted(target)
@@ -465,7 +560,9 @@ def main() -> None:
                 # 公式の店ページが 30 分料金のタブに見せている画像の番号を確かめる（画像より先に）
                 had_success = has_page_success(stored_page(target))
                 try:
-                    if check_page(fetcher, target["id"], pages):
+                    done = check_page(fetcher, target["id"], pages)
+                    answered = True
+                    if done:
                         page_streak = page_net_streak = 0
                     else:
                         page_net_streak = 0
@@ -475,11 +572,10 @@ def main() -> None:
                     failed += 1
                     page_net_streak += 1
                     print(f"::warning::{target['id']}: 店のページ: {error}", flush=True)
-                except Refused as error:  # 前回の記録は残る。残りのページも画像も取らない
-                    failed += 1
-                    pages_stopped = True
-                    refused |= site_hosts
-                    print(f"::warning::{target['id']}: {page_host} に断られたので ({error})、残りの店のページも画像も取りません", flush=True)
+                except Refused as error:  # 前回の記録は残る。429・503 と、別々の店で続いた 403 は、残りのページも画像も取らない
+                    if refuse(target, error, "店のページ"):
+                        break
+                    continue  # 403 が 1 店だけ。同じ店の画像も取りに行かない（403 を返した相手に詰めて取りに行かない）
                 if max(page_streak, page_net_streak) >= MASS_GONE and not pages_stopped:
                     pages_stopped = True
                     if page_streak >= MASS_GONE:
@@ -506,6 +602,7 @@ def main() -> None:
             try:
                 if is_kan:
                     chosen_now = check_kan(fetcher, target, stored, checks, work)
+                    answered = True
                     if checks.get(target["id"], {}).get("key") in ("missing", "not-image"):
                         gone.append(target["id"])
                         streak += 1
@@ -527,10 +624,9 @@ def main() -> None:
                 failed += 1
                 print(f"::warning::{target['id']}: {error}", flush=True)
                 continue
-            except Refused as error:  # 前回の結果と記録は残る。店ページも取らない
-                failed += 1
-                refused |= site_hosts
-                print(f"::warning::{target['id']}: {host} に断られたので ({error})、残りの店のページも画像も取りません", flush=True)
+            except Refused as error:  # 前回の結果と記録は残る。429・503 と、別々の店で続いた 403 は、店のページも取らない
+                if refuse(target, error, "画像"):
+                    break
                 continue
             except net.OutOfTime:
                 raise
@@ -540,8 +636,7 @@ def main() -> None:
                 continue
             chosen.append(target)
     except net.OutOfTime:
-        unreached = sum(1 for target in targets[position:] if target["chain"] == "カラオケ館" and (
-            page_wanted(target) or (image_wanted(target) and not shows_other_image(pages.get(target["id"]) or stored_page(target)))))
+        unreached = not_reached(position)
         print(f"::warning::締め切りを過ぎたので、残りの画像は取らずに、取れた分で続けます（カラオケ館の {unreached} 店は届きませんでした。"
               "次の回は、確かめた時刻の古いその店から取ります）", flush=True)
     kan_checked = sum(1 for key in checks if key.startswith("kan-"))  # 画像を確かめた店（ページだけの店は後で足す）
@@ -552,6 +647,10 @@ def main() -> None:
         print(f"::warning::画像がない・画像でない応答が {len(gone)} 店あり、サイト全体の異常とみなして、この回の印は書きません", flush=True)
     for key, page in pages.items():  # ページの記録は、画像の記録と同じ店の記録に足す
         checks.setdefault(key, {})["page"] = page
+    if stop_status is not None:
+        # 止められた記録。merge.py が ocr.json の最上位の stopped に移す（店の鍵は "kan-…" なので "stopped" とぶつからない）
+        checks["stopped"] = site_stop.after_stop(stopped, stop_status, int(time.time()))
+        print(f"カラオケ館: {site_stop.describe(checks['stopped'])}", flush=True)
     (work / "targets.json").write_text(json.dumps(chosen, ensure_ascii=False), encoding="utf-8")
     (work / "kan_checks.json").write_text(json.dumps(checks, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     reads = sum(target["reads"] for target in chosen)

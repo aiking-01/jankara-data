@@ -6,6 +6,12 @@ https://jankara.ne.jp/shop/<number>/ の <number> を 1 から順に試し、
 見つからない番号が --stop-after 回続いた時点で走査を終える。
 料金が前回と変わった店舗には changed_at を記録する。
 
+公式サイトに止められたとき（403・429・503。site_stop.py）:
+- 429・503 は 1 回で止める（読み直さない）。店のページの 403 は、その店の失敗にして、別々の店で続けて 3 店になったとき
+  止められたとみなす（site_stop.Streak）。止められたら、その回の残りの番号を取らず、取れた店だけを保存し、
+  source/prices.json の最上位の stopped に記録して、2 日（続けば 7 日・30 日）は 1 回も通信せずに終わる。
+- 500・502・504 と通信の例外は、今までどおり読み直す。
+
 使い方:
     python update_prices.py                 # 全店更新
     python update_prices.py --start 100 --end 110 --dry-run
@@ -25,6 +31,7 @@ from pathlib import Path
 import requests
 
 import crawl_plan
+import site_stop
 from jankara_periods import UNREAD_DAYS, current_period, tables_for_day  # noqa: F401  (for_publish は publish.py が使う)
 from bs4 import BeautifulSoup, NavigableString
 
@@ -38,11 +45,7 @@ MIN_PRICE_RATIO = 0.90
 # この回数の全巡回で連続して消えていたら閉店扱いにする
 CLOSED_AFTER_MISSES = 3
 RETRIES = 3
-# 429 が返ったら待ってから同じ店を読み直す（プロキシは接続ごとに出口が変わる）。
-# 待つ時間は巡回全体で合わせてこの秒数まで。超えたら今までどおり保存せずに打ち切る
-RATE_LIMIT_BUDGET = 8 * 60
-RATE_LIMIT_WAIT = 60
-rate_limit_waited = 0
+SOURCE = "source/prices.json"  # crawl_plan・seen.py が使う名前
 ALERT_WORDS = re.compile("特別料金|年末年始|お盆|GW|ゴールデンウィーク|繁忙|特定日")
 # 特別料金の期間を言う文に続けて書かれる「N 月 M 日以降は通常料金です」も残す（v3 の変換が期間を読む）
 RESUME_SENTENCE = re.compile(r"\d{1,2}月\d{1,2}日.*通常料金")
@@ -57,8 +60,25 @@ class PageError(Exception):
     """200 が返ったのに店舗ページではなかった（メンテナンス画面など）。"""
 
 
-class RateLimited(Exception):
-    """サイトから 429 が返った。巡回を打ち切る。"""
+class Throttled(Exception):
+    """店のページが 429・503。読み直さず、その回の残りを取らない（site_stop.py）。status は "HTTP 429" など。"""
+
+    def __init__(self, status: str):
+        super().__init__(status)
+        self.status = status
+
+
+class Forbidden(requests.HTTPError):
+    """店のページが 403。その店の失敗にして、別々の店で続いたときだけ止められたとみなす（site_stop.Streak）。"""
+
+
+class Stopped(Exception):
+    """この回の残りを取らずに終える。status が "HTTP 403" などなら公式サイトに止められた（記録を書く）。
+    None なら 403 が 1 回の上限に達しただけ（記録は書かない）。そこまでの結果と、取らなかった番号（numbers を使った回）を持つ。"""
+
+    def __init__(self, status: str | None, shops: dict, failed: list, missing: list, unreached: list):
+        super().__init__(status or "403 が上限に達した")
+        self.status, self.shops, self.failed, self.missing, self.unreached = status, shops, failed, missing, unreached
 
 
 def clean(text: str) -> str:
@@ -446,25 +466,24 @@ def parse_shop(number: int, html: str, today: date | None = None) -> dict:
     }
 
 
-def retry_after(response) -> int:
-    """Retry-After（秒）があればそれに従う。なければ 60 秒。長すぎる指定は 5 分で切る"""
-    value = response.headers.get("Retry-After", "") if getattr(response, "headers", None) else ""
-    seconds = int(value) if value.isdigit() else RATE_LIMIT_WAIT
-    return max(1, min(seconds, 300))
+offline = False  # True なら通信しない（待っているあいだの --cache-dir の実行。キャッシュにある番号だけ読む）
 
 
 def fetch(session: requests.Session, number: int, cache_dir: Path | None,
           timeout: int = 30, retries: int = RETRIES) -> str | None:
-    """店舗の HTML を返す。店舗が無ければ None、通信失敗なら例外。"""
+    """店舗の HTML を返す。店舗が無ければ None、通信失敗なら例外。429・503 は Throttled、403 は Forbidden（どちらも読み直さない）。
+    500・502・504 と通信の例外は retries 回まで読み直す。"""
     cached = cache_dir / f"{number}.html" if cache_dir else None
     if cached and cached.exists():
         return cached.read_text(encoding="utf-8")
     missing = cached.with_suffix(".missing") if cached else None
     if missing and missing.exists():
         return None
+    if offline:
+        # 公式サイトに止められて待っているあいだの調整用の実行（--cache-dir）。キャッシュに無い番号は取りに行かない
+        raise requests.ConnectionError(f"{number}: 公式サイトに止められて待っているあいだなので、キャッシュに無い番号は取りに行きません")
 
     url = BASE_URL.format(number)
-    global rate_limit_waited
     attempt = 0
     while attempt < retries:
         try:
@@ -474,14 +493,8 @@ def fetch(session: requests.Session, number: int, cache_dir: Path | None,
             if attempt == retries - 1:
                 raise
         else:
-            if response.status_code == 429:
-                wait = retry_after(response)
-                if rate_limit_waited + wait > RATE_LIMIT_BUDGET:
-                    raise RateLimited(url)
-                rate_limit_waited += wait
-                print(f"  429 のため {wait} 秒待ってから読み直します", flush=True)
-                time.sleep(wait)
-                continue
+            if response.status_code in (429, 503):
+                raise Throttled(f"HTTP {response.status_code}")
             if response.status_code < 500:
                 break
             if attempt == retries - 1:
@@ -493,6 +506,8 @@ def fetch(session: requests.Session, number: int, cache_dir: Path | None,
         if missing:
             missing.touch()
         return None
+    if response.status_code == 403:
+        raise Forbidden("HTTP 403")
     if response.status_code != 200:  # 403 などを未使用番号と誤認すると閉店扱いになる
         raise requests.HTTPError(f"HTTP {response.status_code}")
     response.encoding = "utf-8"
@@ -510,6 +525,14 @@ def load_previous() -> dict[int, dict]:
 
 def now_epoch() -> int:
     return int(time.time())
+
+
+def stored_stop():
+    """元データの最上位の stopped（site_stop.py）。まだ読む前の値（site_stop.read で形を確かめる）。"""
+    try:
+        return json.loads((DATA_DIR / "prices.json").read_text(encoding="utf-8")).get("stopped")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def unrepeated(tables: list) -> list:
@@ -596,9 +619,10 @@ def csv_rows(shops: list[dict]):
                                    "" if price is None else price]
 
 
-def save(shops: list[dict], updated_at: int) -> None:
+def save(shops: list[dict], updated_at: int, stopped: dict | None = None) -> None:
+    """stopped は止められた記録（site_stop.py）。最上位の stopped（shops の前）に書く。None なら欄は付けない。"""
     DATA_DIR.mkdir(exist_ok=True)
-    payload = json.dumps({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops},
+    payload = json.dumps(site_stop.place({"schema_version": SCHEMA_VERSION, "updated_at": updated_at, "shops": shops}, stopped),
                          ensure_ascii=False, separators=(",", ":"))
     write_atomic(DATA_DIR / "prices.json", payload)
 
@@ -681,24 +705,37 @@ def prefer_before(shop: dict | None, now: int) -> int | None:
     return int(nextday.timestamp())
 
 
-def numbers_today(previous: dict[int, dict], now: int) -> list[int] | None:
+def numbers_today(previous: dict[int, dict], now: int, site: dict | None = None) -> list[int] | None:
     """今回読む店の番号。番号を順に全部読む日は None。
 
     ほかの日は、営業中の既知の店を 3 日に 1 回、古い順に読む（crawl_plan.py）。公式サイトへの
     リクエストを抑えるためで、料金はめったに変わらない。ただし、記録の表が今日の期間に当たらない店（期間タブの境を過ぎた店）は、
     境の翌日から、1 日の割り当ての中で先に読む（prefer_before。割り当ての数は変えない。FIXCONV-02）。境では全店が同時に当たるので、
-    この順は境の後に全店がそろう日（境から 3 日目）を早めない。初日に取って不明になった店を、取っていない店より後に回すだけ。"""
-    if not previous or os.environ.get("CRAWL_ALL") == "1" or time.gmtime(now).tm_wday == FULL_SWEEP_WEEKDAY:
+    この順は境の後に全店がそろう日（境から 3 日目）を早めない。初日に取って不明になった店を、取っていない店より後に回すだけ。
+
+    公式サイトに止められた後（site は止められた記録。待ちが明けても最後に止められてから site_stop.FORGET のあいだ）は、番号を順に全部読む
+    日（日曜・CRAWL_ALL=1）にせず、1 回に読む店を site_stop.quota までにする（crawl_plan.due の limit は CRAWL_ALL=1 のときも効く）。"""
+    limited = site_stop.recent(site, now)
+    if not previous or (not limited and (os.environ.get("CRAWL_ALL") == "1" or time.gmtime(now).tm_wday == FULL_SWEEP_WEEKDAY)):
         return None
     known = [number for number, shop in previous.items() if not shop.get("closed")]
-    return crawl_plan.due(known, previous.get, "source/prices.json", now,
-                          prefer_before=lambda number: prefer_before(previous.get(number), now))
+    return crawl_plan.due(known, previous.get, SOURCE, now,
+                          prefer_before=lambda number: prefer_before(previous.get(number), now),
+                          limit=site_stop.quota(site, now, len(known)),
+                          # 前から失敗している店は後ろに回す。due は古い順なので、取れないままの店ほど先頭に来る。403 を返し続ける店が先頭に
+                          # 3 店並ぶと、その回の最初の成功より前に数えられ、チェーン全体を止めてしまう（site_stop.Streak）
+                          failing_last=True)
 
 
 def sweep(start: int = 1, end: int = 2000, stop_after: int = 60, delay: float = 1.0,
           cache_dir: Path | None = None, log=print,
-          on_progress=None, numbers: list[int] | None = None) -> tuple[dict[int, dict], list[int], list[int]]:
-    """番号を順に取得し、(店舗, 取得失敗の番号, 未使用の番号) を返す。numbers を渡すとその番号だけを読む。"""
+          on_progress=None, numbers: list[int] | None = None,
+          forbidden: site_stop.Streak | None = None) -> tuple[dict[int, dict], list[int], list[int]]:
+    """番号を順に取得し、(店舗, 取得失敗の番号, 未使用の番号) を返す。numbers を渡すとその番号だけを読む。
+
+    429・503 は 1 回で、店のページの 403 は別々の店で続いたとき（forbidden。site_stop.Streak）、残りを取らずに Stopped で返す
+    （そこまでの結果を持つ）。1 回の 403 が上限に達したときも Stopped（status は None）。1 店だけの 403 は、その店の失敗。"""
+    forbidden = site_stop.Streak() if forbidden is None else forbidden
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
     previous = load_previous()
@@ -709,12 +746,28 @@ def sweep(start: int = 1, end: int = 2000, stop_after: int = 60, delay: float = 
     failed: list[int] = []
     missing: list[int] = []
     misses = 0
-    for number in (numbers if numbers is not None else range(start, end + 1)):
+    sequence = numbers if numbers is not None else range(start, end + 1)
+    for position, number in enumerate(sequence):
         if on_progress:
             on_progress(number)
+        unreached = list(numbers[position + 1:]) if numbers is not None else []  # 止まったとき、取らなかった番号
         try:
             html = fetch(session, number, cache_dir)
+            forbidden.ok()  # 403・429・503 以外の応答が取れた（未使用番号の 302・404 も）。ページが読めたかは別
             shop = parse_page(number, html) if html is not None else None
+        except Throttled as stop:
+            log(f"{number:>4}: サイトから {stop.status} が返りました。残りは取りません")
+            raise Stopped(stop.status, shops, failed, missing, unreached) from stop
+        except Forbidden as error:  # その店の失敗。別々の店で続いたときだけ、止められたとみなす
+            log(f"{number:>4}: 取得失敗 ({error})")
+            failed.append(number)
+            misses = 0
+            if forbidden.forbidden(number):
+                log(f"サイトから 403 が別々の店で {site_stop.FORBIDDEN_IN_A_ROW} 店続きました。残りは取りません")
+                raise Stopped("HTTP 403", shops, failed, missing, unreached) from error
+            if forbidden.exceeded:
+                log(f"::warning::ジャンカラ: この回の 403 が {forbidden.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
+                raise Stopped(None, shops, failed, missing, unreached) from error
         except (requests.RequestException, PageError) as error:
             log(f"{number:>4}: 取得失敗 ({error})")
             failed.append(number)
@@ -767,13 +820,19 @@ def validate(new: dict[int, dict], old: dict[int, dict]) -> None:
         raise ValueError(f"料金の件数が異常です (前回 {old_prices} → 今回 {new_prices})")
 
 
-def commit(shops: dict[int, dict], missing: list[int] | None = None) -> None:
-    """取得結果を検証して保存する。異常なら ValueError。"""
+_KEEP = object()
+
+
+def commit(shops: dict[int, dict], missing: list[int] | None = None, stopped=_KEEP) -> None:
+    """取得結果を検証して保存する。異常なら ValueError。stopped は元データに書く止められた記録（None なら欄を付けない）。
+    渡さなければ、今のファイルの記録を消さずに書き続ける。"""
     now = now_epoch()
     previous = load_previous()
     merged = merge(previous, shops, missing or [], now)
     validate(merged, previous)
-    save([merged[number] for number in sorted(merged)], now)
+    if stopped is _KEEP:
+        stopped = site_stop.read(stored_stop())
+    save([merged[number] for number in sorted(merged)], now, stopped)
 
 
 def unread_notices(shops: dict[int, dict]) -> list[int]:
@@ -803,15 +862,35 @@ def main() -> int:
     if args.cache_dir:
         args.cache_dir.mkdir(parents=True, exist_ok=True)
 
+    now = now_epoch()
+    log = lambda line: print(line, flush=True)  # noqa: E731
+    # 前に止められた記録（site_stop.py）。待つ時期なら、1 回も通信せず、元データも書き換えない。
+    # --cache-dir（解析の調整用）は、待つ時期でもキャッシュにある番号だけ読む（キャッシュに無い番号は取得失敗にして、通信しない）
+    site, waiting = site_stop.check(stored_stop(), now, log, "ジャンカラ")
+    if waiting and not args.cache_dir:
+        return 0
+    global offline
+    offline = waiting
+
+    # 店のページの 403 の数え方。前から失敗している店の一覧は、crawl_plan.due が今回の店を数える前に読む
+    forbidden = site_stop.Streak(failing=() if args.cache_dir else crawl_plan.failing(SOURCE))
+    halted: Stopped | None = None
     try:
-        numbers = None if args.cache_dir else numbers_today(load_previous(), now_epoch())
+        numbers = None if args.cache_dir else numbers_today(load_previous(), now, site)
         if numbers is not None:
             print(f"今回は {len(numbers)} 店を読みます（番号を順に全部読むのは日曜）", flush=True)
         shops, failed, missing = sweep(args.start, args.end, args.stop_after, args.delay,
-                                       args.cache_dir, lambda line: print(line, flush=True), numbers=numbers)
-    except RateLimited:
-        print("サイトから 429 が返ったため中断しました。保存していません。", file=sys.stderr)
-        return 1
+                                       args.cache_dir, log, numbers=numbers, forbidden=forbidden)
+    except Stopped as stop:
+        halted = stop
+        shops, failed, missing = stop.shops, stop.failed, stop.missing
+        # 選んだが取らなかった番号は、失敗に数えない（次の回に回す。待ちが明けた回に、選ぶ店が全部「前から失敗している店」にならないように）
+        crawl_plan.release(SOURCE, stop.unreached)
+
+    record = site
+    if halted and halted.status:
+        record = site_stop.after_stop(site, halted.status, now)
+        print(f"ジャンカラ: {site_stop.describe(record)}", flush=True)
 
     print(f"\n店舗 {len(shops)} 件 / 取得失敗 {len(failed)} 件")
     unread = unread_notices(shops)
@@ -826,14 +905,17 @@ def main() -> int:
     if failed:
         print(f"取得失敗の番号: {failed}", file=sys.stderr)
     if args.dry_run:
-        return 0
+        return 1 if halted else 0
     try:
-        commit(shops, missing)
+        commit(shops, missing, record)
     except ValueError as error:
         print(f"{error}。保存を中止しました。", file=sys.stderr)
+        if halted and halted.status:
+            # 取れた店は保存しないが、止められた記録だけは書く（書かないと翌日にまた取りに行く）。店の中身は変えない
+            site_stop.record_into(DATA_DIR / "prices.json", halted.status, now)
         return 1
     print(f"保存しました: {DATA_DIR}")
-    return 1 if failed else 0
+    return 1 if failed or halted else 0
 
 
 if __name__ == "__main__":

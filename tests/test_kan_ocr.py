@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +26,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import merge  # noqa: E402
 import net  # noqa: E402
 import plan  # noqa: E402
+import site_stop  # noqa: E402
+import update  # noqa: E402
 
 NOW = 1_800_000_000
 
@@ -174,10 +178,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(checks["kan-1"]["page"]["tabs"], [0, 3, 6])
         self.assertEqual(list(checks["kan-2"]), ["page"])
 
-    def run_main(self, answers, stored=None, page=None, shops=None):
+    def run_main(self, answers, stored=None, page=None, shops=None, stop=None):
         """館の店 kan-1.. に answers を順に返して plan.main を動かし、取った画像の URL の数と kan_checks.json を返す。
         店ページの URL には page(店番号) の答え（例外なら投げる。省略は 30 分料金のタブが番号 0 の正しいページ）を返し、
-        取った店ページの URL は self.page_urls に残す"""
+        取った店ページの URL は self.page_urls に残す。stop は source/ocr.json の最上位の stopped（公式サイトに止められた記録）"""
         targets = [dict(TARGET, id=f"kan-{n}", url=f"https://karaokekan.net/shop2price/image/{n}/0")
                    for n in range(1, (shops or len(answers)) + 1)]
         results = iter(answers)
@@ -210,6 +214,7 @@ class PlanTests(unittest.TestCase):
         with mock.patch.object(plan, "maneki_targets", return_value=[]), \
                 mock.patch.object(plan, "kan_targets", return_value=targets), \
                 mock.patch.object(plan, "load_stored", return_value=stored or {}), \
+                mock.patch.object(plan, "load_stopped", return_value=stop), \
                 mock.patch.object(plan.net, "Fetcher", Fetcher), \
                 mock.patch.object(sys, "argv", ["plan.py", str(self.work)]):
             out = io.StringIO()
@@ -297,20 +302,198 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(checks["kan-4"]["page"]["tabs"], [0, 3, 6])
 
     def test_a_refusal_by_the_page_site_stops_both_the_pages_and_the_images(self):
-        for status in (403, 429, 503):
+        # 429・503 は 1 回で止められたとみなす。403 は別々の店で 3 店続いたとき（それまでは店ごとの失敗）。どちらも、別の経路で試さず、
+        # 残りの店ページも画像も取らない（karaokekan.jp と .net は 1 つのサイト）。403 を返した店の画像は、同じ回には取らない
+        for status, shops in ((429, 1), (503, 1), (403, site_stop.FORBIDDEN_IN_A_ROW)):
             with self.subTest(status=status):
-                asked, checks = self.run_main([response(jpeg())] * 4, page=lambda number: response(b"", status))
-                self.assertEqual(len(self.page_urls), 1)  # 別の経路で試さず、残りの店ページも画像も取らない（karaokekan.jp と .net は 1 つのサイト）
+                asked, checks = self.run_main([response(jpeg())] * 4, page=lambda number: response(b"", status), stored=self.checked(4))
+                self.assertEqual(len(self.page_urls), shops)
                 self.assertEqual(asked, 0)
-                self.assertTrue(all("page" not in check for check in checks.values()))
+                self.assertEqual(list(checks), ["stopped"])  # ページの記録は、断られた店には書かない
+                self.assertEqual(checks["stopped"]["status"], f"HTTP {status}")
 
     def test_a_refusal_by_the_image_site_stops_both_the_images_and_the_pages(self):
-        for status in (403, 429, 503):
+        for status, shops in ((429, 1), (503, 1), (403, site_stop.FORBIDDEN_IN_A_ROW)):
             with self.subTest(status=status):
-                asked, checks = self.run_main([response(b"", status)] * 4)
-                self.assertEqual((asked, len(self.page_urls)), (1, 1))
+                asked, checks = self.run_main([response(b"", status)] * 4, stored=self.checked(4))
+                self.assertEqual((asked, len(self.page_urls)), (shops, shops))
                 self.assertEqual(checks["kan-1"]["page"]["tabs"], [0, 3, 6])  # 断られる前に読めたページの記録は残る
-                self.assertEqual(sorted(checks), ["kan-1"])
+                self.assertEqual(sorted(checks), sorted([f"kan-{n}" for n in range(1, shops + 1)] + ["stopped"]))
+                self.assertTrue(all("key" not in check for key, check in checks.items() if key != "stopped"))  # 画像の記録は書かない
+                self.assertEqual(checks["stopped"]["status"], f"HTTP {status}")
+
+    # ---- 公式サイトに止められたあとの待ち（scripts/site_stop.py。ほかの 6 チェーンと同じ決まり） ----
+
+    def checked(self, shops: int, days: int = 3) -> dict:
+        """前の回（days 日前）に画像もページも確かめた店 kan-1..shops の記録（前から確かめられていない店ではない）"""
+        at = int(time.time()) - days * 86400
+        return {f"kan-{n}": {"key": "a" * 64, "latest_key": "a" * 64, "verified_at": at, "page": {"checked_at": at, "tabs": [0, 3, 6]}}
+                for n in range(1, shops + 1)}
+
+    def record(self, *, at_ago=3600, wait=2 * 86400, count=1, status="HTTP 429"):
+        now = int(time.time())
+        return {"at": now - at_ago, "until": now - at_ago + wait, "count": count, "status": status}
+
+    def test_while_waiting_nothing_is_fetched_and_only_empty_files_are_written(self):
+        def explode(number):
+            raise AssertionError("待っているあいだは通信しない")
+
+        asked, checks = self.run_main([], page=explode, shops=5, stop=self.record())
+        self.assertEqual((asked, self.page_urls, checks), (0, [], {}))
+        self.assertEqual(json.loads((self.work / "targets.json").read_text(encoding="utf-8")), [])
+        self.assertIn("targets: 0 images", self.output)  # いつもの行も出す
+        self.assertIn("公式サイトに止められた", self.output)
+        self.assertIn("カラオケ館", self.output)
+        # 待ちが明けた直後（until - SLACK を過ぎた）は取りに行く（カラオケ館は日が浅くても 1 回に全店。普段の 1 回が全店のため）
+        asked, checks = self.run_main([response(jpeg())] * 3, stop=self.record(at_ago=2 * 86400))
+        self.assertEqual((asked, len(self.page_urls)), (3, 3))
+
+    def test_a_refusal_records_the_stop_and_counts_up_the_recent_ones(self):
+        for status in ("HTTP 429", "HTTP 503"):
+            code = int(status[-3:])
+            _, checks = self.run_main([response(jpeg())] * 4, page=lambda number: response(b"", code))
+            stopped = site_stop.read(checks["stopped"])
+            self.assertEqual((stopped["status"], stopped["count"]), (status, 1))
+            self.assertEqual(stopped["until"] - stopped["at"], 2 * 86400)
+            self.assertIn("公式サイトに止められた", self.output)
+        # 日の浅い前回の記録（待ちは明けている）があれば、回数が増える（7 日待つ）。前回の記録の形は ocr.json の stopped と同じ
+        _, checks = self.run_main([response(jpeg())] * 4, page=lambda number: response(b"", 429),
+                                  stop=self.record(at_ago=3 * 86400))
+        self.assertEqual((checks["stopped"]["count"], checks["stopped"]["until"] - checks["stopped"]["at"]), (2, 7 * 86400))
+        # 画像の 429 でも同じ（ページが取れた後）
+        asked, checks = self.run_main([response(b"", 429)] * 4)
+        self.assertEqual((asked, len(self.page_urls), checks["stopped"]["status"]), (1, 1, "HTTP 429"))
+
+    def test_one_forbidden_shop_is_a_failure_of_that_shop_only_and_the_run_goes_on(self):
+        # ページが 403 の店 1 つ（その店の画像は取らない）。前回の記録は残り、止めの記録は作らない
+        stored = {"kan-2": {"key": "a" * 64, "page": {"checked_at": 1, "tabs": [0, 3, 6]}}}
+        pages = lambda number: response(b"", 403) if number == "2" else shop_page(number)  # noqa: E731
+        asked, checks = self.run_main([response(jpeg())] * 4, stored=stored, page=pages)
+        self.assertEqual((asked, len(self.page_urls)), (3, 4))
+        self.assertNotIn("stopped", checks)
+        self.assertNotIn("kan-2", checks)
+        self.assertIn("1 failed", self.output)
+        # 画像が 403 の店 1 つ
+        answers = [response(jpeg()), response(b"", 403), response(jpeg()), response(jpeg())]
+        asked, checks = self.run_main(answers)
+        self.assertEqual((asked, len(self.page_urls)), (4, 4))
+        self.assertNotIn("stopped", checks)
+        self.assertEqual(sorted(checks), ["kan-1", "kan-2", "kan-3", "kan-4"])
+        self.assertNotIn("key", checks["kan-2"])  # 画像の記録は書かない（前回の記録が残る）
+        self.assertIn("1 failed", self.output)
+
+    def test_forbidden_shops_that_are_not_in_a_row_do_not_stop(self):
+        # 間に断られずに取れた店があれば数え直す（1 店おきの 403 は止められたとみなさない）
+        pages = lambda number: response(b"", 403) if int(number) % 2 else shop_page(number)  # noqa: E731
+        asked, checks = self.run_main([response(jpeg())] * 8, page=pages)
+        self.assertNotIn("stopped", checks)
+        self.assertEqual((asked, len(self.page_urls)), (4, 8))
+
+    def test_forbidden_in_a_row_in_the_pages_or_the_images_stops_with_a_record(self):
+        # ページが取れて画像が 403 の店が続く場合も、別々の店で 3 店続けば止められたとみなす（ページの成功で数え直さない）。
+        # 店は、前回の回で確かめられた店（前から確かめられていない店の 403 は数えない。下の記録の無い店）
+        self.run_main = functools.partial(self.run_main, stored=self.checked(8))
+        asked, checks = self.run_main([response(b"", 403)] * 8)
+        self.assertEqual((asked, len(self.page_urls)), (3, 3))
+        self.assertEqual(checks["stopped"]["status"], "HTTP 403")
+        self.assertEqual(checks["stopped"]["count"], 1)
+        # 2 店の後に取れた店があれば数え直し、また 3 店続いたら止める
+        answers = [response(b"", 403)] * 2 + [response(jpeg())] + [response(b"", 403)] * 5
+        asked, checks = self.run_main(answers)
+        self.assertEqual((asked, len(self.page_urls)), (6, 6))
+        self.assertEqual(checks["stopped"]["status"], "HTTP 403")
+        # 止められる前に取れた店の記録は残る
+        self.assertEqual(checks["kan-3"]["page"]["tabs"], [0, 3, 6])
+        self.assertEqual(len(checks["kan-3"]["key"]), 64)
+        del self.run_main
+        # 記録の無い店（前から確かめられていない店）だけで、答えが 1 つも無いまま 403 が 1 回の上限（MAX_FORBIDDEN_IN_RUN）に達したら、
+        # サイト全体に止められたとみなして記録を書く（店は数えないが、答えが無いので止めとする）
+        asked, checks = self.run_main([response(b"", 403)] * 12, shops=12)
+        self.assertEqual(asked, site_stop.MAX_FORBIDDEN_IN_RUN)
+        self.assertEqual(checks["stopped"]["status"], "HTTP 403")
+
+    def test_after_a_stop_in_the_middle_of_a_run_the_next_refusal_still_counts_up_the_wait(self):
+        # 途中で止められた回の次は、取れなかった店が「前から確かめられていない店」になって先頭に並ぶ。サイトがまだ 403 を返し続けるなら、
+        # 答えが 1 つも無いまま 1 回の上限に達した時点で止めとし、回数を上げる（2 日 → 7 日）。記録を書かないと、3 日ごとに 403 を受け続ける
+        now = int(time.time())
+        stored = self.checked(20, days=6)
+        for n in range(1, 11):  # 前の回に取れた 10 店（その回の途中で止められた）
+            stored[f"kan-{n}"]["verified_at"] = stored[f"kan-{n}"]["page"]["checked_at"] = now - 3 * 86400
+        self.assertEqual(plan.failing_shops([{"id": key, "chain": "カラオケ館"} for key in stored], stored),
+                         {f"kan-{n}" for n in range(11, 21)})
+        asked, checks = self.run_main([response(jpeg())] * 20, shops=20, stored=stored, page=lambda number: response(b"", 403),
+                                      stop=self.record(at_ago=3 * 86400, status="HTTP 403"))
+        self.assertEqual(len(self.page_urls), site_stop.MAX_FORBIDDEN_IN_RUN)
+        self.assertEqual((checks["stopped"]["count"], checks["stopped"]["until"] - checks["stopped"]["at"]), (2, 7 * 86400))
+        # 先頭の前から確かめられていない店が何店でも（上限の 10 回に達するのが、その店の 403 でもほかの店の 403 でも）、止めの記録を書く
+        for behind in range(0, 13):
+            with self.subTest(behind=behind):
+                rows = self.checked(20, days=3)
+                for n in range(1, behind + 1):
+                    rows[f"kan-{n}"]["verified_at"] = rows[f"kan-{n}"]["page"]["checked_at"] = now - 6 * 86400
+                _, checks = self.run_main([response(jpeg())] * 20, shops=20, stored=rows, page=lambda number: response(b"", 403),
+                                          stop=self.record(at_ago=3 * 86400, status="HTTP 403"))
+                self.assertEqual(checks.get("stopped", {}).get("count"), 2)
+                self.assertIn("公式サイトに止められたとみなします", self.output)
+        # 1 店でも答えた回は、今までどおり（前から確かめられていない店の 403 は数えず、上限で記録を書かずに止まる）
+        pages = lambda number: shop_page(number) if int(number) == 11 else response(b"", 403)  # noqa: E731
+        asked, checks = self.run_main([response(jpeg())] * 20, shops=20, stored=stored, page=pages)
+        self.assertNotIn("stopped", checks)
+        self.assertIn("この回の 403 が", self.output)
+
+    def test_too_many_forbidden_answers_in_one_run_stop_without_a_record(self):
+        # 1 店おきに 403 が続いて、数えの上限（MAX_FORBIDDEN_IN_RUN）に達したら、残りは取らない。止めの記録は作らない
+        pages = lambda number: response(b"", 403) if int(number) % 2 else shop_page(number)  # noqa: E731
+        _, checks = self.run_main([response(jpeg())] * 40, page=pages, shops=40)
+        self.assertEqual(len(self.page_urls), 2 * site_stop.MAX_FORBIDDEN_IN_RUN - 1)
+        self.assertNotIn("stopped", checks)
+        self.assertIn("::warning::カラオケ館: この回の 403 が", self.output)
+
+    def test_the_shops_fetched_before_the_stop_are_kept_in_the_checks(self):
+        # 429 で止められるまでに取れた店（画像とページ）の記録は、止めの記録と一緒に kan_checks.json に入る
+        answers = [response(jpeg()), response(jpeg()), response(b"", 429), response(jpeg())]
+        asked, checks = self.run_main(answers)
+        self.assertEqual(asked, 3)
+        self.assertEqual(sorted(checks), ["kan-1", "kan-2", "kan-3", "stopped"])
+        self.assertEqual(len(checks["kan-2"]["key"]), 64)
+        self.assertNotIn("key", checks["kan-3"])
+        self.assertEqual(checks["stopped"]["status"], "HTTP 429")
+
+    def test_a_recent_stop_does_not_limit_the_number_of_shops_in_one_run(self):
+        # カラオケ館の実行は 3 日ごとで、普段から 1 回に全店を回す（普段の割り当て＝全店）。待ちが明けた後も上限（site_stop.quota）はかけない
+        # （全店の 3 分の 1 にすると、1 店が 9 日に 1 回になり、2 回目の止めの後から 14 日を超えて配られない店が出る）
+        shops = 30
+        asked, checks = self.run_main([response(jpeg())] * shops, shops=shops, stop=self.record(at_ago=3 * 86400))
+        self.assertEqual((asked, len(self.page_urls)), (shops, shops))
+        self.assertNotIn("stopped", checks)
+
+    def test_the_403_of_shops_not_checked_for_a_while_does_not_stop_the_chain(self):
+        # 403 を返し続ける店は記録が進まず、確かめた時刻の古い順では毎回先頭に来る。その店の 403 を数えると、その回の最初の答えより前に
+        # 3 店で止められたとみなし、チェーン全体を止め続ける（待ちが 2 日・7 日・30 日と伸びる）。数えない（1 回の上限には数える）
+        now = int(time.time())
+        shops = 9
+        stored = {f"kan-{n}": {"key": "a" * 64, "latest_key": "a" * 64, "verified_at": now - 3 * 86400,
+                               "page": {"checked_at": now - 3 * 86400, "tabs": [0, 3, 6]}} for n in range(1, shops + 1)}
+        for n in (7, 8, 9):  # 前の回も 403 で、ほかの店より 1 回分（3 日）古い
+            stored[f"kan-{n}"]["verified_at"] = stored[f"kan-{n}"]["page"]["checked_at"] = now - 6 * 86400
+        self.assertEqual(plan.failing_shops([{"id": key, "chain": "カラオケ館"} for key in stored], stored), {"kan-7", "kan-8", "kan-9"})
+        pages = lambda number: response(b"", 403) if int(number) in (7, 8, 9) else shop_page(number)  # noqa: E731
+        asked, checks = self.run_main([response(jpeg())] * shops, shops=shops, stored=stored, page=pages)
+        self.assertNotIn("stopped", checks)
+        self.assertEqual([url.rsplit("/", 1)[1] for url in self.page_urls], ["7", "8", "9", "1", "2", "3", "4", "5", "6"])  # 古い店が先のまま
+        self.assertEqual(asked, 6)  # 403 の店の画像は取らない
+        # サイト全体が止めているときは、記録の新しい店の 403 が 3 店続いたところで止まる（前から確かめられていない 3 店は数えない）
+        asked, checks = self.run_main([response(jpeg())] * shops, shops=shops, stored=stored, page=lambda number: response(b"", 403))
+        self.assertEqual(checks["stopped"]["status"], "HTTP 403")
+        self.assertEqual(len(self.page_urls), 3 + site_stop.FORBIDDEN_IN_A_ROW)
+
+    def test_failing_shops_are_the_shops_without_a_record_or_a_run_behind_the_newest(self):
+        now = int(time.time())
+        fresh = lambda at: {"verified_at": at, "page": {"checked_at": at, "tabs": [0, 3, 6]}}  # noqa: E731
+        stored = {"kan-1": fresh(now), "kan-2": fresh(now - plan.FAILING_GAP + 60), "kan-3": fresh(now - plan.FAILING_GAP - 60)}
+        targets = [{"id": f"kan-{n}", "chain": "カラオケ館"} for n in (1, 2, 3, 4)]
+        self.assertEqual(plan.failing_shops(targets, stored), {"kan-3", "kan-4"})  # kan-4 は記録が無い
+        self.assertEqual(plan.failing_shops([], stored), set())
 
     def success(self, days=5):
         """保存してある、成功の記録（ページを読めて days 日たった）だけの店の記録"""
@@ -822,6 +1005,10 @@ class MergeTests(unittest.TestCase):
         patcher = mock.patch.object(merge, "OCR_FILE", self.file)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # merge.py の時計を試験の時刻（NOW。今日より先）の少し後にする（今より SLACK を超えて先の止めの記録は捨てるため）
+        clock = mock.patch.object(merge, "time", types.SimpleNamespace(time=lambda: NOW + 3600))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.file.write_text(json.dumps({"schema_version": 1, "updated_at": 1, "shops": {
             "kan-1": {"chain": "カラオケ館", "key": "a" * 64, "reads": ["x", "y"], "checked_at": NOW - 30 * 86400},
             "kan-2": {"chain": "カラオケ館", "key": "b" * 64, "reads": ["x", "y"], "checked_at": NOW - 30 * 86400,
@@ -916,6 +1103,103 @@ class MergeTests(unittest.TestCase):
         self.file.write_text(json.dumps(shops), encoding="utf-8")
         self.assertEqual(self.run_merge({"kan-1": {"page": {"checked_at": NOW - 5, "tabs": [0, 3, 6]}}})["kan-1"]["page"]["checked_at"], NOW - 5)
 
+    # ---- 公式サイトに止められた記録（ocr.json の最上位の stopped） ----
+
+    STOP_NEW = {"at": NOW, "until": NOW + 2 * 86400, "count": 1, "status": "HTTP 429"}
+    STOP_OLD = {"at": NOW - 5 * 86400, "until": NOW - 3 * 86400, "count": 3, "status": "HTTP 403"}
+
+    def document(self) -> dict:
+        return json.loads(self.file.read_text(encoding="utf-8"))
+
+    def set_stopped(self, record) -> None:
+        document = self.document()
+        self.file.write_text(json.dumps({"schema_version": 1, "updated_at": 1, "stopped": record, "shops": document["shops"]}),
+                             encoding="utf-8")
+
+    def test_load_checks_does_not_treat_stopped_as_a_shop(self):
+        (self.dir / "checks.json").write_text(json.dumps({"stopped": self.STOP_NEW, "kan-1": {"key": "a" * 64, "at": NOW}}), encoding="utf-8")
+        self.assertEqual(merge.load_checks(self.dir / "checks.json"), {"kan-1": {"key": "a" * 64, "at": NOW}})
+        self.assertEqual(merge.load_stopped(self.dir / "checks.json"), self.STOP_NEW)
+        (self.dir / "checks.json").write_text(json.dumps({"stopped": self.STOP_NEW}), encoding="utf-8")
+        self.assertEqual(merge.load_checks(self.dir / "checks.json"), {})
+        # 形の違う記録・ファイルが無い・壊れている: 記録なし
+        for bad in (None, "x", {}, {**self.STOP_NEW, "until": NOW}, {**self.STOP_NEW, "count": 0}, {**self.STOP_NEW, "status": 5}):
+            (self.dir / "checks.json").write_text(json.dumps({"stopped": bad}), encoding="utf-8")
+            self.assertIsNone(merge.load_stopped(self.dir / "checks.json"), bad)
+        (self.dir / "checks.json").write_text("not json", encoding="utf-8")
+        self.assertIsNone(merge.load_stopped(self.dir / "checks.json"))
+        self.assertIsNone(merge.load_stopped(self.dir / "none.json"))
+
+    def test_a_new_stop_record_is_moved_to_ocr_json_before_the_shops(self):
+        self.run_merge({"stopped": self.STOP_NEW, "kan-1": {"key": "a" * 64, "at": NOW}})
+        document = self.document()
+        self.assertEqual(list(document), ["schema_version", "updated_at", "stopped", "shops"])
+        self.assertEqual(document["stopped"], self.STOP_NEW)
+        self.assertEqual(document["shops"]["kan-1"]["verified_at"], NOW)  # 店の記録は今までどおり
+
+    def test_an_older_stop_record_does_not_replace_a_newer_one(self):
+        self.set_stopped(self.STOP_NEW)
+        self.run_merge({"stopped": self.STOP_OLD})  # 古い実行のやり直し
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+        self.run_merge({"stopped": {**self.STOP_NEW, "status": "HTTP 503"}})  # 同じ時刻なら今の記録のまま
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+        newer = {**self.STOP_NEW, "at": NOW + 100, "until": NOW + 100 + 7 * 86400, "count": 2}
+        self.run_merge({"stopped": newer})
+        self.assertEqual(self.document()["stopped"], newer)
+
+    def test_the_current_stop_record_is_kept_when_the_checks_have_none(self):
+        self.set_stopped(self.STOP_NEW)
+        self.run_merge({"kan-1": {"key": "a" * 64, "at": NOW}})
+        self.assertEqual(list(self.document()), ["schema_version", "updated_at", "stopped", "shops"])
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+        self.run_merge({})  # 待っているあいだの回（plan.py は空の checks だけ置く）
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+        self.run_merge(None)  # --checks が無い回
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+        with mock.patch.object(sys, "argv", ["merge.py", "--checks", str(self.dir / "none.json")]):
+            merge.main()
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+        # 形の違うチェックの記録では、今の記録を置き換えない
+        self.run_merge({"stopped": {"at": NOW + 5}})
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+
+    def test_a_stop_record_far_in_the_future_is_dropped_and_does_not_hide_a_new_stop(self):
+        # 今（試験の時計 NOW + 1 時間）より SLACK を超えて先の記録（時計の狂い・壊れた値）は、site_stop.check と同じく無いものとして扱う。
+        # 残すと、plan が作った本当の止めの記録を捨て、その時刻が来てから根拠の無い待ちに入る
+        future = {"at": NOW + 10 * 86400, "until": NOW + 12 * 86400, "count": 1, "status": "HTTP 429"}
+        self.set_stopped(future)
+        self.run_merge({"stopped": self.STOP_NEW})
+        self.assertEqual(self.document()["stopped"], self.STOP_NEW)
+        self.set_stopped(future)
+        self.run_merge({})
+        self.assertEqual(list(self.document()), ["schema_version", "updated_at", "shops"])  # 書き戻さない
+        self.run_merge({"stopped": future})  # checks の記録も同じ
+        self.assertNotIn("stopped", self.document())
+        # SLACK のうちの先なら、今までどおり使う
+        near = {**self.STOP_NEW, "at": NOW + 3600 + site_stop.SLACK - 60, "until": NOW + 3 * 86400}
+        self.run_merge({"stopped": near})
+        self.assertEqual(self.document()["stopped"], near)
+
+    def test_without_any_stop_record_the_field_is_not_written(self):
+        before = self.document()
+        self.assertNotIn("stopped", before)
+        self.run_merge({"kan-1": {"key": "a" * 64, "at": NOW}})
+        self.assertEqual(list(self.document()), ["schema_version", "updated_at", "shops"])
+        self.run_merge({"stopped": "broken"})
+        self.assertEqual(list(self.document()), ["schema_version", "updated_at", "shops"])
+        # 今の ocr.json の記録の形が違うときは、書き戻さない
+        self.set_stopped({"at": 1})
+        self.run_merge({})
+        self.assertNotIn("stopped", self.document())
+
+    def test_plan_and_merge_hand_the_record_over_through_the_checks_file(self):
+        # plan.py が書く kan_checks.json の最上位の "stopped" を、merge.py が ocr.json に移す（店の鍵とぶつからない）
+        record = site_stop.after_stop(None, "HTTP 429", NOW)
+        checks = {"kan-1": {"key": "a" * 64, "at": NOW}, "stopped": record}
+        self.run_merge(checks)
+        self.assertEqual(self.document()["stopped"], record)
+        self.assertNotIn("stopped", self.document()["shops"])
+
     def test_the_summary_line_counts_images_and_pages_separately(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -927,6 +1211,70 @@ class MergeTests(unittest.TestCase):
             merge.main()
         shops = json.loads(self.file.read_text(encoding="utf-8"))["shops"]
         self.assertEqual(shops["kan-2"]["verified_at"], NOW - 86400)
+
+
+class RefreshStopTests(unittest.TestCase):
+    """update.py（refresh）は、ocr.json の stopped を読むだけ。待っているあいだはカラオケ館の一覧を取り直さず、止められても ocr.json を書かない"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "source").mkdir()
+        self.old = [{"id": "kan-1", "chain": "カラオケ館", "name": "a", "url": "https://karaokekan.jp/shop/detail/1"}]
+        self.sitemap = []
+
+    def run_refresh(self, stopped, fail_with=None, ocr_text=None):
+        now = int(time.time())
+        text = ocr_text if ocr_text is not None else json.dumps(
+            {"schema_version": 1, "updated_at": 5, **({"stopped": stopped} if stopped else {}), "shops": {}}, separators=(",", ":"))
+        (self.root / "source" / "ocr.json").write_text(text, encoding="utf-8")
+        (self.root / "chains.json").write_text(json.dumps({"updated_at": 1, "shops": self.old}), encoding="utf-8")
+        self.before = text.encode("utf-8")
+        failing = mock.Mock(side_effect=ValueError("not this test"))
+
+        def request(session, url, *args, **kwargs):
+            self.sitemap.append(url)
+            if fail_with:
+                raise fail_with
+            return mock.Mock(text="<loc>https://karaokekan.jp/shop/detail/1</loc>", raise_for_status=lambda: None)
+
+        with mock.patch.multiple(update, ROOT=self.root, DATA=self.root, be_shops=failing, joysound_shops=failing,
+                                 cotedazur_shops=failing, round1_shops=failing, banban_shops=failing,
+                                 joyjoy_shops=failing, clubdam_shops=failing, maneki_urls=failing,
+                                 utahiroba_shops=failing, request=request, publish=mock.Mock(),
+                                 details=lambda urls, parser, previous, *args, **kwargs: previous), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            update.update_chains(delay=0)
+        self.output = out.getvalue()
+        return self.root / "source" / "ocr.json"
+
+    def test_the_kan_list_is_registered_as_a_stop_file_that_refresh_does_not_write(self):
+        self.assertEqual(update.STOP_FILES["カラオケ館"], "ocr.json")
+        self.assertIn("カラオケ館", update.NO_STOP_NOTE)
+
+    def test_the_kan_list_is_not_fetched_while_waiting(self):
+        now = int(time.time())
+        path = self.run_refresh({"at": now - 60, "until": now + 86400, "count": 1, "status": "HTTP 429"})
+        self.assertEqual(self.sitemap, [])
+        self.assertIn("カラオケ館: 公式サイトに止められた", self.output)
+        self.assertEqual(path.read_bytes(), self.before)
+        # 待ちが明けた後・記録の無いときは取りに行く
+        self.run_refresh({"at": now - 7200, "until": now - 60, "count": 1, "status": "HTTP 429"})
+        self.run_refresh(None)
+        self.assertEqual(len(self.sitemap), 2)
+
+    def test_a_stopped_list_fetch_does_not_write_ocr_json(self):
+        for status in ("HTTP 403", "HTTP 429", "HTTP 503"):
+            path = self.run_refresh(None, fail_with=update.FetchStopped("blocked", status=status))
+            self.assertEqual(len(self.sitemap), 1)
+            self.assertEqual(path.read_bytes(), self.before, status)  # 止めの記録は書かない（OCR の流れだけが書く）
+            self.sitemap.clear()
+        # 記録のある（待ちは明けた）ファイルも、欄の順・末尾を含めて変えない
+        now = int(time.time())
+        path = self.run_refresh({"at": now - 7200, "until": now - 60, "count": 1, "status": "HTTP 429"},
+                                fail_with=update.FetchStopped("blocked", status="HTTP 429"))
+        self.assertEqual(path.read_bytes(), self.before)
 
 
 class ValidateTests(unittest.TestCase):

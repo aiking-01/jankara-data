@@ -367,7 +367,7 @@ class NoticeTexts(unittest.TestCase):
         import io
         from unittest import mock
         out = io.StringIO()
-        with mock.patch.object(u, "sweep", return_value=({1: shop(1, alert_texts=None)}, [], [])),                 mock.patch.object(u, "numbers_today", return_value=None),                 mock.patch.object(u, "load_previous", return_value={}),                 mock.patch("sys.argv", ["update_prices.py", "--dry-run"]), contextlib.redirect_stdout(out):
+        with mock.patch.object(u, "sweep", return_value=({1: shop(1, alert_texts=None)}, [], [])),                 mock.patch.object(u, "numbers_today", return_value=None),                 mock.patch.object(u, "load_previous", return_value={}), mock.patch.object(u, "stored_stop", return_value=None),                 mock.patch("sys.argv", ["update_prices.py", "--dry-run"]), contextlib.redirect_stdout(out):
             self.assertEqual(u.main(), 0)
         self.assertIn("::warning::特別料金の告知を読めなかった店 1 件", out.getvalue())
 

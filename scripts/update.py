@@ -883,10 +883,15 @@ def utahiroba_shops(session, previous, delay):
 
 # 公式サイトに止められたとき（site_stop.py）の記録がある元データ（source の中）。チェーン → ファイル名。
 # 待っているあいだは、そのチェーンの店の一覧も取り直さない
+# カラオケ館の記録は source/ocr.json（OCR の流れの ocr/plan.py が作り、ocr/merge.py が書く）。refresh は、待っているあいだ読むだけで書かない
+# （refresh も ocr.json を書くと、OCR の積みと rebase でぶつかる。scripts/push_data.sh の冒頭）
 STOP_FILES = {"ビッグエコー": "chain_prices.json", "まねきねこ": "maneki_prices.json", "JOYSOUND": "joysound_prices.json",
-              "コート・ダジュール": "cotedazur_prices.json", "JOYJOY": "joyjoy_prices.json", "歌広場": "utahiro_prices.json"}
-# 店の一覧の取得が止められたとき、止められた記録を元データに書かないチェーン。歌広場は同じ回の料金の取得が 1 件目で受けて記録する
-NO_STOP_NOTE = ("歌広場",)
+              "コート・ダジュール": "cotedazur_prices.json", "JOYJOY": "joyjoy_prices.json", "歌広場": "utahiro_prices.json",
+              "カラオケ館": "ocr.json"}
+# 店の一覧の取得が止められたとき、止められた記録を元データに書かないチェーン。歌広場は同じ回の料金の取得が 1 件目で受けて記録する。
+# カラオケ館は ocr.json を書くのが OCR の流れだけなので、一覧の取得が止められても書かない（待ちは書かれず、次の回にまた一覧を取りに行く。
+# 画像・ページの取得が止められれば OCR の流れが記録する）
+NO_STOP_NOTE = ("歌広場", "カラオケ館")
 
 
 def note_stop(chain, error):

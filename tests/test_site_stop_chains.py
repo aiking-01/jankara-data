@@ -1063,22 +1063,27 @@ class ListTests(unittest.TestCase):
 CHAIN_FILES = {"bigecho": "chain_prices.json", "maneki": "maneki_prices.json", "megabig": "megabig_prices.json",
                "joysound": "joysound_prices.json", "joyjoy": "joyjoy_prices.json", "cotedazur": "cotedazur_prices.json",
                "utahiro": "utahiro_prices.json"}
+# 止めの記録を見張る・修復で残す元データ。ジャンカラ（prices.json）は update.py が一覧を取るチェーンではないので CHAIN_FILES とは別
+WATCHED_FILES = {**CHAIN_FILES, "jankara": "prices.json"}
 
 
 class SurroundingTests(unittest.TestCase):
     def test_every_chain_with_a_stop_record_is_watched_registered_and_kept_by_repair(self):
-        self.assertEqual(monitor_freshness.STOP_FILES, CHAIN_FILES)
-        # update.py が一覧を取るのはメガビッグ以外の 6 チェーン（メガビッグは update_megabig.py が一覧も取る）
-        self.assertEqual(sorted(update.STOP_FILES.values()), sorted(set(CHAIN_FILES.values()) - {"megabig_prices.json"}))
+        # カラオケ館（ocr.json）の記録は OCR の流れ（ocr/plan.py → ocr/merge.py）が書く。見張るだけで、修復・巡回の記録の対象ではない
+        self.assertEqual(monitor_freshness.STOP_FILES, {**WATCHED_FILES, "kan": "ocr.json"})
+        # update.py が一覧を取るのはメガビッグ以外の 6 チェーンとカラオケ館（メガビッグは update_megabig.py が一覧も取る。
+        # カラオケ館は待っているあいだ一覧を取り直さないだけで、記録は書かない）
+        self.assertEqual(sorted(update.STOP_FILES.values()),
+                         sorted((set(CHAIN_FILES.values()) - {"megabig_prices.json"}) | {"ocr.json"}))
         raw = {Path(path).name for path in v.RAW.values()}
-        self.assertTrue(set(CHAIN_FILES.values()) <= raw)
+        self.assertTrue(set(WATCHED_FILES.values()) <= raw)
         # 巡回の記録（seen.py）の元データと同じファイル
-        for name, file in CHAIN_FILES.items():
+        for name, file in WATCHED_FILES.items():
             self.assertEqual(seen.TRACKED[name], f"source/{file}")
 
     def test_repair_keeps_the_record_of_every_chain(self):
         record = {"at": 1_800_000_000, "until": 1_800_000_000 + 2 * DAY, "count": 1, "status": "HTTP 403"}
-        for name, file in CHAIN_FILES.items():
+        for name, file in WATCHED_FILES.items():
             with self.subTest(chain=name), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / file
                 current = json.dumps({"schema_version": 1, "updated_at": 9, "stopped": record, "shops": {"x": {"new": 1}}}).encode()
@@ -1090,7 +1095,7 @@ class SurroundingTests(unittest.TestCase):
 
     def test_a_stop_record_is_accepted_by_the_shape_check_of_every_source(self):
         record = {"at": 1_800_000_000, "until": 1_800_000_000 + 2 * DAY, "count": 1, "status": "HTTP 403"}
-        for name, file in CHAIN_FILES.items():
+        for name, file in WATCHED_FILES.items():
             with self.subTest(chain=name):
                 doc = v._json_bytes(json.dumps({"schema_version": 1, "updated_at": 5, "stopped": record, "shops": {}}).encode(), file)
                 self.assertEqual(doc["stopped"], record)
@@ -1114,7 +1119,7 @@ class SurroundingTests(unittest.TestCase):
 
     def test_freshness_watch_warns_while_waiting_for_every_chain(self):
         now = 1_800_000_000
-        for name, file in CHAIN_FILES.items():
+        for name, file in WATCHED_FILES.items():
             with self.subTest(chain=name), tempfile.TemporaryDirectory() as directory:
                 dist = self.manifest(Path(directory), name, now, now - 5 * DAY)
                 source = Path(directory) / "source"
@@ -1142,7 +1147,7 @@ class SurroundingTests(unittest.TestCase):
     def test_a_stop_repeated_three_times_is_a_failure_just_after_it_is_written(self):
         """止めの回数が 3 回以上の記録が書かれた直後（36 時間以内）は、warning ではなく失敗（issue になる経路）。待ちは解かない"""
         now = 1_800_000_000
-        for name, file in CHAIN_FILES.items():
+        for name, file in WATCHED_FILES.items():
             with self.subTest(chain=name), tempfile.TemporaryDirectory() as directory:
                 dist = self.manifest(Path(directory), name, now, now)  # 確認日時は新しい（鮮度の失敗ではない）
                 source = Path(directory) / "source"
@@ -1170,7 +1175,7 @@ class SurroundingTests(unittest.TestCase):
         # 確認日時だけが違う回は、今までどおり戻す（stopped が同じなら）
         again = {**with_stop, "updated_at": 3, "shops": {"a": {"checked_at": 3, "x": 1}}}
         self.assertEqual(select_changes.without_clock(again), select_changes.without_clock(with_stop))
-        for file in CHAIN_FILES.values():
+        for file in WATCHED_FILES.values():
             self.assertIn(f"source/{file}", select_changes.FILES)
 
     def test_utahiro_still_stops_at_once_and_does_not_use_the_new_counting(self):
