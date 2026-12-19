@@ -3,25 +3,25 @@
  "names": {
   "bigecho": {
    "good": {
-    "day": "2026-12-19",
-    "priced": 64,
+    "day": "2026-12-20",
+    "priced": 66,
     "unknown": {
-     "period_no_table": 328,
+     "period_no_table": 325,
      "period_undatable": 18,
      "unreadable": 15
     }
    },
    "peak": {
-    "day": "2026-12-19",
-    "priced": 64
+    "day": "2026-12-20",
+    "priced": 66
    }
   },
   "cotedazur": {
    "good": {
-    "day": "2026-12-19",
-    "priced": 66,
+    "day": "2026-12-20",
+    "priced": 63,
     "unknown": {
-     "not_collected": 12
+     "not_collected": 15
     }
    },
    "peak": {
@@ -30,6 +30,12 @@
    }
   },
   "jankara": {
+   "collapse": {
+    "cause": "period",
+    "last": "2026-12-20",
+    "runs": 1,
+    "since": "2026-12-20"
+   },
    "good": {
     "day": "2026-12-19",
     "priced": 142,
@@ -66,8 +72,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-19",
-    "runs": 12,
+    "last": "2026-12-20",
+    "runs": 13,
     "since": "2026-12-11"
    },
    "good": {
@@ -80,26 +86,26 @@
   },
   "maneki": {
    "good": {
-    "day": "2026-12-19",
-    "priced": 277,
+    "day": "2026-12-20",
+    "priced": 283,
     "unknown": {
-     "not_collected": 4,
-     "notice_unclear": 107,
+     "not_collected": 5,
+     "notice_unclear": 110,
      "period_undatable": 11,
-     "unreadable": 333
+     "unreadable": 323
     }
    },
    "peak": {
-    "day": "2026-12-05",
-    "priced": 302
+    "day": "2026-12-20",
+    "priced": 283
    }
   },
   "megabig": {
    "collapse": {
     "broken": 3,
     "cause": "broken",
-    "last": "2026-12-19",
-    "runs": 22,
+    "last": "2026-12-20",
+    "runs": 23,
     "since": "2026-12-04"
    },
    "good": {
