@@ -278,11 +278,15 @@ test('公式の店ページ: 30 分料金のタブが読み取った画像（番
     assert.equal(convertShop('kan-1', { ...base, page }, { today: TODAY }).row.status, 'unknown', JSON.stringify(page));
   }
   // 館の全店でも同じ（記録のない店は全部 unknown。reasons に理由の種類が出る）
-  const result = convertKan({ shops: { 'kan-1': { ...without }, 'kan-2': { ...base, page: PAGE }, 'kan-3': { ...base, page: { ...PAGE, tabs: [1, 4, 7] } },
-    'kan-4': { ...base, page: { ...PAGE, tabs: [0, 3] } } } }, { today: TODAY });
+  const own = (number) => ({ ...base, url: `https://karaokekan.net/shop2price/image/${number}/0` });
+  const result = convertKan({ shops: { 'kan-1': { ...without }, 'kan-2': { ...own(2), page: PAGE }, 'kan-3': { ...own(3), page: { ...PAGE, tabs: [1, 4, 7] } },
+    'kan-4': { ...own(4), page: { ...PAGE, tabs: [0, 3] } } } }, { today: TODAY });
   assert.equal(result.rows.filter((row) => row.status === 'priced').length, 1);
   assert.deepEqual(result.reasons, { 'page-missing': 1, 'page-image': 1, 'page-tabs': 1 });
   assert.deepEqual(result.rows.map((row) => row.reason ?? null), ['unreadable', null, 'notice_unclear', 'unreadable']);
+  // 記録の url が別の店の画像なら、番号が合っても配らない（kan-2 の記録に kan-1 の画像の url）
+  const other = convertShop('kan-2', { ...base, page: PAGE }, { today: TODAY });
+  assert.deepEqual([other.row.reason, other.reason], ['notice_unclear', 'page-image']);
 });
 
 test('公式の店ページ: 告知の期間の理由（page-image）は v3 の見張りで壊れに数えない。unreadable の理由は壊れのまま', () => {
@@ -682,7 +686,7 @@ const tabShop = (reads, { image = 1, date = '2026-12-22', tabs = [image, 4, 8] }
   chain: 'カラオケ館', url: `https://karaokekan.net/shop2price/image/66/${image}`, key: 'c'.repeat(64), latest_key: 'c'.repeat(64),
   verified_at: atDay(date), checked_at: atDay('2026-11-01'), reads, page: { checked_at: atDay(date), tabs },
 });
-const convertAt = (shop, date) => convertShopAt('kan-66', shop, { now: atDay(date) + 3600, today: '2030-01-01' });
+const convertAt = (shop, date, today = date) => convertShopAt('kan-66', shop, { now: atDay(today) + 3600, today });
 
 test('告知の画像: 2 回の読み取りがどちらも決まった 1 つの文だけで、期間が同じときだけ告知と読む', () => {
   const period = { from: '2026-11-27', to: '2027-01-11' };
@@ -702,6 +706,12 @@ test('告知の画像: 2 回の読み取りがどちらも決まった 1 つの�
     assert.equal(readNotice(reads, '2026-12-22'), null, JSON.stringify(reads));
   }
   assert.deepEqual(readNotice([noticeRead(), noticeRead(NOTICE_TEXT.replace('11日', '12日'))], '2026-12-22'), { reason: 'notice-differ' });
+  // 終わりの年だけが書いてあれば、始めの年は終わりの年か、月日が終わりより後なら前の年（読んだ日に近い年を選ばない）
+  const endYear = (text, date) => readNotice(both(noticeRead(`${text}までの料金につきましては、店舗に直接お問い合わせください。`)), date);
+  assert.deepEqual(endYear('12月27日〜2027年1月11日', '2026-12-20'), { from: '2026-12-27', to: '2027-01-11' });
+  assert.deepEqual(endYear('11月27日〜2027年1月11日', '2026-12-20'), { from: '2026-11-27', to: '2027-01-11' });
+  assert.deepEqual(endYear('1月2日〜2027年1月11日', '2026-12-20'), { from: '2027-01-02', to: '2027-01-11' });
+  assert.deepEqual(endYear('12月27日〜2027年1月11日', '2027-06-01'), { from: '2026-12-27', to: '2027-01-11' });
 });
 
 test('告知の画像: 期間の中は contact_only（公式に数字なし）、前は period_no_table、終わった後は notice_unclear。基準は画像を確かめた日', () => {
@@ -711,8 +721,18 @@ test('告知の画像: 期間の中は contact_only（公式に数字なし）�
   assert.deepEqual(inside.row, { id: 'kan-66', status: 'unknown', reason: 'contact_only',
     detail: '公式の店ページの 30 分料金のタブ（画像 番号 1）の告知: 2026-11-27〜2027-01-11 の料金は店舗に直接お問い合わせ（2 回の読み取りが一致。確かめた日 2026-12-22）' });
   assert.deepEqual(validateRow(inside.row, { name: 'kan', idType: 'str' }), []);
-  // 変換する日（today・now）ではなく、画像を確かめた日で決まる（変換した日が期間の後でも、確かめ直すまで同じ）
-  assert.deepEqual(convertAt(shop('2026-12-22'), '2027-01-02').row, inside.row);
+  // 期間の中なら、変換する日が進んでも確かめた日で決まる（14 日まで）
+  assert.deepEqual(convertAt(shop('2026-12-22'), '2026-12-22', '2027-01-02').row, inside.row);
+  // 変換する日が期間の後（終わりの翌日より後）なら、確かめた日が期間の中でも終わった告知
+  const after = convertAt(shop('2027-01-10'), '2027-01-10', '2027-01-13');
+  assert.deepEqual([after.row.reason, after.reason], ['notice_unclear', 'notice-ended']);
+  assert.equal(convertAt(shop('2027-01-10'), '2027-01-10', '2027-01-12').row.reason, 'contact_only');
+  // 画像を確かめてから 14 日を過ぎた告知は、今も告知か分からない（ページは新しくても）
+  const staleShop = (pageDate) => ({ ...shop('2026-12-01'), page: { checked_at: atDay(pageDate), tabs: [1, 4, 8] } });
+  assert.equal(convertAt(staleShop('2026-12-14'), '2026-12-01', '2026-12-14').row.reason, 'contact_only');
+  const stale = convertAt(staleShop('2026-12-20'), '2026-12-01', '2026-12-20');
+  assert.deepEqual([stale.row.reason, stale.reason], ['notice_unclear', 'notice-stale']);
+  assert.match(stale.row.detail, /確かめてから 14 日を過ぎています（確かめた日 2026-12-01）/);
   // 終わりの日と、その翌日（夜の帯は翌朝まで）は期間の中
   assert.equal(convertAt(shop('2027-01-11'), '2027-01-11').row.reason, 'contact_only');
   assert.equal(convertAt(shop('2027-01-12'), '2027-01-12').row.reason, 'contact_only');
@@ -735,6 +755,9 @@ test('告知の画像: 期間が違う・表も告知の文も無い別の画像
   const other = convertAt(tabShop(both(noticeRead('年末年始の営業時間のお知らせ'))), '2026-12-22');
   assert.deepEqual([other.row.reason, other.reason], ['notice_unclear', 'tab-unread']);
   assert.match(other.row.detail, /料金表とも決まった告知の文とも読めません: 年末年始の営業時間のお知らせ/);
+  // 1 回しか読めていない画像は、告知の文でも今までの理由のまま（1 回の読みは使わない）
+  const single = convertAt(tabShop([noticeRead()]), '2026-12-22');
+  assert.deepEqual([single.row.reason, single.reason], ['unreadable', 'single-read']);
   // 番号 0 の画像（今までの料金表の画像）で表が無ければ、今までの理由のまま（unreadable）
   const zero = convertAt(tabShop(both(noticeRead('年末年始の営業時間のお知らせ')), { image: 0 }), '2026-12-22');
   assert.deepEqual([zero.row.reason, zero.reason], ['unreadable', 'not-30min']);
@@ -746,18 +769,30 @@ test('告知の画像: 期間が違う・表も告知の文も無い別の画像
   // 画像が替わって読めていない・タブが別の画像・ページが古い店は、告知でも今までどおり（告知の読みより先）
   assert.equal(convertAt({ ...tabShop(both(noticeRead())), latest_key: 'd'.repeat(64) }, '2026-12-22').row.detail, 'image-changed');
   assert.equal(convertAt(tabShop(both(noticeRead()), { tabs: [2, 5, 8] }), '2026-12-22').reason, 'page-image');
-  assert.equal(convertAt(tabShop(both(noticeRead())), '2027-01-22').reason, 'page-stale');
+  assert.equal(convertAt(tabShop(both(noticeRead())), '2026-12-22', '2027-01-22').reason, 'page-stale');
+  // 記録の url が別の店の画像なら、告知でも配る条件を満たさない
+  const foreign = { ...tabShop(both(noticeRead())), url: 'https://karaokekan.net/shop2price/image/67/1' };
+  assert.equal(convertAt(foreign, '2026-12-22').reason, 'page-image');
 });
 
-test('タブが番号 0 でない料金表の画像を見せている店は、同じ検証（2 回の一致・検算）で配る', () => {
+test('タブが番号 0 でない料金表の画像は、検証に通っても金額にしない（期間用の表のことがある）。番号 0 の料金表だけ配る', () => {
   const reads = fixtures['kan-1'].reads;
   const zero = convertAt(tabShop(reads, { image: 0 }), '2026-12-22');
+  assert.equal(zero.row.status, 'priced');
   const two = convertAt(tabShop(reads, { image: 2, tabs: [2, 5, 8] }), '2026-12-22');
-  assert.equal(two.row.status, 'priced');
-  assert.deepEqual(two.row, zero.row);
+  assert.deepEqual([two.row.status, two.row.reason, two.reason], ['unknown', 'notice_unclear', 'tab-table']);
+  assert.match(two.row.detail, /番号 2）は料金表ですが/);
+  assert.deepEqual(validateRow(two.row, { name: 'kan', idType: 'str' }), []);
+  // 期間の文が終わった表（期間の後も期間用の画像を見せ続ける形）も配らない
+  const withPeriod = reads.map((html) => `${html}<p>★2026年4月29日~5月6日はゴールデンウィーク特別料金</p>`);
+  assert.equal(convertAt(tabShop(withPeriod, { image: 1 }), '2026-12-22').row.status, 'unknown');
+  // v2 も番号 0 でない画像は配らない
+  const v2 = convertKanShop(tabShop(reads, { image: 1 }), { today: '2026-12-22', now: atDay('2026-12-22') + 3600 });
+  assert.equal(v2.reason, 'tab-image');
   // 館の全店でも、理由の数え方が分かれる
-  const result = convertKanAt({ shops: { 'kan-66': tabShop(both(noticeRead())), 'kan-67': { ...tabShop(both(noticeRead('お知らせ'))), url: 'https://karaokekan.net/shop2price/image/67/1' } } },
-    { now: atDay('2026-12-22') + 3600, today: '2030-01-01' });
-  assert.deepEqual(result.reasons, { notice: 1, 'tab-unread': 1 });
-  assert.deepEqual(result.rows.map((row) => row.reason), ['contact_only', 'notice_unclear']);
+  const result = convertKanAt({ shops: { 'kan-66': tabShop(both(noticeRead())), 'kan-67': { ...tabShop(both(noticeRead('お知らせ'))), url: 'https://karaokekan.net/shop2price/image/67/1' },
+    'kan-68': { ...tabShop(reads, { image: 1 }), url: 'https://karaokekan.net/shop2price/image/68/1' } } },
+    { now: atDay('2026-12-22') + 3600, today: '2026-12-22' });
+  assert.deepEqual(result.reasons, { notice: 1, 'tab-unread': 1, 'tab-table': 1 });
+  assert.deepEqual(result.rows.map((row) => row.reason), ['contact_only', 'notice_unclear', 'notice_unclear']);
 });

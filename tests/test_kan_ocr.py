@@ -532,6 +532,23 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(checks["stopped"]["status"], "HTTP 403")
         self.assertEqual(len(self.page_urls), 3 + site_stop.FORBIDDEN_IN_A_ROW)
 
+    def test_the_first_run_after_the_change_still_stops_at_three_refusals_in_a_row(self):
+        # 移行の 1 回目の実データの形: 多くの店は記録の url が番号 0、保存してあるページのタブは番号 1（画像を 12 日前から取っていない）、
+        # ページは 3 日前。この店を「前から確かめられていない店」にすると 403 を数えず、止められても 3 店で止まらない
+        now = int(time.time())
+        stored = {f"kan-{n}": {"chain": "カラオケ館", "url": f"https://karaokekan.net/shop2price/image/{n}/0", "key": "a" * 64, "latest_key": "a" * 64,
+                               "verified_at": now - 12 * 86400, "page": {"checked_at": now - 3 * 86400, "tabs": [1, 4, 7]}} for n in range(1, 10)}
+        stored["kan-10"] = {"chain": "カラオケ館", "url": "https://karaokekan.net/shop2price/image/10/0", "key": "a" * 64, "latest_key": "a" * 64,
+                            "verified_at": now - 3 * 86400, "page": {"checked_at": now - 3 * 86400, "tabs": [0, 3, 6]}}
+        targets = [{"id": key, "chain": "カラオケ館"} for key in stored]
+        self.assertEqual(plan.failing_shops(targets, stored), set())
+        # 1 店目のページと画像が取れた後、ページが 403 を返し続ける: 別々の 3 店で止まり、止めの記録を書く
+        page = lambda number: shop_page(number, (1, 4, 7)) if number == "1" else response(b"", 403)  # noqa: E731
+        asked, checks = self.run_main([response(jpeg())] * 10, shops=10, stored=stored, page=page)
+        self.assertEqual(checks["stopped"]["status"], "HTTP 403")
+        self.assertEqual((len(self.page_urls), asked), (1 + site_stop.FORBIDDEN_IN_A_ROW, 1))
+        self.assertEqual(self.image_urls, ["https://karaokekan.net/shop2price/image/1/1"])
+
     def test_failing_shops_are_the_shops_without_a_record_or_a_run_behind_the_newest(self):
         now = int(time.time())
         fresh = lambda at: {"verified_at": at, "page": {"checked_at": at, "tabs": [0, 3, 6]}}  # noqa: E731
@@ -776,9 +793,16 @@ class PlanTests(unittest.TestCase):
         # ページが読めなかった店も、同じ鍵（後ろに固めない）
         self.assertEqual(plan.kan_order({"verified_at": 90, "page": {"checked_at": 70, "error": "x"}}), 70)
         self.assertEqual(plan.kan_order({"verified_at": True, "page": "x"}), 0)
-        # タブ 1 が番号 0 でない店も、その画像を取るので、画像とページの古いほう（2026-12-20 から）
-        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [1, 4, 7]}}), 10)
-        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [0, 4, 7]}}), 10)
+        # タブ 1 の画像を読んだ店（記録の url の番号とタブがそろった店）は、画像とページの古いほう（2026-12-20 から）
+        image = lambda number: f"https://karaokekan.net/shop2price/image/9/{number}"  # noqa: E731
+        self.assertEqual(plan.kan_order({"verified_at": 10, "url": image(1), "page": {"checked_at": 70, "tabs": [1, 4, 7]}}), 10)
+        self.assertEqual(plan.kan_order({"verified_at": 10, "url": image(0), "page": {"checked_at": 70, "tabs": [0, 4, 7]}}), 10)
+        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [0, 4, 7]}}), 10)  # url の欄が無ければ番号 0
+        # 記録の url とタブの画像が違う店（12-19 までの決まりで画像を取らなかった店）は、ページの時刻だけ。画像の時刻が古いまま先頭に並び、
+        # 「前から確かめられていない店」として 403 を数えなくなるのを防ぐ
+        self.assertEqual(plan.kan_order({"verified_at": 10, "url": image(0), "page": {"checked_at": 70, "tabs": [1, 4, 7]}}), 70)
+        self.assertEqual(plan.kan_order({"verified_at": 10, "page": {"checked_at": 70, "tabs": [2, 5, 8]}}), 70)
+        self.assertEqual(plan.kan_order({"verified_at": 10, "url": "x", "page": {"checked_at": 70, "tabs": [0, 4, 7]}}), 70)
 
     def test_after_a_deadline_the_next_run_starts_with_the_shops_that_were_not_reached(self):
         answers = [response(jpeg()), response(jpeg()), net.OutOfTime("late")]

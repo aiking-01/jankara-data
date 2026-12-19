@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { convertKanOcr, convertKanShop, kanReadImage, STALE_DAYS, todayJst, withoutPeriods } from '../scripts/web/ocr.js';
+import { convertKanOcr, convertKanShop, kanPageProblem, kanReadImage, STALE_DAYS, todayJst, withoutPeriods } from '../scripts/web/ocr.js';
 
 const head = (range, drink, customers) => `<thead><tr><th rowspan="2">${range}</th><th colspan="3">${drink}</th></tr>`
   + `<tr>${customers.map((name) => `<th>${name}</th>`).join('')}</tr></thead>`;
@@ -328,9 +328,12 @@ test('カラオケ館: 公式のページが 30 分料金のタブに読み取�
   assert.equal(run({ ...PAGE, tabs: [0, 3, 6].map(String) }).reason, 'page-missing');
   const detail = run({ ...PAGE, tabs: [1, 4, 7] }).detail;
   assert.equal(detail, '公式のページが 30 分料金のタブに、読み取った画像（番号 0）とは別の画像（番号 1）を見せています。その画像はまだ読めていません');
-  // 2026-12-20 から、読み取った画像の番号は記録の url の末尾。タブが見せている画像を読んだ店は配る条件を満たす（番号 0 でなくても）
+  // 2026-12-20 から、読み取った画像の番号は記録の url の末尾。タブが見せている画像を読んだ店はページの条件を満たすが、
+  // 金額を出すのは番号 0 の画像だけ（番号 1・2 は期間用の枠で、期間の料金表が入ることがある）
   const shown = (url, tabs) => convertKanShop(stored({ ...verified, url, page: { ...PAGE, tabs } }), at).reason;
-  assert.equal(shown('https://karaokekan.net/shop2price/image/61/1', [1, 4, 7]), undefined);
+  assert.equal(kanPageProblem(stored({ ...verified, url: 'https://karaokekan.net/shop2price/image/61/1', page: { ...PAGE, tabs: [1, 4, 7] } }), NOW), null);
+  assert.equal(shown('https://karaokekan.net/shop2price/image/61/1', [1, 4, 7]), 'tab-image');
+  assert.equal(shown('https://karaokekan.net/shop2price/image/61/0', [0, 3, 6]), undefined);
   assert.equal(shown('https://karaokekan.net/shop2price/image/61/1', [0, 3, 6]), 'page-image');
   assert.equal(shown('https://karaokekan.net/shop2price/image/61/12', [1, 4, 7]), 'page-image');
   // url の形が違う記録は、どのタブとも一致しない（url の欄の無い記録だけは前の読み方の番号 0）
@@ -340,6 +343,11 @@ test('カラオケ館: 公式のページが 30 分料金のタブに読み取�
     assert.equal(shown(url, [0, 3, 6]), 'page-image', String(url));
   }
   assert.equal(kanReadImage({}), 0);
+  // 店の ID を渡すと、url の店番号が違えば null（別の店の画像）
+  assert.equal(kanReadImage({ url: 'https://karaokekan.net/shop2price/image/61/1' }, 'kan-61'), 1);
+  assert.equal(kanReadImage({ url: 'https://karaokekan.net/shop2price/image/61/1' }, 'kan-7'), null);
+  assert.equal(kanReadImage({ url: 'https://karaokekan.net/shop2price/image/61/1' }, 'kan-6'), null);
+  assert.equal(kanReadImage({}, 'kan-61'), 0);
   assert.equal(kanReadImage({ url: 'https://karaokekan.net/shop2price/image/61/123456789' }), 123456789);
   // 判定の順番: 記録の形 → error → 古さ → タブの数 → 画像の番号
   assert.equal(run({ ...PAGE, checked_at: NOW - 20 * DAY, tabs: [1, 4] }).reason, 'page-stale');

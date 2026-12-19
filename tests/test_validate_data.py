@@ -316,10 +316,17 @@ class RawAndPublishedTests(unittest.TestCase):
         self.assertEqual(issues, [])
 
     def test_ocr_output_without_table_rejected(self):
+        # まねきねこの読み取りは料金表の HTML でなければならない
+        issues = []
+        v._ocr({"chain": "まねきねこ", "reads": ["Gateway timeout and this is not a price table"], "url": "https://www.karaokemanekineko.jp/x.pdf"},
+               None, "mn-1", issues)
+        self.assertTrue(any("料金表 HTML" in issue for issue in issues))
+        # カラオケ館はタブの画像が告知のことがあるので表を求めない（2026-12-20）。代わりに url がその店の画像の形であることを求める
         issues = []
         v._ocr({"chain": "カラオケ館", "reads": ["Gateway timeout and this is not a price table"], "url": "https://karaokekan.net/x"},
                None, "kan-1", issues)
-        self.assertTrue(any("料金表 HTML" in issue for issue in issues))
+        self.assertFalse(any("料金表 HTML" in issue for issue in issues))
+        self.assertTrue(any("料金の画像ではありません" in issue for issue in issues))
 
     def test_converted_big_echo_sparse_customer_columns_are_valid(self):
         # Big Echo's converter declares all customer types but intentionally

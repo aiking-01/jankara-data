@@ -117,7 +117,7 @@ ATTR_TARGET = re.compile(r"""(?<![\w-])data-bs-target\s*=\s*(?:"([^"]*)"|'([^']*
 BUTTON = re.compile(r"<button\b(" + TAG_BODY + ")>", re.I)
 # 画像の URL（全体が一致するものだけ。後ろに .jpg・?x・#x・小数などが付くものは読まない）。ページ全体では、この形が出る回数も数える
 PAGE_IMAGE = re.compile(r"https?://karaokekan\.net/shop2price/image/([0-9]+)/([0-9]+)(?![0-9/])")
-PAGE_IMAGE_SRC = re.compile(r"https?://karaokekan\.net/shop2price/image/([0-9]+)/(0|[1-9][0-9]*)")
+PAGE_IMAGE_SRC = re.compile(r"https?://karaokekan\.net/shop2price/image/([0-9]+)/(0|[1-9][0-9]{0,8})")  # 番号は 9 桁まで（merge・検査・変換と同じ）
 # 30 分料金のタブ（タブ 1）に、画像以外の見せ方や背景の画像があれば読まない
 # （<input type="image"> や、hidden・class で隠した画像も読まない。class の語は、前後が文字・- でないものだけ）
 PAGE_FIRST_TAB_FORBIDDEN = re.compile(
@@ -427,7 +427,22 @@ def kan_order(record: dict | None) -> int:
     def at(value) -> int:
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
+    # 保存してあるページのタブの画像が、記録の url の画像と違う店は、ページの時刻だけを見る。12-19 までの決まりで画像を取らなかった店
+    # （移行の 1 回目の 187 店）は画像の時刻が古いまま。それで「前から確かめられていない店」（failing_shops）に入ると、その店の 403 を
+    # 数えず、サイトに止められても 3 店で止まらない。1 回取れば url とタブがそろい、画像とページの古いほうに戻る
+    shown = tab_image(page)
+    if shown is not None and shown != stored_image(record):
+        return at(page.get("checked_at"))
     return min(at(record.get("verified_at")), at(page.get("checked_at")))
+
+
+def stored_image(record: dict) -> int | None:
+    """記録の url の画像の番号。url の欄の無い記録は番号 0（前の読み方）、形の違う url は None"""
+    if "url" not in record:
+        return 0
+    url = record.get("url")
+    found = KAN_IMAGE_URL.fullmatch(url) if isinstance(url, str) else None
+    return int(found.group(2)) if found else None
 
 
 FAILING_GAP = 86400  # 確かめた時刻が、いちばん新しい店よりこれだけ古い店は「前から確かめられていない店」（実行は 3 日ごと）
@@ -487,12 +502,12 @@ def check_kan(fetcher: net.Fetcher, target: dict, stored: dict, checks: dict, wo
     record = stored.get(target["id"])
     if isinstance(record, dict) and record.get("key") == target["key"]:
         return False  # 読んだ画像と同じ（URL が替わっていれば、merge.py が記録の url を直す）
-    if known is not None:
-        if target["key"] in known:
-            return False
-        known.add(target["key"])
+    if known is not None and target["key"] in known:
+        return False
     target["file"] = f"{target['id']}.jpg"
     image.save(work / target["file"], quality=92)
+    if known is not None:
+        known.add(target["key"])  # 置けた後に足す（置けなければ、同じ画像の次の店が読む）
     return True
 
 
