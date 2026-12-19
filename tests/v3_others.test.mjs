@@ -1180,7 +1180,11 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
           // 取った日が期間に入ると、通常の表が base 0 から "?" に変わる（be-1193。日付つきの表の日だけ金額が残る）。日付つきの表の日が
           // すべて過ぎると、使える表が無くなる（be-1197。unreadable・no-slot-table）。どちらも設計どおり
           const crossedDated = (c) => c.baseUnknown && (c.from === c.to || c.noTable);
-          const unexplained = label === 'today+30日' ? list : list.filter((c) => !sameUnknown(c) && !crossedDated(c) && (c.from === c.to
+          // カラオケ館の告知の画像の行（2026-12-20）: detail の「確かめた日」と、期間の中・前・後は、画像を確かめた日（checked_at を含む）で
+          // 決まるので、確認日時が進むと変わる。金額を持たない unknown の行どうしで、変わったのが理由と detail だけなら設計どおり
+          const kanNotice = (c) => name === 'kan' && [c.from, c.to].every((state) => /^unknown\/(contact_only|notice_unclear|period_no_table)$/.test(state))
+            && c.keys.every((key) => ['detail', 'reason'].includes(key));
+          const unexplained = label === 'today+30日' ? list : list.filter((c) => !sameUnknown(c) && !crossedDated(c) && !kanNotice(c) && (c.from === c.to
             || ![c.from, c.to].some((state) => /\/period_(no_table|undatable)$/.test(state))));
           t.diagnostic(`${label} ${name}: ${list.length} 店が変わった（説明のつかないもの ${unexplained.length}）${describe(unexplained.length ? unexplained : list)}`);
           if (STABLE_NAMES.includes(name) && unexplained.length) bad.push(`${label} ${name}: ${describe(unexplained)}`);

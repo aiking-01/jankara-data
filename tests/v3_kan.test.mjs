@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { implausiblePrice } from '../scripts/plausible.mjs';
-import { convertKanShop, todayJst } from '../scripts/web/ocr.js';
+import { convertKanShop, kanReadImage, todayJst } from '../scripts/web/ocr.js';
 import { checkLines, readLines, validateRow, writeLines } from '../scripts/v3/lib.mjs';
 import { buildRow, convertKan as convertKanAt, convertShop as convertShopAt, kanLastSeen, readDateOf, readNotice, readOne, readShop } from '../scripts/v3/kan.mjs';
 
@@ -73,12 +73,12 @@ test('v2: 今の元データから convert.mjs と同じ手順で作った kan.j
 // ---- 実データ ----
 
 // 実データには公式のページの記録（page）がまだ無い、または番号 0 でない店がある（そのままだと館の店が配られず、比べる店が 0 になる）。
-// 変換の食い違いを見る試験なので、本物の page は上書きして、全店を「30 分料金のタブが読み取った画像を見せている」と確かめた体にして比べる
-// （page の効き目は、下の「公式の店ページ」の試験が見る）
+// 変換の食い違いを見る試験なので、本物の page は上書きして、全店を「30 分料金のタブが読み取った画像（記録の url の番号）を見せている」と
+// 確かめた体にして比べる（page の効き目は、下の「公式の店ページ」の試験が見る）
 const withPages = (source) => ({
   ...source,
   shops: Object.fromEntries(Object.entries(source.shops).map(([id, shop]) => [id, shop?.chain === 'カラオケ館'
-    ? { ...shop, page: { checked_at: source.updated_at, tabs: [0, 3, 6] } } : shop])),
+    ? { ...shop, page: { checked_at: source.updated_at, tabs: [kanReadImage(shop, id) ?? 0, 13, 16] } } : shop])),
 });
 
 test('実データ: v2 が配る店はすべて v3 でも配り、金額が同じ。出力は検査に通る', { skip: !haveReal }, () => {
@@ -90,8 +90,10 @@ test('実データ: v2 が配る店はすべて v3 でも配り、金額が同�
   let kanShops = 0;
   for (const [id, shop] of Object.entries(source.shops)) {
     if (shop.chain !== 'カラオケ館') continue;
-    kanShops += 1;
     assert.equal(typeof lastSeen[id], 'number');
+    // 金額を出すのは番号 0 の画像だけ（2026-12-20）。タブの告知の画像を読んだ店（期間のあいだ）は、半分の下限の分母に入れない
+    if (kanReadImage(shop, id) !== 0) continue;
+    kanShops += 1;
     const old = convertKanShop(shop, { today: TODAY, now: source.updated_at });
     if (old.reason) continue;
     v2 += 1;

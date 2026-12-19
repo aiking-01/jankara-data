@@ -6,7 +6,7 @@
 // - OCR の 2 回一致は緩めない。金額・時間帯・曜日・区分・注記の読みが 2 回で完全に同じときだけ使う。
 //   飲み物の見出しをどの列に掛けるか（表示用の drink_for とコース）は、2 回が同じ読みのときだけ使い、違えば「不明」に落とす。
 // - v2（scripts/web/ocr.js と convert.mjs、build/kan.json）の読み方は変えない（2026-12-10 に、公式の店ページの確かめ kanPageProblem を
-//   ocr.js に足した。v3 も同じ関数を呼ぶ）。ocr.js が公開している関数（convertKanShop・kanPageProblem・withoutPeriods）はそのまま呼び、
+//   ocr.js に足した。v3 も同じ関数を呼ぶ。2026-12-20 に、番号 0 でない画像は配らない tab-image を足した）。ocr.js が公開している関数（convertKanShop・kanPageProblem・withoutPeriods）はそのまま呼び、
 //   公開していない部品（正規表現など）は、読み方を同じにするためにここへ写してある。ocr.js の読み方を変えたら、ここも見直す。
 // - v2 が読める店は、v3 でも同じ金額で読める（試験で v2 の金額と突き合わせる）。v2 が読めなかった形のうち、v3 の形で表せるものだけを足す。
 // - 出力は、元データ（OCR の読み取りと、その画像が今の画像だと確かめた日 kanLastSeen）と、変換する時刻 now だけで決まる。
@@ -974,12 +974,13 @@ export function readNotice(reads, readDate) {
 }
 
 // 料金表と読めなかった店で、読み取りが告知の画像かを見る。告知・読めない別の画像なら unknown の行、そうでなければ null（今までの理由のまま）。
-//   期間の後（変換する日 today か読んだ日が、終わりの翌日より後）: notice_unclear（終わった告知。読み直すまで）
+//   期間の後（変換する時刻 now の日本時間の日か読んだ日が、終わりの翌日より後）: notice_unclear（終わった告知。読み直すまで）。
+//   today ではなく now で見る（today は読んだ日の代わりにしか使わない約束。本番では同じ日）
 //   画像を確かめてから STALE_DAYS を過ぎた: notice_unclear（今も告知か分からない）
 //   期間の前（読んだ日が始めより前）: period_no_table（期間の告知だけを見せていて、今の料金表を見せていない）
 //   期間の中（読んだ日が始め〜終わりの翌日）: contact_only（公式に数字なし。期間と確かめた日を detail に）
 //   2 回の期間が違う・番号 0 でない画像で 2 回の読み取りに表も告知の文も無い: notice_unclear（unreadable は v3 の見張りが壊れに数える。番号 0 の画像は今までどおり）
-function noticeRow(id, shop, readDate, { today, now }) {
+function noticeRow(id, shop, readDate, now) {
   const number = kanReadImage(shop, id);
   const where = `公式の店ページの 30 分料金のタブ（画像 番号 ${number}）`;
   const row = (reason, detail) => ({ id, status: 'unknown', reason, detail: detail.slice(0, 190) });
@@ -989,7 +990,7 @@ function noticeRow(id, shop, readDate, { today, now }) {
     const span = `${notice.from}〜${notice.to}`;
     const day = dayOf(readDate);
     const end = dayOf(notice.to) + NOTICE_OVERNIGHT;
-    if (day > end || dayOf(today) > end) {
+    if (day > end || dayOf(jstDate(now)) > end) {
       return { row: row('notice_unclear', `${where}は、期間（${span}）の終わった告知を見せています（確かめた日 ${readDate}）`), reason: 'notice-ended' };
     }
     const seen = kanLastSeen(shop);
@@ -1034,7 +1035,7 @@ export function convertShop(id, shop, { today = todayJst(), updatedAt = null, no
   if (problem) return { row: unknown(problem.reason, problem.detail), reason: problem.reason };
   const readDate = readDateOf(shop, { updatedAt, today });
   const read = readShop(shop.reads, { today: readDate });
-  if (read.reason) return noticeRow(id, shop, readDate, { today, now }) ?? { row: unknown(read.reason, read.detail ?? read.reason), reason: read.reason };
+  if (read.reason) return noticeRow(id, shop, readDate, now) ?? { row: unknown(read.reason, read.detail ?? read.reason), reason: read.reason };
   const number = kanReadImage(shop, id);
   if (number !== 0) {
     return { row: unknown('tab-table', `公式の店ページの 30 分料金のタブの画像（番号 ${number}）は料金表ですが、番号 0 でない画像は期間用の表のことがあるので、金額は番号 0 の画像からだけ出します`), reason: 'tab-table' };
