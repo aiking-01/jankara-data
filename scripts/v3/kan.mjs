@@ -33,7 +33,7 @@
 //    ダーツのフリータイムの注記、学生が 3 時間パックと同料金になる日の注記（学生の列を "?"）。
 //    資料: jankara/docs/_work/intensive/chain-kan-ocr.md
 // 7. 30 分料金のタブの告知の画像（2026-12-20。ocr/plan.py はタブが見せている画像を読む）: 2 回の読み取りが、どちらも決まった 1 文
-//    「〜までの料金につきましては、店舗に直接お問い合わせください。」だけで期間が同じなら、画像を確かめた日が期間の中のとき contact_only、
+//    「〜までの料金につきましては、店舗に直接お問い合わせください。」だけ（読み取りの最初か最後の、許す形のマスコットの絵の区画は外す）で期間が同じなら、画像を確かめた日が期間の中のとき contact_only、
 //    前は period_no_table、後は notice_unclear（readNotice・noticeRow。scripts/v3/POLICIES.md 2.5）。金額を出すのは番号 0 の画像の料金表だけで、
 //    番号 0 でない画像の料金表は期間用の表かもしれないので notice_unclear（tab-table）。ocr.js から kanReadImage・periodDays も呼ぶ
 
@@ -943,9 +943,48 @@ export function readDateOf(shop, { updatedAt = null, today = todayJst() } = {}) 
 // 公式の店ページが 30 分料金のタブに、料金表の代わりに「2026年11月27日〜2027年1月11日までの料金につきましては、店舗に直接お問い合わせください。」
 // の画像を見せる店がある（2026-12-10 に 3 店で確かめた。同じ画像を多くの店が使う）。ocr/plan.py はタブが見せている画像を取って 2 回読む。
 // 2 回の読み取りの文が、どちらもこの 1 つの文だけ（タグ・空白を除き NFKC）で、期間（始めと終わりの日付）が同じときだけ告知と読む。
-// ほかの文が 1 文字でもあれば告知と読まない（その店は配らないまま。readNotice は null）
+// ほかの文が 1 文字でもあれば告知と読まない（その店は配らないまま。readNotice は null）。表（<table）が 1 つでもあれば、中身が空でも絵だけでも読まない
+// 例外はマスコットの絵だけ（2026-12-20 の最初の実行で分かった）: OCR は告知の画像のマスコットの絵を、読み取りの最後の区画
+// <div data-bbox="…" data-label="Image"><img alt="Three mascot characters …" /></div>（英語の絵の説明。2 回で言い回しが違う）で書き出す。
+// 外すのは、許す形にぴったり合う絵だけ（形も説明の語も許可で決める。禁止語の一覧は、独立レビューのたびに抜けが見つかった）:
+//   - 区画の並びの最初か最後にある Image の区画で、中身が img 1 つだけ（文の中・Text や Table の区画の中・閉じていない区画の中・区画の外の img は外さない）
+//   - img の属性は alt・title・aria-label だけで、値は二重引用符の中（src・data-* などがあれば外さない）
+//   - 説明に「mascot」の語があり、説明の語がすべて許可リスト（NOTICE_MASCOT_WORDS。実データの 5 通りの説明の語）の中（数字・記号・ほかの語が 1 つでもあれば外さない）
+// 外さなかった絵は、今までどおり〔画像:…〕の文字になり、告知と読まない（安全側。言い回しが変われば notice_unclear に戻り、detail に文の頭が出る）
 const NOTICE_DATE = String.raw`(?:(\d{4})[年/])?(\d{1,2})[月/](\d{1,2})日?(?:\([月火水木金土日祝]\))?`;
 const NOTICE = new RegExp(String.raw`^${NOTICE_DATE}(?:~|〜|-|ー|から)${NOTICE_DATE}までの料金につきましては、?店舗に直接お問い?合わせ(?:ください|下さい)。?$`);
+const NOTICE_IMAGE_BLOCK = String.raw`<div\s+data-bbox="[0-9 ]*"\s+data-label="Image"\s*>\s*(<img(?:\s+(?:alt|title|aria-label)="[^"<>]*")+\s*/?>)(?:\s*</img>)?\s*</div>`;
+const NOTICE_IMAGE_FIRST = new RegExp(String.raw`^\s*${NOTICE_IMAGE_BLOCK}`, 'i');
+const NOTICE_IMAGE_LAST = new RegExp(String.raw`${NOTICE_IMAGE_BLOCK}\s*$`, 'i');
+const NOTICE_PICTURE_TEXT = /\s(?:alt|title|aria-label)="([^"]*)"/gi;
+// 説明の語の許可リスト: 12-20 の実データの 5 通りの説明の語（とその単数・複数、冠詞、色）だけ。1 語でもほかの語・数字・記号があれば外さない。
+// 禁止語の一覧にしない（独立レビューと確認で、料金・値引き・文字を載せる物の語の抜けが毎回見つかった）。言い回しが変われば notice_unclear に戻る（安全側）
+const NOTICE_MASCOT_WORDS = new Set(('a an the and with on its of three mascot mascots character characters standing side-by-side side by '
+  + 'rabbit-like bear-like rabbit bear bow bows ear ears eye eyes closed tie ties cape capes small white pink blue red black yellow green orange purple brown').split(' '));
+const quietPicture = (img) => {
+  const said = [...img.matchAll(NOTICE_PICTURE_TEXT)].map((attr) => attr[1]).join(' ').normalize('NFKC').toLowerCase();
+  const words = said.replace(/[,.:;]/g, ' ').split(/\s+/).filter(Boolean);
+  return words.includes('mascot') || words.includes('mascots') ? words.every((word) => NOTICE_MASCOT_WORDS.has(word)) : false;
+};
+// 読み取りの最初と最後から、許す形のマスコットの絵の区画を外す（いくつ続いても。合わない区画で止まる）
+function withoutMascots(html) {
+  let text = html;
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const edge of [NOTICE_IMAGE_FIRST, NOTICE_IMAGE_LAST]) {
+      const found = edge.exec(text);
+      if (!found || !quietPicture(found[1])) continue;
+      const before = text.slice(0, found.index).trim();
+      const after = text.slice(found.index + found[0].length).trim();
+      // 区画の並びの端にあること（最後の区画なら前が閉じた区画、最初の区画なら後ろが新しい区画）。閉じていない区画の中の絵は外さない
+      if (edge === NOTICE_IMAGE_LAST ? before && !/<\/div>$/i.test(before) : after && !/^<div\b/i.test(after)) continue;
+      text = `${before} ${after}`;
+      changed = true;
+    }
+  }
+  return text;
+}
+const noticeTextOf = (html) => textOf(withoutMascots(html));
 const NOTICE_MAX_DAYS = 400; // これより長い期間は年の読み違いとみなして読まない
 const NOTICE_OVERNIGHT = 1; // 夜の帯は翌朝まで続くので、終わりの日の翌日も期間の中とみなす（ocr.js の OVERNIGHT_DAYS と同じ）
 const dayOf = (date) => Date.UTC(...date.split('-').map((part, at) => Number(part) - (at === 1 ? 1 : 0))) / (DAY_SECONDS * 1000);
@@ -955,9 +994,10 @@ const isoOf = (day) => new Date(day * DAY_SECONDS * 1000).toISOString().slice(0,
 // 告知と読めなければ null。2 回とも告知の文で期間が違えば { reason: 'notice-differ' }。読めれば { from, to }（YYYY-MM-DD）
 export function readNotice(reads, readDate) {
   if (!Array.isArray(reads) || reads.length < 2 || !reads.every((html) => typeof html === 'string')) return null;
+  if (reads.some((html) => /<table/i.test(html))) return null;  // 表があれば、中身が空でも絵だけでも告知と読まない
   const periods = [];
   for (const html of reads) {
-    const match = NOTICE.exec(norm(textOf(html)));
+    const match = NOTICE.exec(norm(noticeTextOf(html)));
     if (!match) return null;
     // 終わりの年だけが書いてあれば、始めの年は終わりの年（始めの月日が終わりより後なら前の年）。periodDays は年の無い始めを
     // 読んだ日に近い年から選ぶので、「12月27日〜2027年1月11日」を 1 年早い期間と読むことがある
@@ -1004,7 +1044,7 @@ function noticeRow(id, shop, readDate, now) {
   }
   const reads = Array.isArray(shop.reads) ? shop.reads.filter((html) => typeof html === 'string') : [];
   if (number !== 0 && reads.length >= 2 && !reads.some((html) => /<table/i.test(html))) {
-    return { row: row('notice_unclear', `${where}の画像を読みましたが、料金表とも決まった告知の文とも読めません: ${norm(textOf(reads[0])).slice(0, 60)}`), reason: 'tab-unread' };
+    return { row: row('notice_unclear', `${where}の画像を読みましたが、料金表とも決まった告知の文とも読めません: ${norm(noticeTextOf(reads[0])).slice(0, 60)}`), reason: 'tab-unread' };
   }
   return null;
 }

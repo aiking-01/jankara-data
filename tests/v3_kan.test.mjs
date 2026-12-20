@@ -720,6 +720,50 @@ test('告知の画像: 2 回の読み取りがどちらも決まった 1 つの�
   assert.deepEqual(endYear('12月27日〜2027年1月11日', '2027-06-01'), { from: '2026-12-27', to: '2027-01-11' });
 });
 
+test('告知の画像: OCR が書き出すマスコットの絵は、許す形（最初か最後の Image の区画・img だけ・mascot の説明）のときだけ外して照合する（2026-12-20 の最初の実行の形）', () => {
+  const period = { from: '2026-11-27', to: '2027-01-11' };
+  const head = '<div data-bbox="35 135 968 293" data-label="Section-Header"><h1>2026年11月27日～2027年1月11日</h1></div>\n';
+  const body = '<div data-bbox="90 338 907 603" data-label="Text"><p>までの料金につきましては、<br>店舗に直接お問い合わせください。</p></div>\n';
+  const image = (alt, img = `<img alt="${alt}" />`) => `<div data-bbox="276 648 647 946" data-label="Image">${img}</div>`;
+  const real = (alt) => head + body + image(alt);  // 12-20 の実データの形: 見出しに期間、本文に残りの文、最後に絵
+  const mascot = 'Three mascot characters standing side-by-side: a white rabbit-like character with pink and blue bows on its ears, a blue bear-like character with closed eyes, and a small pink character with a red cape.';
+  const other = 'Three mascot characters standing side-by-side: a white rabbit-like character with pink and blue bows, a blue bear-like character, and a small pink character with a cape.';
+  assert.deepEqual(readNotice([real(mascot), real(other)], '2026-12-22'), period);  // 説明は 2 回で言い回しが違ってよい
+  assert.deepEqual(readNotice(both(image(mascot) + '\n' + head + body), '2026-12-22'), period);  // 最初の区画
+  assert.deepEqual(readNotice(both(image(mascot) + head + body + image(other) + image('A small pink mascot')), '2026-12-22'), period);  // いくつ続いても
+  assert.deepEqual(readNotice(both(head + body + image('', `<IMG ALT="Mascot." title="A blue bear"></img>`)), '2026-12-22'), period);
+  // 説明: mascot の語が無い・許可リストに無い語（料金・表・文字・掲示・値引き・数・時間など）・数字・記号・実体参照があれば外さない
+  for (const alt of ['', 'Image', 'picture', '.', 'Three characters', 'Rabbit and bear',
+    'Mascot with a price table', 'Mascot holding a sign', 'Mascot with text', 'Mascot and a menu', '3 mascots', 'Mascot ¥150', 'Mascot ￥150', 'Mascot &euro;',
+    'マスコットと料金表', 'mascot 会員価格', 'mascot 看板を持つウサギ', 'mascot メニュー', 'Mascot with lettering', 'Mascot next to signage', 'Mascot holding a chalkboard',
+    'Mascot with a pricelist', 'Priced mascot items', 'Numbered mascots', 'A labeled mascot diagram', 'Mascot JPY', 'Mascot with Japanese characters', 'Mascot with kanji',
+    'Mascot on a billboard', 'Mascot holding a placard', 'Mascot poster', 'Mascot banner with a schedule', 'Mascot timetable', 'Mascot, late night hours', 'Mascot for members',
+    'Mascot discount coupon', 'Mascot reading a book', 'Mascot says hi', 'Stylized title graphic with mascot', 'Three mascot characters standing in a row',
+    'Mascot holding a card showing five hundred', 'mascot holding two thousand', 'Mascot with half off', 'Mascot with Christmas sale', 'Mascot holding a ticket',
+    'Mascot with a speech bubble', 'mascot in front of a display', 'mascot with dates', 'mascot pointing to a QR code', 'mascot with Ⅲ', 'A pirate mascot with a sword', 'Mascot & bear']) {
+    assert.equal(readNotice(both(real(alt)), '2026-12-22'), null, alt);
+  }
+  // 形: img 以外の属性がある・区画の中に img 以外がある・Image でない区画・区画の外の img・文の途中・引用符が違う・表がある（中身が絵だけでも空でも）は外さない
+  for (const html of [head + body + image('', `<img src="x.png" alt="${mascot}" />`), head + body + image('', `<img data-description="price table" alt="mascot" />`),
+    head + body + image('', `<img alt="mascot" /><img alt="mascot" />`), head + body + image('', `<p>年末年始</p><img alt="mascot" />`),
+    head + body + `<div data-bbox="1 2 3 4" data-label="Text"><img alt="mascot" /></div>`, head + body + `<div data-bbox="1 2 3 4" data-label="Table"><img alt="mascot" /></div>`,
+    head + body + `<img alt="mascot" />`, `${head}<div data-bbox="90 338 907 603" data-label="Text"><p>までの<img alt="mascot">料金につきましては、店舗に直接お問い合わせください。</p></div>`,
+    head + image(mascot) + body, head + body + image('', `<img alt='mascot' />`), head + body + image('', `<img alt = "mascot" />`),
+    head + body + image(mascot) + '<table><tr><th><img alt="mascot"></th></tr></table>', `${noticeRead()}<table></table>`,
+    `${noticeRead()}<div aria-label="mascot"></div>`, `${noticeRead()}<figure title="mascot"></figure>`,
+    `<div data-bbox="1 2 3 4" data-label="Text"><p>${NOTICE_TEXT}</p>${image(mascot)}`, `${image(mascot)}<p>${NOTICE_TEXT}</p></div>`]) {  // 閉じていない区画の中
+    assert.equal(readNotice(both(html), '2026-12-22'), null, html);
+  }
+  // 絵を外しても、ほかの文が 1 文字でもあれば告知と読まない
+  assert.equal(readNotice(both(`${real(mascot)}<p>年末年始</p>`), '2026-12-22'), null);
+  // 変換の行も告知になる（期間の中なら contact_only）。読めない別の画像の detail には外した絵が混ざらない
+  const inside = convertAt(tabShop([real(mascot), real(other)]), '2026-12-22');
+  assert.deepEqual([inside.row.reason, inside.reason], ['contact_only', 'notice']);
+  const wrong = convertAt(tabShop(both(real(mascot).replace('2027年1月11日', '2026年1月11日'))), '2026-12-22');
+  assert.equal(wrong.reason, 'tab-unread');
+  assert.ok(!wrong.row.detail.includes('〔画像'), wrong.row.detail);
+});
+
 test('告知の画像: 期間の中は contact_only（公式に数字なし）、前は period_no_table、終わった後は notice_unclear。基準は画像を確かめた日', () => {
   const shop = (date) => tabShop(both(noticeRead()), { date });
   const inside = convertAt(shop('2026-12-22'), '2026-12-22');
