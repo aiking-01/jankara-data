@@ -22,6 +22,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import bigecho_periods  # scripts/ にある
 import cotedazur_periods  # scripts/ にある
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -499,11 +500,14 @@ def _bigecho_raw(item, old, key, issues):
     if short is not None and (not isinstance(short, str) or not re.fullmatch(r"https://big-echo\.jp/\?p=\d+", short)):
         issues.append(f"{key}: 店舗の短縮 URL が異常")
     # 表が減った店。取得スクリプトが店舗ページだと確かめたうえで、表を外して特別料金の見出しなどに替えた店
-    # （price_notes に文がある）や、料金欄ごと表がなくなった店は、変換が金額を出さないので異常にしない。
-    # 修復で外すと、翌日から毎回取り直す店になってしまう
-    explained = notes is not None and (not sections or bool(notes))
-    if old and old.get("sections") and len(sections) < len(old["sections"]) * 0.6 and not explained:
-        issues.append(f"{key}: ビッグエコーの料金表が大量欠落")
+    # （price_notes に文がある）や、表を全部外してお知らせで料金の変わる時期を告知した店は、変換が金額を出さないので異常にしない。
+    # 表が 1 つも無く、その説明も無い取得は、読めていないページと見分けられないので比べる。
+    # 公式は終わった日付つきの表を落とすので、今回取った日でまだ終わっていない表どうしを比べる（bigecho_periods.py）
+    explained = notes is not None and (bool(notes) or (not sections and bigecho_periods.announced(item)))
+    if old and old.get("sections") and not explained:
+        lost = bigecho_periods.compare(item, old)
+        if lost:
+            issues.append(f"{key}: ビッグエコーの料金表が大量欠落（{lost}）")
     for i, section in enumerate(sections):
         if not isinstance(section, dict):
             issues.append(f"{key}: 料金セクションが不正")

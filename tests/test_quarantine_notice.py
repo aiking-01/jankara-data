@@ -315,7 +315,7 @@ class SaveTests(unittest.TestCase):
         issues = []
         v._validate_doc("chain_prices", {"updated_at": 1, "shops": {"be-1": table(1), "be-9": table(1)}},
                         {"updated_at": 1, "shops": {"be-1": table(1)}}, issues)
-        self.assertIn("be-9: ビッグエコーの料金表が大量欠落", issues)
+        self.assertIn("be-9: ビッグエコーの料金表が大量欠落（終わっていない表 9 → 1）", issues)
         write(self.root / "chains.json", {"schema_version": 1, "updated_at": 1,
                                          "shops": [{"id": key, "chain": "ビッグエコー"} for key in ("be-1", "be-2", "be-9")]})
         v.save_quarantine(NOW)
