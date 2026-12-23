@@ -304,6 +304,22 @@ def _v3_delta_issues(folder: Path, name: str, entry: dict) -> list[str]:
     return issues
 
 
+def _v3_follows_source(source: Path | None, name: str, checked_at: int) -> bool:
+    """v3 の本体の確認日時が、元データの店を最後に確かめた日時（publish_v3 の shop_times と同じ数え方）に追いついているか。
+    追いついていれば、進まないのは巡回していないため（止められた後の待ち）で、v3 の変換の失敗ではない。
+    v2 の manifest の確認日時とは比べない（ジャンカラの v2 は、1 店も取れずに止められた回も進む）。読めないときは False。"""
+    path = seen.TRACKED.get(name)
+    if source is None or path is None:
+        return False
+    try:
+        records = seen.records(json.loads((source / Path(path).name).read_text(encoding="utf-8")))
+    except (OSError, ValueError, AttributeError):
+        return False
+    state = seen.load(source / "seen.json")
+    latest = max((seen.last_seen(state, path, key, item) for key, item in records.items()), default=0)
+    return 0 < latest <= checked_at + V3_HELD_HOURS * 3600
+
+
 def _v3_held_issue(name: str, checked_at, v2_entry, now: int) -> str | None:
     """料金の本体の確認日時が、v2（同じ名前が無ければ今）より V3_HELD_HOURS 以上遅れているとき。"""
     if name not in REFRESHED or not _int(checked_at) or checked_at <= 0:
@@ -322,8 +338,9 @@ def _v3_held_issue(name: str, checked_at, v2_entry, now: int) -> str | None:
 
 
 def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS,
-               notices: list[str] | None = None) -> list[str]:
+               notices: list[str] | None = None, source: Path | None = None) -> list[str]:
     """dist/v3 の manifest と本体の完全性と、v3 が v2 より遅れていないかを確かめる。v3 がまだ無ければ何もしない。
+    source があれば、公式サイトに止められて待っているチェーンの確認日時の遅れは、v2（inspect）と同じく失敗にせず ::warning:: にする。
     失敗にしない知らせ（金額なしへの崩れ・conversion_error の多い本体）は notices に足す。"""
     folder = dist / "v3"
     path = folder / "manifest.json"
@@ -403,7 +420,12 @@ def inspect_v3(dist: Path, now: int, stall_hours: float = V3_STALL_HOURS,
             elif problem and notices is not None:
                 notices.append(problem)
             held = _v3_held_issue(name, checked_at, v2_entry, now) if header.get("kind") == "prices" else None
-            if held:
+            # 元データは進んでいるのに v3 だけ遅れているときは、待ちのせいではない（v3 の変換の失敗）ので、待ちでも失敗にする
+            waiting = waiting_for_site(source, name, now) if held and _v3_follows_source(source, name, checked_at) else None
+            if waiting:
+                print(f"::warning::v3/{name}: 確認日時 {_utc(checked_at)} から進んでいませんが、{waiting}"
+                      "（鮮度の失敗にはしません）", flush=True)
+            elif held:
                 issues.append(held)
     # v2 が進んだのに v3 が止まっていないか（v2 の料金の最新の確認日時と、v3 を最後に公開した時刻を比べる）
     v2_latest = max((entry.get("checked_at") for name, entry in v2.items()
@@ -505,7 +527,7 @@ def main() -> int:
     notices: list[str] = []
     source = args.source or args.dist.parent / "source"
     v2_issues = inspect(args.dist, now, args.max_hours, source)
-    v3_issues = inspect_v3(args.dist, now, notices=notices)
+    v3_issues = inspect_v3(args.dist, now, notices=notices, source=source)
     source_issues = inspect_sources(source, args.dist, now)
     report_quarantine(source, now)
     # v3 の知らせは失敗にしない（POLICY-02）。v2 の異常と v3 の異常は分けて数える（どちらの異常かを見分ける）

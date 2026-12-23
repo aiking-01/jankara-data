@@ -999,6 +999,33 @@ class MonitorV3Tests(unittest.TestCase):
     def test_healthy_v3_is_accepted(self):
         self.assertEqual(self.issues(), [])
 
+    def test_a_chain_waiting_after_a_403_is_a_warning_in_v3_too(self):
+        # 2026-12-20〜23: 歌広場が 403 の待ち（7 日）のあいだ、v3 の確認日時の遅れだけが失敗になり、毎日の更新が赤くなり続けた
+        day = 86400
+        held = (monitor.V3_HELD_HOURS + 6) * 3600
+        self.manifest["files"]["bigecho"]["checked_at"] = NOW - held
+        self.save()
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            path = source / monitor.STOP_FILES["bigecho"]
+
+            def issues(shop_at: int, **record) -> list:
+                document = {"shops": {"be-1": {"checked_at": shop_at}}}
+                if record:
+                    document["stopped"] = {"count": 2, "status": "HTTP 403", **record}
+                path.write_text(json.dumps(document), encoding="utf-8")
+                return [i for i in monitor.inspect_v3(self.dist, NOW, source=source) if i.startswith("v3/bigecho: 確認日時")]
+            waiting = {"at": NOW - 3600, "until": NOW - 3600 + 7 * day}
+            self.assertTrue(issues(NOW - held), "止めの記録が無ければ、今までどおり失敗")
+            self.assertEqual(issues(NOW - held, **waiting), [])
+            self.assertTrue(issues(NOW - 3600, **waiting), "元データは進んでいるのに v3 だけ遅れているなら、待ちのあいだでも失敗")
+            self.assertTrue(issues(NOW - held, at=NOW - 9 * day, until=NOW - 3 * day), "待ちが明けて最初の巡回を過ぎても進まなければ失敗")
+            # ジャンカラの v2 は、1 店も取れずに止められた回も確認日時が進む。v2 が新しいことだけで失敗にしない
+            self.write_v2(NOW - 3600, ("jankara", "chains", "bigecho"))
+            self.assertEqual(issues(NOW - held, **waiting), [])
+            path.write_text("{", encoding="utf-8")
+            self.assertTrue([i for i in monitor.inspect_v3(self.dist, NOW, source=source) if i.startswith("v3/bigecho: 確認日時")])
+
     def test_before_the_first_v3_publish_nothing_is_reported(self):
         shutil.rmtree(self.dist / "v3")
         self.assertEqual(self.issues(), [])
@@ -1310,6 +1337,29 @@ class WorkflowTextTests(unittest.TestCase):
                 break
             lines.append(line[10:])
         return "\n".join(lines) + "\n"
+
+    @unittest.skipUnless(BASH, "bash が要ります")
+    def test_ocr_results_are_found_when_only_one_shard_was_read(self):
+        # 2026-12-23: 成果物が 1 つだけのとき download-artifact は reads/ の直下に置く。reads/*/reads.json だけを見て、結果を失った
+        script = self.step_script("ocr.yml", "Store results")
+        stub = ('python() { if [ "$1" = -c ]; then "$REAL_PYTHON" "$@"; else printf "%s\\n" "$@"; fi; }\n')
+        cases = [(["reads/reads.json"], "[0]", 0), (["reads/reads-0/reads.json", "reads/reads-1/reads.json"], "[0, 1]", 0),
+                 (["reads/reads-0/reads.json"], "[0, 1]", 1), ([], "[0]", 1)]
+        for files, shards, code in cases:
+            with self.subTest(files=files, shards=shards), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "reads").mkdir()
+                for name in files:
+                    (Path(directory) / name).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(directory) / name).write_text("[]", encoding="utf-8")
+                run = subprocess.run([BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", stub + script], cwd=directory,
+                                     env={**os.environ, "READ_RESULT": "success", "SHARDS": shards,
+                                          "REAL_PYTHON": sys.executable.replace("\\", "/")},
+                                     capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+                if code == 0:
+                    self.assertEqual([line for line in run.stdout.splitlines() if line.endswith("reads.json")], files)
+                else:
+                    self.assertNotIn("ocr/merge.py", run.stdout)
 
     @unittest.skipUnless(BASH, "bash が要ります")
     def test_refresh_test_parsers_leave_out_v3_tests(self):

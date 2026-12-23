@@ -248,9 +248,18 @@ jobs:
         shell: bash
         env:
           READ_RESULT: ${{ needs.read.result }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
         run: |
           if [ "$READ_RESULT" = success ]; then
-            python ocr/merge.py --checks checks/kan_checks.json reads/*/reads.json
+            # download-artifact は、当てはまる成果物が 1 つだけのとき、名前のフォルダを作らず reads/ の直下に置く
+            # （2026-12-23 の回はこれで reads/*/reads.json が見つからず、確かめた結果ごと失った）。どちらの置き方でも探す
+            mapfile -t files < <(find reads -name reads.json -type f | sort)
+            expected=$(python -c 'import json, os; print(len(json.loads(os.environ["SHARDS"])))')
+            if [ "${#files[@]}" -ne "$expected" ]; then
+              echo "::error::読み取りの結果が ${#files[@]} 個です（分けた数 ${expected}）。一部だけを積まずに止めます"
+              exit 1
+            fi
+            python ocr/merge.py --checks checks/kan_checks.json "${files[@]}"
           else
             # read が動かなかった（skipped）か失敗した回は、画像を確かめた結果だけを積む
             echo "read: $READ_RESULT"
