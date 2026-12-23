@@ -256,7 +256,8 @@ function sectionNameV3(text, page) {
 const dayText = (text) => text.replace(/^平日:/, '').replace(/([金祝前])[昼夜]/g, '$1');
 
 // 1 つの帯を { from, to, sections: { 会員: [{days, price}], ... }, plus: { solo, general } } にする
-function readBand(tokens, label, page = null) {
+// maxPrice: 30 分の金額の上限（省略は v2 の MAX_SLOT_PRICE）
+function readBand(tokens, label, page = null, maxPrice = MAX_SLOT_PRICE) {
   const pair = bandHeader(tokens, label);
   if (!pair) return { reason: 'no-band-time' };
   const note = bandNote(tokens, pair);
@@ -290,7 +291,7 @@ function readBand(tokens, label, page = null) {
     const name = nameOf(section);
     if (page && !name) return { reason: 'unknown-section' };
     const price = cell.text === CLOSED ? null : yen(cell.text);
-    if (price !== null && (price < 1 || price > MAX_SLOT_PRICE)) return { reason: 'price-out-of-range' };
+    if (price !== null && (price < 1 || price > maxPrice)) return { reason: 'price-out-of-range' };
     (sections[name] ??= []).push({ days: dayText(head.text), price, x: centerX(cell) });
   }
   // 見出しの数と金額の数が合わなければ読み落としがある
@@ -301,7 +302,7 @@ function readBand(tokens, label, page = null) {
   const priceColumns = Object.values(sections).reduce((sum, cells) => sum + cells.length, 0);
   const headsOfDay = dayHeads.length;
   if (priceColumns !== headsOfDay) return { reason: `price-count ${priceColumns}/${headsOfDay}` };
-  return { from: pair[0].text, to: pair[1].text, range: rangeOf(pair), lastEntry: note.lastEntry, sections, plus };
+  return { from: pair[0].text, to: pair[1].text, range: rangeOf(pair), lastEntry: note.lastEntry, note: noteOf(tokens, pair), sections, plus };
 }
 
 const DAY_ORDER = ['月', '火', '水', '木', '金', '土', '日', '祝', '祝前']; // bigecho.js の labelOf と同じ並び
@@ -332,7 +333,7 @@ const textOf = (tokens) => tokens.map((token) => token.text).join('');
 
 // 1 ページの表を時間帯ごとに読む。{ bands, whole } か { reason } を返す
 // page は v3 の soloColumns のときだけ 'regular' か 'solo'（v3 の見出しを読む）。null は v2 と同じ
-function readTable(raw, page = null) {
+function readTable(raw, page = null, maxPrice = MAX_SLOT_PRICE) {
   const visible = readTokens(raw);
   if (!visible) return { reason: 'covered-number' };
   const tokens = page ? joinHeads(joinNumbers(visible)) : joinNumbers(visible);
@@ -342,7 +343,7 @@ function readTable(raw, page = null) {
   if (/税[別抜]/.test(whole)) return { reason: 'tax-excluded' };
   const bands = [];
   for (const label of labels) {
-    const band = readBand(tokens, label, page);
+    const band = readBand(tokens, label, page, maxPrice);
     if (band.reason) return band;
     bands.push(band);
   }
@@ -642,14 +643,18 @@ export function manekiConverter(shops, options = {}) {
 // info を渡さなければ告知を確かめられないので読まない。
 // options.explicitDays: true なら、「平日」と名づけた行に公式の列の曜日（祝前・祝を含む）を columnDays で添える（v3 の変換だけ。省略は false で v2 と同じ）
 // options.soloColumns: true なら、「会員(1名様利用)」などの 1 名様の列と 1 名様のページの見出しも読む（v3 の変換だけ。省略は false で v2 と同じ）
+// options.maxSlotPrice: 30 分の金額の上限（v3 の期間の列の表だけ。省略は v2 の 1500 円）
+// options.bandNotes: true なら、読んで問題なしとした帯の時刻の右の注記の文を bandNotes に並べて返す（v3 が、帯より遅くまでの営業の話を表示用に残す。省略は返さない）
 export function convertManeki(tables, info, options = {}) {
   const reason = recordReason(info, options);
   if (reason) return { reason };
-  return convertTables(tables, { explicitDays: options.explicitDays === true, soloColumns: options.soloColumns === true });
+  return convertTables(tables, {
+    explicitDays: options.explicitDays === true, soloColumns: options.soloColumns === true, maxSlotPrice: options.maxSlotPrice, bandNotes: options.bandNotes === true,
+  });
 }
 
 // PDF のページごとの文字の並びから { regular, solo, flat, minStay } か { reason } を返す
-function convertTables(tables, { explicitDays = false, soloColumns = false } = {}) {
+function convertTables(tables, { explicitDays = false, soloColumns = false, maxSlotPrice = MAX_SLOT_PRICE, bandNotes = false } = {}) {
   const pages = (tables ?? []).filter((raw) => raw?.length);
   if (!pages.length) return { reason: 'no-text' };
   // 1 人料金の表は別のページにある。「会員(お1人様)」の見出しだけの表は、通常の表がなければ 1 人用か判断できない
@@ -658,7 +663,7 @@ function convertTables(tables, { explicitDays = false, soloColumns = false } = {
   if (!regularPages.length) return { reason: 'only-solo-table' };
   if (regularPages.length > 1) return { reason: 'several-tables' };
   if (soloPages.length > 1) return { reason: 'several-solo-tables' };
-  const main = readTable(regularPages[0], soloColumns ? 'regular' : null);
+  const main = readTable(regularPages[0], soloColumns ? 'regular' : null, maxSlotPrice);
   if (main.reason) return main;
   const { bands, whole } = main;
 
@@ -709,7 +714,7 @@ function convertTables(tables, { explicitDays = false, soloColumns = false } = {
   // 別のページの 1 人料金の表があればそれを使う。読めなければ 1 人の料金は不確かなものとして扱う
   let soloTableUnread = false;
   if (soloPages.length) {
-    const table = readTable(soloPages[0], soloColumns ? 'solo' : null);
+    const table = readTable(soloPages[0], soloColumns ? 'solo' : null, maxSlotPrice);
     const list = table.reason ? null : soloFromTable(table, plans, explicitDays);
     if (list) soloPlans = list;
     else {
@@ -725,5 +730,6 @@ function convertTables(tables, { explicitDays = false, soloColumns = false } = {
     soloDiffers: (soloDiffers || soloTableUnread) && !soloPlans.length && !flat,
     minStay: /ご利用は1時間から/.test(whole) ? 60 : 0,
     alerts: [...new Set(whole.match(ALERT_WORDS) ?? [])],
+    ...(bandNotes ? { bandNotes: [...new Set(bands.map((band) => band.note).filter(Boolean))] } : {}),
   };
 }
