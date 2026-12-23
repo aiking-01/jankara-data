@@ -68,8 +68,8 @@ def tabs_moved(new: dict, old: dict) -> tuple[list, list, list]:
 
     期間の境ごとに、境の翌日から全店が一巡するまでの数回（3 日ほど）は、中身が同じでも元データをコミットする。取得に失敗して
     間をあけた店・隔離から戻った店が後から初めて取れた回も同じ（その 1 店のために確認日時だけのコミットと v2 の更新が走る。
-    r8 の G2-05）。タブの全日が料金の告知の日（12/18〜1/3。変換は tab-all-notice で不明のまま）でも数える（r8 の G1-02。
-    v3 は良くならないが、告知の日の集合をここに持ち込まない。境の後の 3 回ほどのコミットは許す）"""
+    r8 の G2-05）。タブの全日が料金の告知の日（12/18〜1/3。変換は、その店の表が期間の始まり以降に変わって
+    いなければ tab-all-notice で不明のまま）でも数える（r8 の G1-02。そのときは v3 は良くならないが、告知の日の集合をここに持ち込まない。境の後の 3 回ほどのコミットは許す）"""
     import update_prices  # 取得と同じ決まり（live_tab。変換と同じことは tests/test_update_prices.py の SameRuleAsTheConverter が見張る）
 
     shops = [shop for shop in new.get("shops") or [] if isinstance(shop, dict)]

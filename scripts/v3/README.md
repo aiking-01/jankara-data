@@ -131,7 +131,8 @@ writeLines('build/v3/bigecho.jsonl', 'bigecho', rows, { precedence: CHAIN_PRECED
      終わっていれば `period_no_table`（`range-columns-ended`）。年は PDF の日付に最も近い年で、表の文の「YYYY/M/D時点」から決めても
      同じ年でなければ `unknown`（`range-columns-year`）（`scripts/v3/maneki.mjs` の `rowFromRangeColumns`）。
 5. **ジャンカラの年末年始:** 注記「12月の金土日、12月21日～1月3日は年末年始料金を適用」の日付の集合を作る。その日のタブの表が、
-   注記の無い期間の表と同じならその日は `"?"`、違えばその表（06 §2）。例は `schema/v3/examples/jankara.jsonl` の 4 番。
+   注記の無い期間の表と同じならその日は `"?"`、違えばその表（06 §2）。取得した日のタブの全部の日が注記の日なら、そのタブの表をその範囲の日にだけ置く
+   （SPEC.md 5.8 の「告知の期間のタブ」、POLICIES.md 7 章）。例は `schema/v3/examples/jankara.jsonl` の 4 番。
 6. **1 名様:** 公式に 1 名様の料金があれば `schedule.solo` に完全な表を作る。1 名様の欄に載る時間帯は 1 名様の金額。載らない時間帯は、
    チェーンの規則が `solo: overlay`（今はジャンカラだけ）なら通常の表を写し、`unknown`（ビッグエコーなど）なら `"?"`（提供なしの `null` はそのまま）。
    店に 1 名様の料金があるのに、ある期間のタブに 1 名様の欄が無ければ、その期間の `solo` は `"?"`。

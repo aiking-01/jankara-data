@@ -537,8 +537,9 @@ test('FIXCONV-02・G1-conv-01: タブの表が違う記録も、初日に取れ�
   }
 });
 
-test('FIXCONV-02: 取得した日のタブの全日が告知の日（12/18〜1/3 を期間の中で取った）なら、変換の誤りでなく period_no_table', () => {
-  // 12/18〜1/3 は全日が「12月の金土日、12月21日〜1月3日」に入る。表を置ける日が無い行は作れないので、店を期間による不明にする。
+test('FIXCONV-02: 取得した日のタブの全日が告知の日（12/18〜1/3）で、表が期間の前（12-04）から変わっていなければ、変換の誤りでなく period_no_table', () => {
+  // 12/18〜1/3 は全日が「12月の金土日、12月21日〜1月3日」に入る。この記録の表は 12/4〜12/17 のもの（changed_at 12-04）で、期間が始まってから
+  // 変わっていないので、年末年始の料金として置かない（変わっていれば置く。下の「告知の期間のタブ」）。表を置ける日が無い行は作れないので、店を期間による不明にする。
   // 直す前は「tables[0]: どの schedule からも指されていません」で conversion_error になり、全店が壊れと数えられた
   const shop = { ...clone(shop8()['20261204']), checked_at: Date.UTC(2026, 11, 19, 20) / 1000 };
   const row = J.convertShop(shop, { today: '2026-12-20' }); // 12-20 05:00（日本時間）に取った（12/18〜1/3 のタブの 3 日目）
@@ -1297,6 +1298,225 @@ test('STABLE-01: タブの表が通常と違っても、料金以外の日付つ
   assert.equal(tableFor(row.schedule.regular, '2026-12-11'), '?');
   assert.equal(row.notices.length, 3);
   assert.equal(tableFor(row.schedule.solo, '2026-12-24'), '?');
+});
+
+// ---- 告知の期間のタブ（2026-12-23）: 全部の日が料金の告知の日のタブの表は、その期間の料金の表 ----
+
+const newYear = () => readJson(join(FIXTURES, 'period_tabs_newyear_202612.json'));
+const jst = (text) => Date.parse(`${text}+09:00`) / 1000;
+const spans = (part) => part.periods.map((p) => [p.from, p.to, p.table === '?' ? '?' : 'T']);
+// 表の金額（"?"・null を除く）と、元データの表の金額を、欄・曜日の見出し・区分・金額の組で比べられる形にする
+const priceKeys = (table) => table.plans.flatMap((plan) => plan.rows.flatMap((row) => row.prices
+  .flatMap((value, i) => (typeof value === 'number' ? [`${plan.group}|${row.label}|${(plan.customers ?? table.customers)[i]}|${value}`] : [])))).sort();
+const sourceKeys = (tables) => tables.flatMap((table) => table.plans.flatMap((plan) => plan.days.flatMap((day) => Object.entries(day.prices)
+  .flatMap(([customer, value]) => (value === null ? [] : [`${table.band}|${day.day}|${customer}|${value}`]))))).sort();
+
+test('告知の期間のタブ: 12/18〜1/3 を期間の中で取った記録は、その期間の日にだけ公式の表を置く（通常・1 名様）', () => {
+  const pages = newYear();
+  for (const id of ['8', '262']) {
+    const row = J.convertShop(clone(pages[id]), { today: '2026-12-23' });
+    assert.equal(row.status, 'priced', `${id} ${row.detail}`);
+    assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), [], id);
+    for (const part of ['regular', 'solo']) {
+      assert.deepEqual(spans(row.schedule[part]), [[null, '2026-12-17', '?'], ['2026-12-18', '2027-01-03', 'T']], `${id} ${part}`);
+      assert.equal(row.schedule[part].base, '?');
+    }
+    const table = row.tables[tableFor(row.schedule.regular, '2026-12-23')];
+    assert.deepEqual(priceKeys(table), sourceKeys(pages[id].period_tables[1].regular), id);
+  }
+  // 1 名様は 1 名様の欄の金額（通常の表と違う）
+  const row = J.convertShop(clone(pages['8']), { today: '2026-12-23' });
+  const solo = new Set(priceKeys(row.tables[tableFor(row.schedule.solo, '2026-12-23')]));
+  for (const key of sourceKeys(pages['8'].period_tables[0].solo)) assert.ok(solo.has(key), key);
+  assert.notEqual(tableFor(row.schedule.solo, '2026-12-23'), tableFor(row.schedule.regular, '2026-12-23'));
+});
+
+test('告知の期間のタブ: 始まりの無い「1/3まで」は取得した日から 1/3 まで。前の通常の日にも、「1/4以降」の写しにも置かない', () => {
+  const shop = newYear()['8_until']; // 12-22 に取った
+  const row = J.convertShop(clone(shop), { today: '2026-12-23' });
+  assert.equal(row.status, 'priced', row.detail);
+  assert.deepEqual(L.validateRow(row, { name: 'jankara', idType: 'int' }), []);
+  for (const part of ['regular', 'solo']) {
+    assert.deepEqual(spans(row.schedule[part]), [[null, '2026-12-21', '?'], ['2026-12-22', '2027-01-03', 'T'], ['2027-01-04', null, '?']], part);
+    assert.deepEqual(row.schedule[part].periods.map((p) => p.label),
+      [`1/3まで の料金${J.BEFORE_READ_NOTE}`, '1/3まで の料金', `1/4以降 の料金${J.LAZY_TAB_NOTE}`], part);
+  }
+  assert.deepEqual(priceKeys(row.tables[tableFor(row.schedule.regular, '2026-12-31')]), sourceKeys(shop.period_tables[0].regular));
+  // 期間の最後の日に取れば、その日だけ
+  const last = J.convertShop({ ...clone(shop), checked_at: jst('2027-01-03T07:00:00') }, { today: '2027-01-03' });
+  assert.deepEqual(spans(last.schedule.regular), [[null, '2027-01-02', '?'], ['2027-01-03', '2027-01-03', 'T'], ['2027-01-04', null, '?']]);
+  // 1/5 に取り直して表が変わっていれば、1/4 以降のタブの表が通常の日に当たる（告知の文が残っていても。1/3 までは "?"）
+  const january = J.convertShop({ ...clone(shop), checked_at: jst('2027-01-05T07:00:00'), changed_at: jst('2027-01-05T07:00:00') }, { today: '2027-01-05' });
+  assert.deepEqual(['2027-01-03', '2027-01-04', '2027-01-10'].map((date) => tableFor(january.schedule.regular, date)), ['?', 0, 0]);
+});
+
+test('告知の期間のタブ: 年末年始が 2 つのタブに分かれた店（274）は、取得した日のタブの期間だけ', () => {
+  const row = J.convertShop(clone(newYear()['274']), { today: '2026-12-23' });
+  assert.equal(row.status, 'priced', row.detail);
+  assert.deepEqual(spans(row.schedule.regular), [[null, '2026-12-17', '?'], ['2026-12-18', '2026-12-24', 'T'], ['2026-12-25', '2027-01-03', '?']]);
+});
+
+test('告知の期間のタブ: 告知の日でない日が混ざるタブは今までどおり（告知の日は "?"、ほかの日がタブの表）', () => {
+  const mixed = J.convertShop(clone(newYear()['8_mixed']), { today: '2026-12-23' });
+  assert.deepEqual(['2026-12-10', '2026-12-12', '2026-12-17', '2026-12-18', '2026-12-23'].map((date) => tableFor(mixed.schedule.regular, date)), [0, '?', 0, '?', '?']);
+  // 木曜の 12/17 から始まる・1/4 まで続くタブ（1/4 まで続くほうは、告知の期間より前から同じ表。期間の中で変わった表は下の試験）
+  for (const [from, to, normal, changed] of [['2026-12-17', '2027-01-03', '2026-12-17', null], ['2026-12-18', '2027-01-04', '2027-01-04', '2026-12-17T10:00:00']]) {
+    const shop = clone(newYear()['8']);
+    if (changed) shop.changed_at = jst(changed);
+    Object.assign(shop.period_tables[1], { from, to });
+    shop.period_tables[0].to = L.addDays(from, -1);
+    const row = J.convertShop(shop, { today: '2026-12-23' });
+    assert.equal(row.status, 'priced', `${from} ${to} ${row.detail}`);
+    assert.equal(tableFor(row.schedule.regular, normal), 0, `${from} ${to}`);
+    for (const date of ['2026-12-18', '2026-12-23', '2027-01-03']) assert.equal(tableFor(row.schedule.regular, date), '?', `${from} ${to} ${date}`);
+  }
+});
+
+test('告知の期間のタブ: 表が期間の始まり以降に変わった記録が無ければ、どの日にも置かない（前の期間の表のままの更新漏れかもしれない）', () => {
+  for (const key of ['8', '8_until']) {
+    for (const changed of [undefined, 0, jst('2026-12-06T09:58:32'), jst('2026-12-17T23:59:59'), jst('2026-12-25T00:00:00')]) { // 最後は、確かめた時刻より後の壊れた値
+      const shop = clone(newYear()[key]);
+      if (changed === undefined) delete shop.changed_at;
+      else shop.changed_at = changed;
+      const row = J.convertShop(shop, { today: '2026-12-23' });
+      assert.deepEqual([row.status, row.reason], ['unknown', 'period_no_table'], `${key} ${changed}`);
+      assert.match(row.detail, /^tab-all-notice 2026-12-2[12]$/);
+    }
+    // 期間の初日の変化も、変わった記録に数える
+    const first = J.convertShop({ ...clone(newYear()[key]), changed_at: jst('2026-12-18T00:00:00') }, { today: '2026-12-23' });
+    assert.equal(first.status, 'priced', key);
+  }
+  // 期間の初日に取った記録は、今までどおり置かない
+  const day1 = { ...clone(newYear()['8']), checked_at: jst('2026-12-18T10:00:00'), changed_at: jst('2026-12-18T10:00:00') };
+  assert.equal(J.convertShop(day1, { today: '2026-12-23' }).detail, 'tab-first-day 2026-12-18');
+});
+
+test('告知の期間のタブ: 告知が複数のとき。名前の違う料金が入れば置かない。料金以外の告知のある日は "?"。日付を読めなければ period_undatable', () => {
+  const withTexts = (key, ...texts) => J.convertShop({ ...clone(newYear()[key]), alert_texts: [NOTICE, RESUME, ...texts] }, { today: '2026-12-23' });
+  for (const key of ['8', '8_until']) {
+    const two = withTexts(key, '12月24日、12月25日はクリスマス料金を適用いたします。');
+    assert.deepEqual([two.status, two.reason], ['unknown', 'period_no_table'], key);
+    assert.match(two.detail, /^tab-all-notice/);
+    // 同じ名前の料金の文が 2 つなら置く
+    assert.equal(withTexts(key, '12月31日は年末年始料金を適用いたします。').status, 'priced', key);
+    const rest = withTexts(key, DATED_REST, DATED_CLOSE);
+    assert.equal(rest.status, 'priced', key);
+    assert.deepEqual(L.validateRow(rest, { name: 'jankara', idType: 'int' }), []);
+    for (const part of ['regular', 'solo']) {
+      for (const date of ['2026-12-24', '2026-12-25', '2026-12-31', '2027-01-04']) assert.equal(tableFor(rest.schedule[part], date), '?', `${key} ${part} ${date}`);
+      for (const date of ['2026-12-23', '2026-12-26', '2026-12-30', '2027-01-03']) assert.notEqual(tableFor(rest.schedule[part], date), '?', `${key} ${part} ${date}`);
+    }
+    assert.equal(withTexts(key, '年末年始は特別料金です。').reason, 'period_undatable', key);
+  }
+  // 料金の告知で覆われない日が、料金以外の告知の日で埋まっていても「全部の日が料金の告知の日」とは読まない
+  const gap = J.convertShop({ ...clone(newYear()['8']), alert_texts: ['12月18日～12月30日は年末年始料金を適用いたします。', '12月31日～1月3日は営業時間を短縮いたします。'] }, { today: '2026-12-23' });
+  assert.deepEqual([gap.status, gap.reason], ['unknown', 'period_no_table']);
+});
+
+test('告知の期間のタブ: 始まりの無いタブを告知の週末に取っただけの記録（「12/20まで」を 12/19 に）は置かない。1 名様を読めなければ 1 名様だけ "?"', () => {
+  const weekend = clone(newYear()['8_until']);
+  weekend.alert_texts = ['12月の金土日は年末年始料金を適用いたします。', RESUME];
+  weekend.checked_at = jst('2026-12-19T07:00:00');
+  weekend.changed_at = weekend.checked_at;
+  weekend.period_tables[0].to = '2026-12-20';
+  weekend.period_tables[1].from = '2026-12-21';
+  const row = J.convertShop(weekend, { today: '2026-12-23' });
+  assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'period_no_table', 'tab-all-notice 2026-12-19']);
+  const unread = clone(newYear()['8_until']);
+  unread.period_tables[0].solo_unread = true;
+  const half = J.convertShop(unread, { today: '2026-12-23' });
+  assert.equal(half.status, 'priced', half.detail);
+  assert.notEqual(tableFor(half.schedule.regular, '2026-12-23'), '?');
+  assert.equal(tableFor(half.schedule.solo, '2026-12-23'), '?');
+});
+
+test('告知の期間のタブ: 終わりの無い「12/18以降」を告知の期間の中で取った記録（70 番）は、年末年始の表を 1/4 からの通常の日に置かない', () => {
+  const shop = newYear()['70_open']; // 12-21 に取った。表は 12-19 に変わった年末年始のもの
+  assert.deepEqual(shop.period_tables.map((tab) => [tab.from, tab.to]), [[null, '2026-12-17'], ['2026-12-18', null]]);
+  const convert = (fields) => J.convertShop({ ...clone(shop), ...fields }, { today: '2026-12-23' });
+  const row = convert({});
+  assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'period_no_table', 'tab-all-notice 2026-12-21']);
+  // タブが告知の期間より前から・途中から始まっていても、変わった記録が無くても同じ
+  for (const from of ['2026-12-04', '2026-12-20', null]) {
+    const tabs = clone(shop.period_tables);
+    tabs[1].from = from;
+    assert.equal(convert({ period_tables: from === null ? [tabs[1]] : tabs }).reason, 'period_no_table', String(from));
+  }
+  assert.equal(convert({ changed_at: 0 }).reason, 'period_no_table');
+  // 表が告知の日の連続（12/18〜1/3）より前から同じなら、告知の期間の表ではない。今までどおり、告知の日だけ "?"
+  const before = convert({ changed_at: jst('2026-12-17T23:59:59') });
+  assert.equal(before.status, 'priced', before.detail);
+  assert.deepEqual(spans(before.schedule.regular), [[null, '2026-12-17', '?'], ['2026-12-18', '2027-01-03', '?'], ['2027-01-04', null, 'T']]);
+  // 「N月の<曜日>」だけの連続（ふつうの週末）に取った「12/4以降」は、今までどおり
+  const tabs = clone(shop.period_tables);
+  tabs[0].to = '2026-12-03';
+  tabs[1].from = '2026-12-04';
+  const weekend = convert({ period_tables: tabs, checked_at: jst('2026-12-12T07:00:00'), changed_at: jst('2026-12-12T07:00:00') });
+  assert.equal(weekend.status, 'priced', weekend.detail);
+  assert.deepEqual(['2026-12-10', '2026-12-12', '2026-12-14', '2026-12-25', '2027-01-04'].map((date) => tableFor(weekend.schedule.regular, date)), [0, '?', 0, '?', 0]);
+});
+
+test('告知の期間のタブ: 期間の直後の「1/4以降」は、表が年末年始の期間の中で変わったままなら、初日の翌日より後に取っても置かない', () => {
+  const until = newYear()['8_until']; // 表は 12-22 に変わった年末年始のもの
+  const convert = (checked, changed, fields = {}) => J.convertShop({ ...clone(until), checked_at: jst(checked), changed_at: jst(changed), ...fields }, { today: '2027-01-05' });
+  for (const checked of ['2027-01-05T07:00:00', '2027-01-20T07:00:00']) {
+    for (const changed of ['2026-12-18T00:00:00', '2026-12-22T10:00:00', '2027-01-03T23:59:59']) {
+      const row = convert(checked, changed);
+      assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'period_no_table', `tab-after-notice ${checked.slice(0, 10)}`], `${checked} ${changed}`);
+    }
+    // 1/4 以降に変わった表・年末年始より前から同じ表（年末年始に取れなかった店）は置く
+    for (const changed of ['2027-01-04T00:00:00', '2026-12-17T23:59:59']) {
+      const row = convert(checked, changed);
+      assert.equal(row.status, 'priced', `${checked} ${changed} ${row.detail}`);
+      assert.deepEqual(['2027-01-03', '2027-01-04', '2027-01-10'].map((date) => tableFor(row.schedule.regular, date)), ['?', 0, 0]);
+    }
+  }
+  // 直後でないタブ（1/5 から）も、表が年末年始の期間の中で変わったままなら同じ。「N月の<曜日>」だけの告知の直後のタブは、今までどおり
+  const later = clone(until.period_tables);
+  later[0].to = '2027-01-04';
+  later[1].from = '2027-01-05';
+  assert.equal(convert('2027-01-06T07:00:00', '2026-12-22T10:00:00', { period_tables: later }).detail, 'tab-after-notice 2027-01-06');
+  assert.equal(convert('2027-01-06T07:00:00', '2027-01-05T10:00:00', { period_tables: later }).status, 'priced');
+  const weekday = clone(until.period_tables);
+  weekday[0].to = '2026-12-20';
+  weekday[1].from = '2026-12-21';
+  const row = convert('2026-12-22T07:00:00', '2026-12-19T07:00:00', { period_tables: weekday, alert_texts: ['12月の金土日は年末年始料金を適用いたします。'] });
+  assert.equal(row.status, 'priced', row.detail);
+});
+
+test('告知の期間の表: 表が期間の中で変わったままなら、期間の後まで続くタブ・期間タブの無い店でも、いつ取っても通常の日に置かない', () => {
+  // 終わりの無い「12/18以降」（70 番）を、期間が終わった後に取り直した記録
+  const open = newYear()['70_open'];
+  const at = (shop, checked, changed) => J.convertShop({ ...clone(shop), checked_at: jst(checked), changed_at: jst(changed) }, { today: '2027-01-05' });
+  // 「12/18〜1/10」のタブ（期間の中・後）
+  const long = clone(newYear()['8']);
+  long.period_tables[1].to = '2027-01-10';
+  // 期間タブの無い店
+  const plain = baseShop({ alerts: ['年末年始'], alert_texts: open.alert_texts });
+  for (const [name, shop, days] of [['12/18以降', open, ['2027-01-04', '2027-01-05', '2027-01-20']], ['12/18〜1/10', long, ['2026-12-23', '2027-01-05']], ['タブ無し', plain, ['2026-12-23', '2027-01-05']]]) {
+    for (const day of days) {
+      const stale = at(shop, `${day}T07:00:00`, '2026-12-20T07:00:00');
+      assert.deepEqual([stale.status, stale.reason, stale.detail], ['unknown', 'period_no_table', `tab-after-notice ${day}`], `${name} ${day}`);
+      // 変わった記録の無い店（初めて読んだ店）も、期間の中で読んだなら同じ
+      if (day < '2027-01-04') assert.equal(J.convertShop({ ...clone(shop), checked_at: jst(`${day}T07:00:00`), changed_at: 0 }, { today: '2027-01-05' }).reason, 'period_no_table', `${name} ${day}`);
+      const usual = at(shop, `${day}T07:00:00`, '2026-12-17T07:00:00'); // 期間より前から同じ表
+      assert.equal(usual.status, 'priced', `${name} ${day} ${usual.detail}`);
+      if (day < '2027-01-05') continue;
+      const switched = at(shop, `${day}T07:00:00`, '2027-01-04T07:00:00'); // 期間の後に変わった表
+      assert.equal(switched.status, 'priced', `${name} ${day} ${switched.detail}`);
+      assert.equal(typeof (tableFor(switched.schedule.regular, '2027-01-06') ?? switched.schedule.regular.base), 'number', `${name} ${day}`);
+    }
+  }
+});
+
+test('告知の期間のタブ: 始まりの無い「1/3まで」を告知の日の連続の初日（12/18）に取った記録は置かない（初日の決まり。表が前の期間のままかもしれない）', () => {
+  const until = newYear()['8_until'];
+  const read = (day) => J.convertShop({ ...clone(until), checked_at: jst(`${day}T07:00:00`), changed_at: jst(`${day}T07:00:00`) }, { today: '2026-12-23' });
+  const first = read('2026-12-18');
+  assert.deepEqual([first.status, first.reason, first.detail], ['unknown', 'period_no_table', 'tab-all-notice 2026-12-18']);
+  const second = read('2026-12-19');
+  assert.equal(second.status, 'priced', second.detail);
+  assert.deepEqual(spans(second.schedule.regular), [[null, '2026-12-18', '?'], ['2026-12-19', '2027-01-03', 'T'], ['2027-01-04', null, '?']]);
 });
 
 test('STABLE-01: タブの表が通常と同じなら、告知のある日も料金の告知の日も "?"（今までどおり）', () => {

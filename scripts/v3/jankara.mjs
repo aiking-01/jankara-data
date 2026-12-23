@@ -106,6 +106,7 @@ function daysIn(year, month) {
 // 文の項目を、店を読んだ日（readDate。日本時間 YYYY-MM-DD）以降に終わる最初の年の日付にする。{dates, from, to} か null。
 // 項目の年は、まとめて 1 つの季節の年（y）で決める。読んだ日 2027-01-02 なら 2026-12-21〜2027-01-03 の季節。
 // 変換する日ではなく読んだ日で決めるので、季節が終わっても読み直すまで同じ季節のまま（変換する日で本体を変えない）
+// ranged: 「N月の<曜日>」でなく、日付（「M月D日」「M月D日～」）で書かれた日（noticeTab が使う）
 export function resolveNotice(parsed, readDate) {
   const wrap = parsed.items.some((item) => (item.type === 'weekdays' ? item.month : item.m1) >= 10);
   const thisYear = Number(readDate.slice(0, 4));
@@ -117,7 +118,8 @@ export function resolveNotice(parsed, readDate) {
     if (occurrences.reduce((max, o) => (o.end > max ? o.end : max), '') >= readDate) break;
   }
   const dates = [...new Set(chosen.flatMap((o) => o.dates))].sort();
-  return { dates, from: dates[0], to: dates.at(-1) };
+  const ranged = chosen.filter((_, i) => parsed.items[i].type === 'range').flatMap((o) => o.dates);
+  return { dates, from: dates[0], to: dates.at(-1), ranged };
 }
 
 // 日付を含む文（「12月24日」「12/24」「12月の金土日」）。料金・告知の語が無くても捨てない（CONV2-01）
@@ -222,7 +224,8 @@ export function parseDatedSentence(sentence) {
   return { name: DATED_NAME, items };
 }
 
-// 店の告知の文 → {days: Map(日付 → 料金の名前), notices: [{text, from, to}]}。告知が無ければ null。
+// 店の告知の文 → {days: Map(日付 → 料金の名前), notices: [{text, from, to}], fees}。告知が無ければ null。
+// fees: 料金の告知の日だけの Map(日付 → {names: その日に当たる料金の名前の集合, ranged: 日付で書かれた日か})（noticeTab が使う）
 // 期間として読む文: 告知の語（ALERT_WORDS）か「料金」を含む文（語に無い名前の特別料金も読む。CONVA-06）と、
 // 料金・告知の語は無いが日付を含む文（休止・閉店の告知など。その日を "?" にする。CONV2-01）。日付も語も無い文だけを読まない。
 // period_undatable にする店: 告知を読めていない（alert_texts が配列でない。料金の欄が無いなど。M1SILENT-02）、
@@ -248,6 +251,7 @@ export function readSeasons(shop, readDate) {
     return null;
   }
   const days = new Map();
+  const fees = new Map();
   const notices = [];
   for (const sentence of [...sentences, ...dated]) {
     const parsed = sentences.includes(sentence) ? parseNoticeSentence(sentence) : parseDatedSentence(sentence);
@@ -255,6 +259,14 @@ export function readSeasons(shop, readDate) {
     if (!resolved) throw new Problem('period_undatable', short(`告知の日付を読めない: ${sentence}`));
     // 告知のある日（日付つきの文）の印は、同じ日の料金の名前より優先する（料金の名前で消すと、タブの表で確定にしてしまう。STABLE-01）
     for (const date of resolved.dates) if (parsed.name === DATED_NAME || !days.has(date)) days.set(date, parsed.name);
+    if (parsed.name !== DATED_NAME) {
+      for (const date of resolved.dates) {
+        const fee = fees.get(date) ?? { names: new Set(), ranged: false };
+        fee.names.add(parsed.name);
+        if (resolved.ranged.includes(date)) fee.ranged = true;
+        fees.set(date, fee);
+      }
+    }
     notices.push({ text: String(sentence).trim().replace(/(?:いたします|致します|します)?。?$/, ''), from: resolved.from, to: resolved.to });
   }
   for (const word of alerts) {
@@ -262,7 +274,7 @@ export function readSeasons(shop, readDate) {
       throw new Problem('period_undatable', short(`告知の語 ${word} の文が残っていない`));
     }
   }
-  return { days, notices };
+  return { days, notices, fees };
 }
 
 // 連続する日（同じ名前）の並び → [{from, to, name}]
@@ -667,14 +679,22 @@ export function parseHours(text) {
 // 料金の告知の日: 注記の無い期間の表（ref）と同じ表なら "?"。違う表ならその表を使う（06 §2）。ref が無ければ "?"。
 // 告知のある日（料金以外の日付つきの告知。name が DATED_NAME）: タブの表にかかわらず "?"（休止中のプラン・短い営業時間は
 // 表から読めない。SPEC 5.11。STABLE-01）
-export function splitTabs(tabs, tables, runs) {
+// own: 全部の日が料金の告知の日のタブ（noticeTab。{index: タブの番号, from: 表を置く最初の日}）。そのタブの表は告知の期間の表なので、
+// 料金の告知の日にそのまま置く（告知のある日は "?" のまま）。始まりの無いタブは、from より前を "?" にする
+export function splitTabs(tabs, tables, runs, own = null) {
   const overlaps = (tab, run) => (tab.to === null || run.from <= tab.to) && (tab.from === null || run.to >= tab.from);
   const reference = new Set(tabs.flatMap((tab, i) => (tables[i] !== '?' && !runs.some((run) => overlaps(tab, run)) ? [tables[i]] : [])));
   const pieces = [];
-  tabs.forEach((tab, i) => {
+  tabs.forEach((given, i) => {
     const table = tables[i];
-    // 表が ref と違うタブでは、料金の告知の日はタブの表のまま。告知のある日だけを切る
-    const special = reference.size && !reference.has(table);
+    const mine = own !== null && own.index === i;
+    let tab = given;
+    if (mine && table !== '?' && given.from === null) {
+      pieces.push({ from: null, to: addDays(own.from, -1), table: '?', label: `${given.label}${BEFORE_READ_NOTE}`, reason: 'period_unknown' });
+      tab = { ...given, from: own.from };
+    }
+    // 表が ref と違うタブ・告知の期間のタブ（own）では、料金の告知の日はタブの表のまま。告知のある日だけを切る
+    const special = mine || (reference.size && !reference.has(table));
     const hit = runs.filter((run) => overlaps(tab, run) && (!special || run.name === DATED_NAME));
     const normal = (from, to) => ({ from, to, table, label: tab.label, ...(table === '?' ? { reason: 'period_unknown' } : {}) });
     if (table === '?' || !hit.length) {
@@ -697,6 +717,68 @@ export function splitTabs(tabs, tables, runs) {
 // 期間タブの表を "?" にした期間のラベルに足す理由（画面に出る。CJ-01・FIXCONV-02）。取得した日を含まないタブの期間
 // （静的な HTML には、取得した時点の期間の表しか入っていない）
 export const LAZY_TAB_NOTE = '（取得した日の期間の表しか読めない）';
+
+// 始まりの書かれていないタブ（「1/3まで」）の表を告知の期間の表として置くとき、取得した日より前の期間のラベルに足す理由
+export const BEFORE_READ_NOTE = '（取得した日より前の料金は確かめていない）';
+
+// 取得した日のタブ（tab）が、告知の期間のタブか: タブの範囲（始まりが書かれていなければ取得した日から）の全部の日が料金の告知の日。
+// 例: 告知「12月の金土日、12月21日～1月3日は年末年始料金」の店の「12/18〜1/3」（12/18 は金曜）と、12-22 に取った「1/3まで」。
+// 公式が、告知の日だけの期間のタブとして出している表なので、その期間の料金の表と読む（POLICIES 7 章「告知の期間のタブ」）。
+// 返す値: null（告知の日でない日が混ざる・料金の告知が無い。扱いは今までどおり）か、
+// {from: 表を置く最初の日, usable: 表をその期間のものとして使えるか}。使えないのは次のとき（どの日にも置かず period_no_table）:
+// - 名前の違う料金の告知が範囲に入る（「年末年始料金」と「クリスマス料金」）: 表が 1 つなので、どちらの料金の表か決まらない
+// - 表が、期間の始まり（始まりの無いタブは、取得した日を含む告知の日の連続の最初の日）以降に変わった記録（changed_at）が無い: 前の期間の
+//   表と全く同じで、公式の更新漏れか、値の変わらない期間かを決められない。通常料金を特別期間の料金として出さない側にする
+// - 始まりの無いタブで、告知の日の連続が「N月の<曜日>」の日だけでできている: 平日を含む長い期間のタブを週末に取っただけかもしれない
+// - 始まりの無いタブを、告知の日の連続の最初の日に取った: 期間の初日の決まり（liveTabIndex の first-day）と同じで、表が前の期間のままか決められない
+// - 終わりの無いタブ（「12/18以降」）を、日付で書かれた告知の日の連続の中で取り、表がその連続より前から同じだと確かめられない: 表が告知の
+//   期間のものか、終わった後（1/4 から）の通常のものか決められない。終わった後の通常の日に、期間の料金を置かない。
+//   連続より前から同じ表なら、告知の期間の表ではないので null（今までどおり、告知の日だけ "?"）
+export function noticeTab(tab, readDate, fees, changedDate) {
+  if (!fees) return null;
+  const from = tab.from ?? readDate;
+  if (tab.to == null) {
+    const run = feeRun(fees, readDate);
+    if (!run?.ranged || (changedDate !== null && changedDate < run.from)) return null;
+    return { from, usable: false };
+  }
+  const names = new Set();
+  let ranged = false;
+  for (let date = from; date <= tab.to; date = addDays(date, 1)) {
+    const fee = fees.get(date);
+    if (!fee) return null;
+    for (const name of fee.names) names.add(name);
+    ranged ||= fee.ranged;
+  }
+  const start = tab.from ?? feeRun(fees, from).from;
+  const switched = changedDate !== null && start <= changedDate && changedDate <= readDate;
+  return { from, usable: names.size === 1 && switched && (tab.from != null || (ranged && start < readDate)) };
+}
+
+// date を含む料金の告知の日の連続 {from, to, ranged: 日付で書かれた日が入るか}。date が告知の日でなければ null
+function feeRun(fees, date) {
+  if (!fees.has(date)) return null;
+  let from = date;
+  let to = date;
+  while (fees.has(addDays(from, -1))) from = addDays(from, -1);
+  while (fees.has(addDays(to, 1))) to = addDays(to, 1);
+  let ranged = false;
+  for (let day = from; day <= to; day = addDays(day, 1)) ranged ||= fees.get(day).ranged;
+  return { from, to, ranged };
+}
+
+// 今の表が、日付で書かれた告知の日の連続の中で最後に変わったもの（changedDate）なのに、表を置く範囲（tab）がその連続の後の日まで続くか。
+// 例: 12-19 に変わった表を、「1/4以降」「12/18以降」「1/10まで」のタブや、期間タブの無い店の全部の日に置くとき。見えているのは告知の期間の
+// 表のまま（公式がまだ切り替えていない）かもしれないので、通常の日に期間の料金を出さないよう、どの日にも置かない（period_no_table、
+// tab-after-notice）。取った日が期間の中でも後でも同じ。連続より前から同じ表は、期間の表ではないので置く。
+// 告知の年は「読んだ日以降に終わる年」で決まり、期間の後に読むと翌年になるので、表が変わった日で読み直す。
+// 告知の文がもう消えている記録では、確かめられない（今までどおり、初日の翌日からはタブの表。POLICIES 7 章の限界）
+function staleNoticeTable(shop, tab, readDate, changedDate) {
+  const at = changedDate ?? readDate; // 変わった記録の無い店（初めて読んだ店）は、読んだ日が期間の中なら期間の表かもしれない
+  const fees = readSeasons(shop, at)?.fees;
+  const run = fees ? feeRun(fees, at) : null;
+  return Boolean(run?.ranged) && (tab.to == null || tab.to > run.to);
+}
 
 // 期間タブの記録で、静的な表が本物として当たるタブの番号（無ければ -1）。CJ-01・FIXCONV-02・G1-conv-01。
 // 店のページの静的な HTML では、3 つのタブの入れ物すべてに「取得した時点の期間」の表が入っている（タブの中身は、ページを開いた後に
@@ -789,11 +871,13 @@ function pricedRow(shop, readDate) {
   const tabs = Array.isArray(shop.period_tables) && shop.period_tables.length ? shop.period_tables : null;
   let parts; // {regular, solo?}: tabs が無ければ表の番号、あれば期間タブごとの表の番号か "?"
   let lazy = null; // {regular, solo}: 期間タブごとに、取得した日を含まないタブなので "?" にしたか（CJ-01・FIXCONV-02）
+  let own = null; // 取得した日のタブが告知の期間のタブのとき（noticeTab）、{index, from}
 
   if (!tabs) {
     // 期間タブの無い店（今の元データの 3 重の表は、同じ表を 1 つにして同じ扱い）
     const regular = uniqueTables(shop.regular, 'period_undatable');
     if (!regular.length) throw new Problem('unreadable', '通常料金の表が無い');
+    if (staleNoticeTable(shop, { from: null, to: null }, readDate, changedDateOf(shop))) throw new Problem('period_no_table', `tab-after-notice ${readDate}`);
     const solo = uniqueTables(shop.solo, 'period_undatable');
     parts = { regular: take(regular, 'regular') };
     if (solo.length) parts.solo = take(overlay(regular, solo), 'solo');
@@ -841,6 +925,13 @@ function pricedRow(shop, readDate) {
       if (i !== at || soloLive === null) return '?';
       return soloLive === 'regular' ? take(regs[i], 'solo') : take(overlay(regs[i], soloLive), 'solo');
     });
+    // 取得した日のタブの全部の日が料金の告知の日なら、その表は告知の期間の表。期間のものと確かめられないときは、始まりの無いタブで
+    // 告知より前の日（通常の日）に置くこともしない（どの日にも置けないので period_no_table。tab-all-notice）
+    const changedDate = changedDateOf(shop);
+    const notice = noticeTab(tabs[at], readDate, seasons?.fees, changedDate);
+    if (notice && !notice.usable) throw new Problem('period_no_table', `tab-all-notice ${readDate}`);
+    if (notice) own = { index: at, from: notice.from };
+    else if (staleNoticeTable(shop, tabs[at], readDate, changedDate)) throw new Problem('period_no_table', `tab-after-notice ${readDate}`);
     // 空のタブ（表の無い期間）と、1 名様を読めていないタブ（solo_unread）には理由を付けない（今までどおり）
     lazy = {
       regular: tabs.map((_, i) => i !== at && regs[i] !== null),
@@ -858,13 +949,13 @@ function pricedRow(shop, readDate) {
         const label = String(tab.label ?? '').slice(0, 200) || '期間の料金';
         return { from: tab.from ?? null, to: tab.to ?? null, label: lazy[part][i] ? `${label}${LAZY_TAB_NOTE}` : label };
       });
-      schedule[part] = { base: '?', periods: splitTabs(spans, parts[part].map(remap), runs) };
+      schedule[part] = { base: '?', periods: splitTabs(spans, parts[part].map(remap), runs, own) };
     } else {
       schedule[part] = { base: remap(parts[part]), periods: seasonPieces(runs) };
     }
   }
-  // 期間タブの店で、通常料金の表をどの日にも置けなかった記録（取得した日のタブの全日が、料金の告知の日に入る。例: 12/18〜1/3 の
-  // タブをその期間の中で取った年末年始。告知の日は、通常の表と比べる相手が無いので "?"）: どの期間からも指されない表を持つ行は
+  // 期間タブの店で、通常料金の表をどの日にも置けなかった記録（取得した日のタブの全日が、料金以外の告知のある日に入るなど。
+  // 告知の期間のものと確かめられない表は、上で先に同じ理由にしている）: どの期間からも指されない表を持つ行は
   // 作れない（SPEC 5.9）ので、店を period_no_table にする。変換の誤り（conversion_error）にはしない（壊れではなく、期間による不明。
   // 公開の検査の崩れの見張りが、全店の「壊れ」と数えないため）
   if (tabs && schedule.regular.periods.every((piece) => piece.table === '?')) {
@@ -890,6 +981,13 @@ export function readDateOf(shop, { updatedAt = null, today = null } = {}) {
   if (Number.isInteger(shop?.checked_at) && shop.checked_at > 0) return jstDate(shop.checked_at);
   if (Number.isInteger(updatedAt) && updatedAt > 0) return jstDate(updatedAt);
   return today;
+}
+
+// 表が最後に変わった日（日本時間）。変わった記録が無い（0・欄が無い）・確かめた時刻より後の壊れた値なら null
+function changedDateOf(shop) {
+  const at = shop.changed_at;
+  if (!Number.isInteger(at) || at <= 0 || (Number.isInteger(shop.checked_at) && at > shop.checked_at)) return null;
+  return jstDate(at);
 }
 
 // 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ conversion_error。

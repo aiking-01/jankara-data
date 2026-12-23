@@ -22,6 +22,8 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import cotedazur_periods  # scripts/ にある
+
 ROOT = Path(__file__).resolve().parents[1]
 RAW = {
     "chains": "chains.json",
@@ -771,7 +773,6 @@ def _cotedazur_prices(item, old, key, issues):
             if rows is not None and (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)):
                 issues.append(f"{key}.price_plan[{index}].{group}: 料金行が不正")
 
-    values = {}
     has_30_minute_price = False
 
     def visit(value, path="price_plan"):
@@ -794,7 +795,6 @@ def _cotedazur_prices(item, old, key, issues):
                     if amount > limit:
                         issues.append(f"{key}.{child_path}: 金額の上限を超えています ({amount})")
                         continue
-                    values[child_path] = amount
                     if field.endswith("_30"):
                         has_30_minute_price = True
                 elif isinstance(child, (dict, list)):
@@ -807,27 +807,10 @@ def _cotedazur_prices(item, old, key, issues):
     if not has_30_minute_price:
         issues.append(f"{key}: 30分料金がありません")
     if old:
-        before = {}
-        # Older records may include fetch metadata that is absent from dist.
-        def old_visit(value, path="price_plan"):
-            if isinstance(value, dict):
-                for field, child in value.items():
-                    child_path = f"{path}.{field}"
-                    if COTE_PRICE_FIELD.search(field):
-                        if child is None or (isinstance(child, str) and child.strip() in ("", "-", "ー", "－")):
-                            continue
-                        normalized = unicodedata.normalize("NFKC", str(child)).replace(",", "").strip()
-                        if re.fullmatch(r"\d+", normalized):
-                            before[child_path] = int(normalized)
-                    elif isinstance(child, (dict, list)):
-                        old_visit(child, child_path)
-            elif isinstance(value, list):
-                for index, child in enumerate(value):
-                    old_visit(child, f"{path}[{index}]")
-        old_visit(old.get("price_plan", []))
-        if before and len(values) < len(before) * 0.65:
-            issues.append(f"{key}: 料金セルが大量に欠落")
-        _price_delta(before, values, key, issues)
+        # 前回との比べは、今回取った時点で終わっていない期間どうしを、公式の期間の日付で突き合わせる。公式は終わった期間を落として
+        # 返すので、並びの番号と全部の金額の数で比べると、正しい取得を「大量に欠落」で外す（cotedazur_periods.py）
+        issues.extend(f"{key}: {text}" for text in cotedazur_periods.compare(item, old))
+
 
 # メガビッグの金額のセルは、取得で数字だけにしたもの（カンマなし）か、その曜日は提供なしの「-」
 MEGABIG_CELL = re.compile(r"^(?:\d{1,5}|-)$")
@@ -1172,8 +1155,11 @@ def _validate_doc(name, current, previous, issues, *, allow_empty_old=False, bui
             WARNINGS.append(f"{name}: 配る店の数が大きく変わりました ({old_count} → {fresh_count})")
     elif not allow_empty_old and fresh_count < old_count * (0.95 if name != "ocr" else 0.90) and old_count - fresh_count > 2:
         issues.append(f"{name}: 店舗数が異常に減少 ({old_count} → {fresh_count})")
-    if not built and old_count and not allow_empty_old and fresh_count > old_count * 1.25 + 10:
-        issues.append(f"{name}: 店舗数が異常に増加 ({old_count} → {fresh_count})")
+    # 隔離から戻る店は、増えた店に数えない（減少の側と同じ）。数えると、まとめて隔離した店が正しい取得で戻る日に元データが丸ごと
+    # 前回に戻り、次の日も同じになって戻れない。戻る店も 1 店ずつの検査は通る
+    grown = fresh_count - len((set(fresh) & set(held)) - set(old))
+    if not built and old_count and not allow_empty_old and grown > old_count * 1.25 + 10:
+        issues.append(f"{name}: 店舗数が異常に増加 ({old_count} → {grown})")
     changed = [key for key, value in fresh.items()
                if _meaning(value) != _meaning(old.get(key) if key in old else held.get(key))]
     if old_count > 50 and len(changed) > max(20, old_count * 0.35):
