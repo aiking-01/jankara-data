@@ -114,9 +114,9 @@ const ofDay = (part) => { const left = part.replace(new RegExp(CLOCK, 'g'), '');
 
 // 欄 1 つの文 → { fail: true }（どの日の話か決まらない）か { days: [{ date, rest, before, open, close, usual }] }
 export function readSpecial(raw, readDay) {
-  // 「※最終受付は閉店1時間前」「(最終受付17:00)」は、開店・閉店を変えない
-  const text = tidy(raw).replace(/[、※・]*\(?最終(?:受付|入店|入室)(?:時間)?[はが]?、?閉店(?:時間)?の?(?:\d{1,2}時間|\d{1,3}分)前(?:まで)?(?:です|(?:と|に)なります)?[。)]?/g, '')
-    .replace(/\(最終(?:受付|入店|入室)は?:?、?\d{1,2}(?::\d{2}|時(?:\d{2}分)?)(?:まで)?\)/g, '').replace(/^[、・:]+|[、・。]+$/g, '');
+  // 「※最終受付は閉店1時間前」「(最終受付17:00)」は、開店・閉店を変えない。閉店の時刻の無い値（「24時間営業(最終受付17:00)」）の後の時刻は残して、読めない値にする
+  const text = tidy(raw).replace(/[、※・]*\(?最終(?:受付|入店|入室)(?:時間)?[はが]?、?閉店(?:時間)?の?(?:\d{1,2}時間|\d{1,3}分)前(?:まで)?(?:です|(?:と|に)なります)?[。)]*/g, '、')
+    .replace(/(?<=(?:~|から|至)翌?日?の?\d{1,2}(?::\d{2}|時(?:\d{2}分)?)(?:まで)?(?:の?営業)?|(?::\d{2}|時|分)(?:まで(?:の?営業)?|に?閉店))\(最終(?:受付|入店|入室)は?:?、?翌?\d{1,2}(?::\d{2}|時(?:\d{2}分)?)(?:まで)?\)/g, '、').replace(/^[、・:]+|[、・。]+$/g, '');
   const days = [];
   let at = 0;
   while (at < text.length) {
@@ -142,26 +142,32 @@ export function readSpecial(raw, readDay) {
     if (!part || (value.rest && !REST.test(part) && !ofDay(part))) return { fail: true };
     const before = days.at(-1)?.date ?? null;
     if (before && found.dates[0] <= before) return { fail: true };
-    if (!before && /再開|営業開始/.test(part)) return { fail: true }; // その日までの休みを書いていない
+    // その日までの休みを書いていない（「1/3 営業再開」「1/4 9:00オープン」だけ）
+    if (!before && (/再開|営業開始/.test(part) || (value.open > 0 && value.close === Infinity && found.dates[0] > readDay && /-01-0[2-7]$/.test(found.dates[0])))) return { fail: true };
     // 「1/1 休業 1/4から通常営業」: 間の日のことは書いていない
     if (since) { if (!before) return { fail: true }; for (let one = addDays(before, 1); one < found.dates[0]; one = addDays(one, 1)) days.push({ date: one, rest: true }); }
-    for (const date of found.dates) days.push({ date, ...value });
+    for (const date of found.dates) days.push({ date, ...value, again: /再開|営業開始/.test(part) });
     at = next;
   }
-  return days.length ? { days: withGaps(days) } : { fail: true };
+  const all = withGaps(days);
+  return all?.length ? { days: all } : { fail: true };
 }
 
 // 「12/31 18:00まで 1/2 9:00オープン」: 書いた日の間に書いていない日があれば、休みかもしれないので "?"（「12/31 9:00～18:00 1/4 通常営業」も同じ）。
-// 変えないのは、両側とも通常営業の日と、年末年始（12/31〜1/3）をまたがない 4 日以上離れた別々の話（「12/24 22:00まで 12/31 18:00まで」）だけ
+// 変えないのは、年末年始（12/31〜1/3）をまたがない、両側とも通常営業の日と、4 日以上離れた別々の話（「12/24 22:00まで 12/31 18:00まで」）だけ。
+// 間が 2 週間を超えて、休み・閉店の日の次が開店・再開・通常営業の日なら、店ごと不明（null）
 function withGaps(days) {
   const whole = (day) => day.usual || (!day.rest && day.open > 0 && day.close < Infinity);
+  const back = (last, day) => day.usual || day.again || (day.open > 0 && !(whole(last) && whole(day))); // 店が開く・ふだんに戻る日
+  if (days.some((day, i) => i && dayNumber(day.date) - dayNumber(days[i - 1].date) > 15 && !days[i - 1].usual && back(days[i - 1], day))) return null;
   return days.flatMap((day, i) => {
     const last = days[i - 1];
     const gap = last ? dayNumber(day.date) - dayNumber(last.date) - 1 : 0;
-    if (gap < 1 || gap > 14 || (last.usual && day.usual)) return [day];
+    if (gap < 1 || gap > 14) return [day];
     const between = Array.from({ length: gap }, (_, n) => addDays(last.date, n + 1));
-    const apart = gap > 3 && !between.some((date) => /-(?:12-31|01-0[123])$/.test(date));
-    if (apart && !day.usual && !day.rest && (day.open === 0 || (whole(last) && whole(day)))) return [day];
+    const newYear = between.some((date) => /-(?:12-31|01-0[123])$/.test(date));
+    if (!newYear && last.usual && day.usual) return [day];
+    if (gap > 3 && !newYear && !day.usual && !day.rest && (day.open === 0 || (whole(last) && whole(day)))) return [day];
     return [...between.map((date) => ({ date, rest: true })), day];
   });
 }
