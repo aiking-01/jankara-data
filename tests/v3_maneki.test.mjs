@@ -133,11 +133,16 @@ test('表の外の注記: 決まった文と、載せないプランだけの話
   assert.match(row.detail, /^pattern-row /);
 });
 
-test('ルームチャージの表・時間帯が重なる表・1 人あたりの価格と書いていない表は読まない', () => {
+test('ルームチャージの表・1 人あたりの価格と書いていない表は読まない。時間帯が重なる表は、重なる時間を "?" にする', () => {
   let row = convert(GOTEMBA, editPattern((raw) => { raw.push(['ルームチャージ', 200, 125, 260, 135]); }));
   assert.deepEqual(reasonOf(row), ['unknown', 'unreadable', 'pattern-room-charge']);
   row = convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '18:00', 268)[0] = '19:00'; })); // 昼 11:00〜19:00 と 夜 18:00〜
-  assert.deepEqual(reasonOf(row), ['unknown', 'unreadable', 'pattern-band-overlap']);
+  // どちらの料金か書いていない時間に金額を出さない決まり。18:00〜19:00 だけを決めず、昼だけの時間・夜だけの時間はそのまま（2026-12-24。tests/v3_maneki_m2.test.mjs）
+  assert.equal(row.status, 'priced');
+  for (const table of row.tables) {
+    assert.deepEqual(table.bands.slice(0, 3).map((band) => band.from), ['11:00', '18:00', '19:00']);
+    assert.ok(table.plans.filter((plan) => table.bands[plan.band].from === '18:00').every((plan) => plan.rows.every((item) => item.prices.every((price) => price === '?'))));
+  }
   row = convert(GOTEMBA, editPattern((raw) => { tokenOf(raw, '、お一人様あたりの室料価格です')[0] = '、1部屋あたりの価格です'; }));
   assert.equal(row.status, 'unknown');
   assert.equal(row.reason, 'notice_unclear');
@@ -548,12 +553,12 @@ test('読まない店: 画像のページ（料金表かもしれない）は un
 
 test('実際の店で、読めない理由を正しく分ける', () => {
   // 八千代台東口店（「長期お休み期間、…年末年始等料金が異なる場合がございます」）と川口領家店（夜の時間帯の欄の「(週末5:00)」）は
-  // 2026-12-02 から読む（下の「断り書きの言い方違い」「時間帯の欄の閉店が遅い日」の試験）
+  // 2026-12-02 から読む（下の「断り書きの言い方違い」「時間帯の欄の閉店が遅い日」の試験）。羽村駅前店（昼と夜の時間帯が重なる表）は
+  // 2026-12-24 から、重なる時間だけを "?" にして読む（tests/v3_maneki_m2.test.mjs）
   const expected = {
     'mn-takamatsu-lion-dori-store': ['period_no_table', /^notice /],
     'mn-sankitadori-2nd-store': ['notice_unclear', /^pattern-note ※時間帯はA,B,Cによって異なる/],
     'mn-kyodo-nodaidori-store': ['unreadable', /^pattern-room-charge$/],
-    'mn-hamura-ekimae-store': ['unreadable', /^pattern-band-overlap$/],
     'mn-nagoya-nakagawa-store': ['unreadable', /^calendar-without-pattern-table$/],
     'mn-hiroshima-yokogawa-store': ['unreadable', /^pattern-unit 夜$/],
   };

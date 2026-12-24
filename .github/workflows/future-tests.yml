@@ -2,7 +2,11 @@ name: Future date tests
 
 # 日付が進んだだけで落ちる試験や、期限の来る決まりを、本当にその日になる前に見つける（週に 1 回）。
 # refresh.yml の関門（Test parsers）が落ちると巡回も公開もしない。コードを変えていなくても、時計が進むだけで落ちる試験が
-# あり得る（2026-12-09 に 1 件あった）ので、時計を 7・35・100 日先にずらして（faketime）、関門と同じ試験と変換を流す。
+# あり得る（2026-12-09 に 1 件あった）ので、時計を 11・38・100 日先にずらして（faketime）、関門と同じ試験と変換を流す。
+# 日数（FUTURE_DAYS）は 7 の倍数にしない: 週に 1 回同じ曜日に動くので、7 の倍数だとずらした先も必ず同じ曜日になり、土日・祝前日の行を使う日だけで
+# 落ちる試験が見つからない。変換の「今日」は日本時間で、水曜 21:17 UTC は日本時間の木曜 06:17。11・38・100 日先は、
+# 日本時間の月曜・日曜・土曜。ほかの平日は毎日の本物の実行が確かめる。日数は「Run tests」と「Report」の
+# 両方の段に同じ値を書く（tests/test_auto_d.py が確かめる）
 # 公式サイトには接続しない・巡回しない・リポジトリに書かない（巡回の錠もプロキシも使わない）。
 # 落ちたら、issue「[Data CI] 先の日付で落ちる試験」に、ずらした日数と落ちた試験の名前を書く。流せなかったものがあれば、それも書く
 # （通ったとは扱わない）。全部通った週に閉じる（README「先の日付の試験」）
@@ -53,13 +57,15 @@ jobs:
           sudo apt-get update || { sleep 15; sudo apt-get update; } || echo "::warning::apt-get update に失敗しました（install を試します）"
           sudo apt-get install -y faketime
 
-      # scripts/future_tests.sh が、7・35・100 日先の時計の下で、変換（node scripts/convert.mjs）・毎日の関門と同じ python の試験・
+      # scripts/future_tests.sh が、FUTURE_DAYS 日先の時計の下で、変換（node scripts/convert.mjs）・毎日の関門と同じ python の試験・
       # node の試験・v3 の固定データの試験（python と node）・v3 の本番の変換（node scripts/v3/convert_v3.mjs）を流す。1 つが落ちても、ほかを流す。
       # 段ごとの打ち切りは、全部の日数の合計がこの段の 120 分に収まる値。それでも時間が足りないときは、段が打ち切られ、
       # 報告の段が「全部の日数を流し終えていない」と書く。結果は RUNNER_TEMP/future/summary.md に残る
       - name: Run tests with the clock moved forward
         id: future
         timeout-minutes: 120
+        env:
+          FUTURE_DAYS: '11 38 100'
         run: bash scripts/future_tests.sh "${RUNNER_TEMP}/future"
 
       # 落ちた週・流せなかったものがある週は issue に書く（同じ題の開いた issue があれば最初の 1 つに追記、無ければ作る。
@@ -73,6 +79,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           FUTURE_OUTCOME: ${{ steps.future.outcome }}
+          FUTURE_DAYS: '11 38 100'
         shell: bash
         run: |
           set +e
@@ -83,6 +90,9 @@ jobs:
           summary="${future_dir}/summary.md"
           wait_seconds="${GH_RETRY_WAIT:-10}"
           body_file="$(mktemp)"
+          # 流した日数（指定が無ければ scripts/future_tests.sh の既定）
+          days_label="${FUTURE_DAYS:-7 35 100}"
+          days_label="${days_label// /・}"
           # gh を 1 回やり直す
           gh_retry() {
             gh "$@" && return 0
@@ -108,7 +118,7 @@ jobs:
             first=1
             for number in $numbers; do
               if [[ "$first" == 1 ]]; then
-                gh issue comment "$number" --body "先の日付（7・35・100 日後）でも、全部の試験が通りました: ${run_url}" || warn 'コメント'
+                gh issue comment "$number" --body "先の日付（${days_label} 日後）でも、全部の試験が通りました: ${run_url}" || warn 'コメント'
                 first=0
               fi
               gh issue close "$number" --reason completed || warn '閉じる'

@@ -9,7 +9,9 @@
 import { createHash } from 'node:crypto';
 import * as B from '../../web/bigecho.js';
 import { POINTER, PRICE_LIKE, SYSTEM_NOTE, TITLE_ONLY, sentencesFor } from './absence.mjs';
-import { mentionsPrice } from './sentences.mjs';
+import { cautionWordsOf } from '../lib.mjs';
+import { doubtsTable, readsCasual, readsUndated } from './reading.mjs';
+import { compactRest, datedOther, hoursSentence, mentionsPrice, readExactly, sentenceKind } from './sentences.mjs';
 
 const tilde = (text) => B.norm(text).replace(/〜/g, '~');
 const slotTable = (section) => /30分/.test(B.norm(`${section.heading} ${section.time} ${section.title}`));
@@ -31,6 +33,28 @@ const LABEL = new RegExp(`^(?:${LABEL_WORDS})*$`);
 const plainLabels = (section) => [section.heading, section.time, section.title, ...(section.header ?? []), ...(section.rows ?? []).map((row) => row[0])]
   .every((text) => LABEL.test(tilde(text)));
 
+// 通常期の表の見出しにある断り書き「※土・日・祝日は未実施」を外す。
+// 未実施の曜日が列見出しにもある表は、どちらが正しいか決められないので読まない
+const WEEK_ORDER = '月火水木金土日';
+const daysNamed = (text) => {
+  const days = new Set();
+  const z = tilde(text).replace(/祝前日?/g, () => { days.add('祝前'); return ' '; }).replace(/祝日/g, '祝');
+  for (const [, from, to] of z.matchAll(/([月火水木金土日])(?:曜日?)?(?:~([月火水木金土日]))?/g)) {
+    const first = WEEK_ORDER.indexOf(from);
+    for (let i = 0; i <= (to ? (WEEK_ORDER.indexOf(to) - first + 7) % 7 : 0); i += 1) days.add(WEEK_ORDER[(first + i) % 7]);
+  }
+  if (/祝/.test(z)) days.add('祝');
+  return days;
+};
+function withoutAsides(section) {
+  const title = tilde(section.title);
+  const off = new RegExp(`※(${DAY_LIST})は未実施$`).exec(title);
+  if (!off) return section;
+  const none = daysNamed(off[1]);
+  if ((section.header ?? []).some((text) => [...daysNamed(text)].some((day) => none.has(day)))) return section;
+  return { ...section, title: title.slice(0, off.index) };
+}
+
 const DATE = String.raw`(?:20\d{2}[年/])?\d{1,2}(?:月\d{1,2}日|/\d{1,2})(?:\([月火水木金土日]\))?`;
 const RANGE = `(${DATE} ?(?:~|から) ?${DATE})`;
 const DAY_LIST = '(?:(?:[月火水木金土日](?:曜日?)?|祝日|祝前日?|祝|平日|週末)[~・、]?)+';
@@ -51,18 +75,29 @@ const READABLE = [
   /^ドリンクバー付は\d+分のご利用から受付$/, /^ドリンクバーは\+\d+円でご利用いただけます$/, /^特別料金期間も\d+時まではどなたでもドリンクバー無料$/,
   /^(?:(?:料金など)?詳細(?:につきまして)?は|詳しくは)、?(?:店舗まで(?:直接)?)?(?:お問い?合わ?せ(?:ください|下さい)|ご連絡をお願い致します)$/,
   new RegExp(String.raw`^お時間については下記の通りです(?:${DAY_LIST}\d{1,2}:\d{2}~翌?\d{1,2}:\d{2})+$`),
+  new RegExp(String.raw`^受付時間\d{1,2}:\d{2}~\d{1,2}:\d{2}${DAY_LIST}限定$`),
   new RegExp(String.raw`^受付時間(?:${DAY_LIST}(?:フリー|\d時間)?\d{1,2}:\d{2}~(?:\d{1,2}:\d{2}|CLOSE))+$`),
   /^(?:学生様)?利用時は学生証や身分証の原本提示が必要です\(写真不可\)$/, /^全員の会員登録\(LINE・アプリ\)が必要となります$/,
   /^(?:LINE)?会員様限定のプランです\(当日(?:無料)?登録可です\)$/, /^年末年始の営業時間変更$/,
 ];
 // 時期・表の差し替えの語。料金の語が無くても、どの時期の表かを言っているかもしれない
 const ABOUT_SEASON = /年末|年始|年内|年明|新年|正月|冬|特別|期間|時期|繁忙|シーズン|通常|限り|切り?替|差し?替|入れ?替|更新/;
+// 上の語が無くても、読んでよい文だけを通す（「シニアの設定は終了しました」「成人式の日は休日扱いとなります」「この内容は2027年1月までのものです」を通さない）。
+// 日付のある文は、営業時間として全部読めたものと、催し・設備の話（datedOther）だけ
+const ANY_DATE = new RegExp(`${DATE}(?: ?(?:~|から|・|、) ?${DATE})*`, 'g');
+const readTalk = (sentence) => {
+  const text = sentence.replace(ANY_DATE, '\u0000');
+  if (!text.includes('\u0000')) return readsUndated(sentence);
+  if (/\d[年月日](?!間)|\d\/\d/.test(text)) return false;
+  const hours = hoursSentence(text);
+  return hours ? !hours.unread : datedOther(text) === 'ok';
+};
 // 料金・時期・表・ほかの場所への案内のどれにも触れない文
 const quiet = (sentence) => {
   const text = sentence.replace(/料理/g, '');
-  return !TITLE_ONLY.test(text) && !PRICE_LIKE.test(text) && !POINTER.test(text) && !mentionsPrice(text) && !ABOUT_SEASON.test(text);
+  return !TITLE_ONLY.test(text) && !PRICE_LIKE.test(text) && !POINTER.test(text) && !mentionsPrice(text) && !ABOUT_SEASON.test(text) && readTalk(sentence);
 };
-const readable = (sentence) => READABLE.some((pattern) => pattern.test(sentence)) || quiet(sentence);
+const readable = (sentence) => READABLE.some((pattern) => pattern.test(sentence)) || quiet(sentence) || readsCasual(sentence);
 
 // 店ページの文の全部。[{ from: 'notice' | 'note', section, sentences }]。注記は改行が残っていないので、行の頭の記号で分ける
 const NOTE_MARK = /[※●○〇◎◆◇■□☆★♪♬⚠。!！\n]+|\s・(?=20\d{2}年)/u;
@@ -123,13 +158,76 @@ const SYSTEM_LINES = [
   /^年末年始の料金体系変更$/, /^(?:平日|週末)料金(?:\+加算)?$/, /^特別料金\(週末料金\+加算(?:\((?:小|大)\))?\)$/, SYSTEM_NOTE,
   /^年末年始料金期間のお知らせ$/, /^上記期間中は料金が異なりますのでご注意ください$/,
 ];
+// 通常の表を使う店（期間の外で取った表）の、日付の無い文 unit を読めるか。決まりは日付つきの表と同じ（readsUndated）で、通常期のページにだけ出る次の文を足す:
+//   normalTables が読む通常期の明記の文／期間の行の下にある、期間の料金の名前（UNDER_SPAN。その期間の話）／注意する時期の決まりが幅を不明にした文（handled）／
+//   時期の名前があり、料金の差を言わないと cautionOf が読んだ文（お知らせでは、料金に触れないものだけ）
+// 日付の無い「冬季料金となります」「期間中、平日18:00以降は週末料金」（readExactly の季節の文）は、期間の行の下にあるときだけ
+const UNDER_SPAN = [/^(?:平日|週末)料金(?:\+加算)?$/, /^特別料金\(週末料金\+加算(?:\((?:小|大)\))?\)$/, /^年末年始料金となりますので詳細は店舗までお問い合わせください$/, /^上記期間中は料金が異なりますのでご注意ください$/,
+  /^上記期間中は、日程やご利用状況により$/, /^通常とは?料金やプランが異なりますので、詳細は店舗までお問い?合わ?せ(?:くだ|下)さい$/, /^各コース通常月より、30分あたり\/50円\(税別\)UPとさせていただきますのでご理解の程、よろしくお願いいたします$/,
+  /^特別料金は店舗までお問い?合わ?せをお願い(?:いた|致)します$/, /^該当期間の料金につきましては(?:お気軽に)?店舗までお問い?合わ?せくださいませ$/, /^(?:上記期間中は)?一部、特別料金でのご案内となる場合が(?:ございます|御座います)$/,
+  /^下記の期間・時間帯は通常料金です$/, /^[月火水木金土日]曜日(?:~[月火水木金土日]曜日)?:(?:昼時間帯|終日)通常料金$/];
+// 日付の範囲（「12/1(火)～翌年1月7日(木)」も）
+const ANY_RANGE = /\d{1,2}(?:月\/?|\/)\d{1,2}日?(?:\([^)]*\))? ?(?:~|から) ?(?:翌年 ?|20\d{2}[年/])?\d{1,2}(?:月\/?|\/)\d{1,2}/;
+const BARE_SEASON = /^(?:年末年始|冬季|夏季|春季|特別)+(?:料金|価格)(?:の価格)?(?:です|(?:と|に)なります|でのご案内(?:です|(?:と|に)なります))$/; // いつの話か書いていない「冬季料金となります」
+const SPAN_NEAR = 120; // 期間の行から離れた所の文は、その期間の話か分からない
+const SEASON_TITLE = /(?:料金|期間|実施|変更)(?:の(?:お知らせ|ご案内)|について)$|^年末年始料金(?:適用)?期間$/; // 見出しは、期間の行の上にある
+const SOLO_CLASSES = /^(?:シニア、)?学生(?:\/|、)一般は上記と異なります$/;
+const CLOSES = /^((?:(?:[月火水木金土日](?:曜日?)?|祝日|祝前日?|祝)[・、]?)+)(?:のみ|は)、?(翌)?朝?(\d{1,2})(?:時|:00)(?:まで(?:営業しております|(?:と|に)なります|です)?|閉店です)$/;
+export function readsNormal(unit, { text, inSlot = false, tableDated = false, handled = false, closes = () => false }) {
+  const z = compactRest(unit).replace(/[\p{So}\uFE0F]/gu, '').replace(/^[^\p{L}\p{N}(（【]+|-+$|ー{2,}$/gu, '');
+  if (!z) return true; // 飾りの線だけ
+  // 曜日ごとの閉店時刻は、営業時間の欄と合うときだけ
+  const close = CLOSES.exec(z);
+  if (close) {
+    const hour = Number(close[3]);
+    return closes(close[1].replace(/曜日?|(?<=祝|祝前)日/g, '').match(/祝前|祝|[月火水木金土日]/g), (close[2] || hour < 9 ? hour + 24 : hour) * 60);
+  }
+  if (handled && !BARE_SEASON.test(z)) return !/現在|今は|只今|ただいま|当面|当分|しばらく|本日/.test(z);
+  // 日付のある表の注記なら、その表の話
+  if (tableDated && /^(?:年末年始|特別|冬季|冬季特別)料金(?:の価格)?となります$/.test(z)) return true;
+  // 「…学生限定の放課後パックは」の次の行
+  if (/^お休みと(?:いた|致)します$/.test(z)) return /パックは\s*(?:お休みと|$)/.test(tilde(text));
+  if (SEASON_TITLE.test(z) || UNDER_SPAN.some((pattern) => pattern.test(z.replace(/^\P{L}+/u, ''))) || sentenceKind(unit) === 'season' || (readExactly(z) && /期間中|(?:週末|特別)料金/.test(z))) {
+    const whole = tilde(text).replace(/\s+/g, ' ');
+    const at = whole.indexOf(tilde(unit).replace(/\s+/g, ' ').trim());
+    return at >= 0 && (SEASON_TITLE.test(z) ? /\d{1,2}[月/]\d{1,2}/.test(whole) : ANY_RANGE.test(whole.slice(Math.max(0, at - SPAN_NEAR), at)));
+  }
+  // すぐ前の「表記おひとり料金は会員料金です」の続き（1 名様の学生・一般の話）
+  if (SOLO_CLASSES.test(z)) return /表記おひとり料金は会員料金です[。※・ ]*$/.test(tilde(text).split(/(?:シニア、)?学生(?:\/|、)/)[0]);
+  if (readsUndated(z) || /^年末年始の料金体系変更$/.test(z) || [...NORMAL_LINES, ...READABLE, ...MORE_NORMAL].some((pattern) => pattern.test(z))) return true;
+  return cautionWordsOf(unit).found && !doubtsTable(unit) && (inSlot || !PRICE_LIKE.test(z));
+}
+const NORMAL_NOW = /^表示の料金は通常時の料金となっております$/;
+const MORE_NORMAL = [
+  /^多くのお客様にご利用いただけるよう、(?:フリータイムを未実施にするなど、料金プランを変更する場合がございます|期間中はフリータイムは実施しておりません)$/,
+  new RegExp(String.raw`^${DAY_LIST}のみおひとり様でのご利用は、?一律\+\d+円頂戴しております$`),
+  NORMAL_NOW,
+  // 催し・プラン・飲食の料金の話（30 分の表ではない）
+  /^(?:貸し?切り?・)?イベント(?:利用の料金は、?店舗へ?お問い?合わ?せ(?:くださ|下さ)い|でのご利用は料金が異なります)$/, /^[^、。]{1,20}プランは料金が異なります$/, /^(?:季節限定|シーズン|期間限定)?(?:メニュー|ドリンク|フード)の価格(?:は店舗にてご確認ください|が変更となりました|を一部変更いたしました)$/,
+  // 料金に触れるが、表の金額の意味を変えない案内
+  /^料金の詳細につきましては、(?:ご利用前に)?店舗までお気軽にお問い?合わ?せください$/, /^会員証がない場合、一般料金からの割引となります$/, /^ひとりカラオケ料金(?:・学生料金・エルダー料金)?は、会員様?料金(?:の表示)?となります$/, /^(?:お?(?:一人|ひとり)様利用も同じ料金でご利用いただけます)$/,
+  /^全時間帯、ドリンクバー込み料金でのご案内となります$/, /^夜は1ドリンク制のご料金もご用意しております$/, /^学生(?:で、会員ではない場合は会員料金です|料金はドリンクバー付きのプランからあります|様の室料30分\d+円~ご用意)$/, /^提携駐車場ご利用で最大\d+円値引き$/, /^別料金の1ドリンクオーダー制です$/,
+  /^ワンドリンクオーダー制又はドリンクバー\+\d+円\(税込\)アルコール飲み放題の準備も御座います$/, /^学割は受付の際、学生証をご提示ください$/, /^グループ内全員学生証・会員証のご提示をお願い致します$/, /^(?:OPEN|\d{1,2}:\d{2})~(?:\d{1,2}:\d{2}|CLOSE)(?:まで)?の(?:税込)?料金です$/, /^OPEN~\d{1,2}時までは、フライヤーを使用しないメニューのみ提供になります$/,
+  /^[昼夜]:30分料$/, /^(?:小中学生は|月~木曜の)\d{1,2}時まで(?:\(.*\)|の入室で利用可能)$/, /^学割フリータイム平日\d{1,2}時~週末\d{1,2}時~実施中$/,
+  /^\(延長は30分単位で可能\)$/, /^ダーツ料金$/, /^時間保障$/, /^\d{1,2}時以降$/, /^90分以上でのご利用に限る$/, /^1時間以上のご利用も可能となっております$/, /^・?\d{1,2}:\d{2}最終受付です$/, /^受付\d{1,2}:\d{2}まで$/, /^更新前に確認したい場合はお手数ですが、店舗までご連絡をお願い致します$/,
+  /^人数に合わせてご案内致しますので、順番が前後する場合がございます$/, /^他値割引券との併用不可$/, /^フロントにて外れ無しトランプゲームも開催中$/, /^お車でご来店のお客様が誤って隣地の私道に入られるケースが発生しております$/, /^持ち込み全時間帯可能になりました$/, /^ご注意くださいませ$/, /^アミューズメント$/, /^運営状況により一部フードメニューに変更あり$/,
+  /^30分単位料金表$/, /^OPEN時間変更のお知らせ$/, /^無くなり次第終了となります$/, /^【?アクセス】?[^、。]{1,12}駅[^、。]{0,10}改札からすぐ$/, /^(?:90分|\d時間)(?:のご利用となります|からご利用可能となります)$/, /^ご利用は90分~となります$/, /^御座います$/, /^いつもビッグエコーを$/, /^各種提携優待ございます$/, /^18歳の混合グループのみお酒の持込をお断りする場合がございます$/,
+  /^お得に楽しめるこの機会にぜひ遊びに来てください$/, /^さらに小学生以下のお子様には、無料おもちゃガチャ実施中$/, /^保護者様同伴にて小学生以下無料キャンペーン実施中$/, /^[^、。]{1,12}大学の学生証掲示で総額\d+%OFF$/, /^昼フリータイムが\d{1,2}時までご利用いただけるようになりました$/, /^深夜ロングフリータイム開始$/, /^当日の居酒屋レシート掲示で$/, /^室料最大\d+%OFF$/,
+  /^週末はロングで楽しめる3H・5Hパックもご用意してます$/, /^平日夕方、\d{1,2}:\d{2}~\d{1,2}:\d{2}迄の受付で$/, /^学生証または制服\(ジャージ\)の着用などグループ全員の学生の証明が必要となります$/, /^【?(?:平日|週末)】?\d時間パックOPEN~\d{1,2}:\d{2}$/,
+  // プランの紹介
+  /^(?:・|\(|当日|ご?入会可|\)|平日|会員様?|限定|大学生応援|お得な|学生|グループ|早得|\d時間|の|パック|プラン|です|となります|!)+(?:\(\d{1,2}:\d{2}~CLOSE\))?$/, /^学生限定(?:室料0円パック|プラン\(\d{1,2}:\d{2}~close\))$/i, /^大人のお客様と一緒にご利用の小学生室料0円のキッズ割新登場$/,
+  /^(?:月~木は|金・土・日・祝前日・祝日は|土・日・祝日?は|、|\d時間(?:のドリンクバー付)?|でのご利用となります|・割引・クーポンの併用は不可となります)+$/, /^(?:ビッグエコー自慢の|コース料理付き|\d時間室料無料のお食事付)[^。]*パーティーコース[^。]*$/, /^室料\d時間無料\+コース料理で大満足$/,
+  /^お酒飲み放題は1時間[\d,]+円\(税込\)~\(30分\d+円~\)、ドリンクバー&ソフトクリーム付$/,
+  new RegExp(String.raw`^${DAY_LIST}は\+\d+円で最大\d時間ご利用いただけます$`), /^連休中日は(?:土日祝料金となります|休日料金です)$/, // 表の列見出しに「連休中日」がある店の説明
+];
 // 期間を言う行。期間は、明記の期間の中に収まっていること
 const SPAN_LINES = [new RegExp(`^(?:期間:)?${RANGE}$`), new RegExp(`^[昼夜]の部:${RANGE}まで$`), NOT_LISTED, new RegExp(`^${RANGE}は年末年始の料金体系となります$`)];
+const WINDOW_TALK = /^[月火水木金土日祝・]+(?:曜|日)*(?:は|のみ)翌?\d{1,2}時(?:から|まで)(?:の(?:ご案内|ご利用))?となります$/;
 // 通常の料金と明記された表だけの店なら true。periods は告知の期間（日の番号）。明記の期間の全部の日が "?" になるときだけ。
 // ページの文と見出しを全部読めたときだけ（「下記の料金表は年末年始料金に更新しました」「※上記は特別料金です」が足された店は使わない）
 export function normalTables(shop, periods, refDay, { resolveRange, joinLines }) {
   const sections = shop.sections ?? [];
-  if (!sections.length || !sections.some(slotTable) || !sections.every(plainLabels)) return false;
+  if (!sections.length || !sections.some(slotTable) || !sections.map(withoutAsides).every(plainLabels)) return false;
   const spans = [];
   const span = (text) => {
     const read = resolveRange(text.replace(/ /g, ''));
@@ -149,6 +247,11 @@ export function normalTables(shop, periods, refDay, { resolveRange, joinLines })
       const [, day, night] = DIFFERS_IN_SPAN.exec(note);
       if (!span(day) || !span(night)) return false;
     }
+  } else if (saysNow(shop)) {
+    // 30 分表の全部に「表示の料金は通常時の料金」と期間。お知らせの期間も同じ
+    const said = [...notes.filter((_, i) => normalNow(sections[i])).map((note) => note.split(NOTE_MARK).map((part) => SPAN_NOTE.exec(part.trim())).find(Boolean)),
+      ...notice.map((sentence) => SPAN_ASK.exec(plain(sentence))).filter(Boolean)];
+    if (!said.every((match) => match && span(match[1])) || new Set(spans.map(String)).size !== 1) return false;
   } else {
     const found = notice.map((sentence) => NOT_LISTED.exec(tilde(sentence))).filter(Boolean);
     // 同じ告知が 2 回書かれていてもよい。期間が違えば、どちらが正しいか決めない
@@ -161,14 +264,29 @@ export function normalTables(shop, periods, refDay, { resolveRange, joinLines })
   const known = (sentence, from) => {
     const line = SPAN_LINES.map((pattern) => pattern.exec(sentence)).find(Boolean);
     if (line) return within(line[1]);
+    const now = saysNow(shop) && [SPAN_NOTE, SPAN_ASK].map((pattern) => pattern.exec(sentence)).find(Boolean);
+    if (now) return within(now[1]);
+    if (saysNow(shop) && [NORMAL_NOW, ASK_SPAN_PRICE].some((pattern) => pattern.test(sentence))) return true;
     return NORMAL_LINES.some((pattern) => pattern.test(sentence)) || (from === 'notice' && SYSTEM_LINES.some((pattern) => pattern.test(sentence))) || readable(sentence);
   };
   const page = pageText(shop, joinLines, (note) => tilde(note).replace(DIFFERS_IN_SPAN, '\n'));
-  if (!page.every(({ from, sentences }) => sentences.every((sentence) => known(sentence, from)))) return false;
+  // フリータイム・パックの注記の利用時間の文は、withoutOddWindows がその表を外す
+  const windowTalk = (sentence, section) => Boolean(section) && !slotTable(section) && WINDOW_TALK.test(sentence);
+  if (!page.every(({ from, section, sentences }) => sentences.every((sentence) => known(sentence, from) || windowTalk(sentence, section)))) return false;
   // 確かめた日が期間の中で、期間のすべての日を告知の期間が覆っている（通常の表を期間の日に出さない）
   const covered = (day) => periods.some((period) => period.from <= day && day <= period.to);
   return spans.some(([from, to]) => from <= refDay && refDay <= to)
     && spans.every(([from, to]) => Array.from({ length: to - from + 1 }, (_, i) => from + i).every(covered));
+}
+
+// 「表示の料金は通常時の料金となっております」と注記にある表。30 分表の全部にあるときだけ、通常の料金と明記した店と読む
+const normalNow = (section) => tilde(section.note).split(NOTE_MARK).some((part) => NORMAL_NOW.test(part.trim()));
+const saysNow = (shop) => (shop.sections ?? []).some(slotTable) && (shop.sections ?? []).filter(slotTable).every(normalNow);
+// 通常の料金と明記した表だけにした写し（明記の無い学生限定のパックなどは載せない）。外す表が無ければそのまま
+export function normalSections(shop) {
+  if (!saysNow(shop)) return shop;
+  const sections = shop.sections.filter(normalNow);
+  return sections.length === shop.sections.length ? shop : { ...shop, sections };
 }
 
 // ---- 期間の料金を店舗に聞く店 ----
@@ -178,7 +296,6 @@ const SPECIAL_SPAN = new RegExp(`^${RANGE}まで、?年末(?:年始)?特別料�
 const LISTED_SPAN = new RegExp(`^記載の料金は${RANGE}の料金となります$`);
 const AFTER_ASK = new RegExp(`^(${DATE})以降は料金が異なりますので店舗までお問い?合わ?せください$`);
 const WHOLE_SPAN = new RegExp(`^${RANGE}まで年末(?:年始)?料金となります$`);
-const NORMAL_NOW = /^表示の料金は通常時の料金となっております$/;
 const SPAN_ASK = new RegExp(`^${RANGE}上記期間中は、?年末年始特別料金でのご案内となっております$`);
 const ASK_SPAN_PRICE = /^該当期間の料金につきましてはお気軽に店舗までお問い?合わ?せくださいませ$/;
 

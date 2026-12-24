@@ -60,6 +60,7 @@ import {
   addDays, canonicalJson, categoryOf, clockToMinutes, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, minutesToClock,
   parseLastEntry, parseWindow, periodsFromDays, unknownOrder, validateRow, writeLines,
 } from './lib.mjs';
+import { guardHours } from './cotedazur/hours.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CUSTOMERS = ['学生会員', '会員', '一般']; // student_30 → 学生会員、normal_30 → 会員、ordinary_30 → 一般
@@ -891,6 +892,8 @@ export function convertCotedazur(source, { today = process.env.CONVERT_TODAY || 
     let converted;
     try {
       converted = convertShop(id, shop, { today, ref });
+      // 開店・閉店の時刻が公式から言えない時間を "?" にする（cotedazur/hours.mjs の冒頭）
+      if (converted.row.status === 'priced') converted.row = guardHours(converted.row, shop.price_plan);
       const errors = converted.row.status === 'priced' ? validateRow(converted.row, { name: 'cotedazur', idType: 'str' }) : [];
       if (errors.length) converted = { row: unknownRow(id, 'conversion_error', `${errors.length} 件: ${errors[0]}`), tally: newTally(), items: 0 };
     } catch (error) {

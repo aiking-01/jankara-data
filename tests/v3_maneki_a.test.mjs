@@ -92,9 +92,13 @@ test('注記: 30 分の料金に触れない文は完全一致で通し、言い
     '※C・D料金のまふ開始時間は23時となります。12/31は料金が変わります',
     '※時間帯はA,B,Cによって異なる場合がございますので詳しくは店舗にお問い合わせください。',
     '※土曜日・C料金のまふは変更になる場合がございます。ご了承ください。',
-    '※平日は14時OPENとなります',
-    '※12月28日~1月3日は翌3時までの営業です。',
+    '※平日は14時OPENとなりますが、12/31は変わります',
+    '※12月28日~1月3日は翌3時までの営業です。1/1は異なります',
   ]) unclear(convert('kumegawa', addNote(text)), /^pattern-note /);
+  // 営業していない時間に金額を置かない決まり。書かれた時刻で当たる日の時間帯を切るので、14 時前・翌3時より後に金額は出ない（2026-12-24）
+  const bandsOn = (row, date) => row.tables[row.schedule.regular.periods.find((item) => item.from <= date && date <= item.to).table].bands;
+  assert.equal(bandsOn(convert('kumegawa', addNote('※平日は14時OPENとなります')), '2026-12-28')[0].from, '14:00');
+  assert.equal(bandsOn(convert('kumegawa', addNote('※12月28日~1月3日は翌3時までの営業です。')), '2026-12-28').at(-1).to, '27:00');
 });
 
 test('注記: 非会員・1 名様の倍率や追加額は金額にせず "?"。会員の 2 名様以上はそのまま', () => {

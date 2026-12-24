@@ -117,12 +117,17 @@ test('本体を書かずに 0 で終わる変換・別の名前の見出しを�
 });
 
 test('時間切れの変換も外す', () => {
-  const { status, root } = run({ common: 'ok', chains: 'ok', jankara: 'ok', joyjoy: 'hang' }, { extra: { timeoutMs: 1500 } });
+  // 時間の上限を短くするのは止まる変換だけ（全部を短くすると、負荷の高い機械でほかの変換まで時間切れになる）
+  const fx = setup({ common: 'ok', chains: 'ok', jankara: 'ok', joyjoy: 'hang', bigecho: 'ok' });
+  const converters = fx.converters.map((item) => (item.name === 'joyjoy' ? { ...item, timeoutMs: 1500 } : item));
   try {
+    const status = convertV3({ root: fx.root, today: TODAY, converters, log: () => {} });
     assert.equal(status.ok, true);
+    assert.deepEqual(Object.keys(status.failed), ['joyjoy']);
     assert.match(status.failed.joyjoy, /時間切れ/);
+    assert.ok(status.built.bigecho, '時間切れの後の変換も動く');
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(fx.root, { recursive: true, force: true });
   }
 });
 

@@ -7,6 +7,8 @@
 // どれにも当たらない文がある店は、今までどおり店ごと不明（notice_unclear）。文は NFKC・空白消し・「〜」を「~」にしたあとの文字で比べる。
 // 店の id は見ない。
 
+import { partialRules } from './partial.mjs';
+
 const S = String.raw;
 const LATE = 1440;
 
@@ -30,6 +32,8 @@ export const MORE_NOTES = [
   ['※「B」並び「D」の営業日では、夜フリータイム、まふに関して利用制限がある場合がございます', []], // 2 行に分かれた文
   // 問い合わせ先だけの話
   ['※詳細な料金は店頭にまでお問い合わせください', []],
+  // 時間帯より年齢の条例（深夜の入店の制限）が先という断り。30 分の単価は変わらない
+  ['※「時間帯」は基本となり条例が優先となりますのでご了承ください', []],
   // 題の「(会員)」（表の金額は会員のもの。元から会員の金額として読む）と飲み物の条件が 1 行に並んだもの
   ['(会員)※ワンドリンクオーダー制', ['noteOneDrink']],
 ];
@@ -181,7 +185,7 @@ function patternRules(text) {
 // パターンの表の注記のうち、日ごとの営業時間・料金の話。{ flag, keep, dayRules } か null
 export function dayNote(text) {
   const plain = String(text ?? '').replace(/。$/, '');
-  const rules = EXACT_RULES.has(plain) ? [EXACT_RULES.get(plain)] : patternRules(plain);
+  const rules = EXACT_RULES.has(plain) ? [EXACT_RULES.get(plain)] : patternRules(plain) ?? partialRules(plain);
   return rules && { flag: null, keep: true, dayRules: rules };
 }
 // カレンダーの下の文。「★がある日」は、★の印が文字の並びに残っていないので、どの日の 23 時以降も決めない（23 時までは表のとおり）
@@ -190,7 +194,7 @@ export const calendarRules = (text) => CALENDAR_RULES.get(text) ?? null;
 
 // 暦の日ごとの cut の並び（当たらない日は null）。文の区分が表の列に無い・表の時間帯が endBy より遅くまであるときは null（店ごと決めない）
 export function dayCuts(rules, days, { columns, isHoliday, latestEnd }) {
-  if (rules.some((rule) => rule.labels.some((label) => !columns.includes(label)) || (rule.endBy !== undefined && !(latestEnd <= rule.endBy)))) return null;
+  if (rules.some((rule) => rule.labels.some((label) => !columns.includes(label)) || (rule.endBy !== undefined && !(latestEnd <= rule.endBy)) || (rule.fits && !rule.fits(days, latestEnd)))) return null;
   const listed = rules.filter((rule) => rule.listed).flatMap((rule) => rule.labels);
   return days.map(({ date, label }) => {
     const day = { date, label, weekday: new Date(`${date}T00:00:00Z`).getUTCDay(), holiday: isHoliday(date), yearEnd: md(date) >= '12-29' || md(date) <= '01-03' };

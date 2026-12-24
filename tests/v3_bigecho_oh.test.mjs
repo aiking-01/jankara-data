@@ -1,0 +1,405 @@
+// ビッグエコー: 時間帯の見出しの曜日つきの端と、注記の 1 ドリンクの最低額（scripts/v3/bigecho/edges.mjs）。
+// 固定の見本だけを読む。実行: node --test tests/v3_bigecho_oh.test.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import * as L from '../scripts/v3/lib.mjs';
+import * as V from '../scripts/v3/bigecho.mjs';
+import { agreeMinimum, bandEdges, cutEdges, orderMinimums } from '../scripts/v3/bigecho/edges.mjs';
+
+const { shops: SHOPS } = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/edges_20261224.json', import.meta.url), 'utf8'));
+const convert = (shop) => {
+  const row = V.convertShop('be-test', shop, { today: '2026-12-24', precedence: L.DEFAULT_PRECEDENCE });
+  assert.deepEqual(L.validateRow(row, { name: 'bigecho', idType: 'str', precedence: L.DEFAULT_PRECEDENCE }), []);
+  return row;
+};
+// 見本の写しの全部の表を直したもの
+const edit = (id, change) => {
+  const shop = structuredClone(SHOPS[id]);
+  shop.sections.forEach(change);
+  return shop;
+};
+const tableOn = (row, date, part = 'regular') => {
+  const { table } = V.tableFor(row.schedule[part], date);
+  return Number.isInteger(table) ? row.tables[table] : null;
+};
+const bandsOn = (row, date, part) => tableOn(row, date, part)?.bands.map((band) => `${band.from}-${band.to}`).join(' ') ?? null;
+const pricesIn = (table, band) => table.plans.filter((plan) => plan.kind === 'unit' && plan.band === band).flatMap((plan) => plan.rows.flatMap((row) => row.prices));
+const PLAIN = 'OPEN-17:00 17:00-CLOSE';
+const CUT = 'OPEN-17:00 17:00-32:00 32:00-CLOSE';
+
+// ---- 曜日つきの端 ----
+
+test('見出しの「金・土・祝前は翌8:00」より営業時間の欄が長い日は、翌 8:00 からを不明にする', () => {
+  const row = convert(SHOPS['be-0776']);
+  for (const part of ['regular', 'solo']) {
+    // 金・土・祝前日（1/1 の前日）だけ
+    for (const date of ['2026-12-25', '2026-12-26', '2026-12-31']) assert.equal(bandsOn(row, date, part), CUT, `${part} ${date}`);
+    for (const date of ['2026-12-21', '2026-12-24', '2026-12-27', '2026-12-28', '2026-12-30']) assert.equal(bandsOn(row, date, part), PLAIN, `${part} ${date}`);
+  }
+  const table = tableOn(row, '2026-12-26');
+  const same = tableOn(row, '2026-12-27');
+  assert.deepEqual([0, 1].map((band) => pricesIn(table, band)), [0, 1].map((band) => pricesIn(same, band))); // 昼と夜の金額は変えない
+  assert.ok(pricesIn(table, 1).includes(720));
+  assert.ok(pricesIn(table, 2).every((price) => price === '?'));
+  // 「単位料金なし」にしないように、どのコースにも不明の帯を置く
+  const courses = (band) => table.plans.filter((plan) => plan.band === band).map((plan) => plan.course);
+  assert.deepEqual(courses(2), courses(1));
+  assert.deepEqual(row.hours.week.sat, ['11:00', '35:00']); // 営業時間の欄はそのまま
+});
+
+test('帯の時刻を変えない注記は通す（12 月初めの記録で読めなくなっていた言い方）', () => {
+  const plain = convert(SHOPS['be-0963']);
+  for (const note of ['・17:59最終受付です。', '※18時以降の利用は年齢確認を実施しております。', '※土、日、祝日は朝9時より営業致します', '※10：00～19：00 最終受付16：00 ドリンクバーは室料＋700円']) {
+    const shop = structuredClone(SHOPS['be-0963']);
+    if (note.includes('室料')) shop.sections.push({ heading: 'パック料金', time: '3時間パック 10:00～19:00', title: '', note, header: ['', '全日'], rows: [] });
+    else shop.sections.find((section) => /30分/.test(`${section.heading} ${section.time} ${section.title}`.normalize('NFKC'))).note += note;
+    assert.notEqual(bandEdges(shop), null, note);
+  }
+  assert.equal(plain.status, 'priced');
+  // 帯の料金の時刻を言う文は、今までどおり止める
+  const shop = structuredClone(SHOPS['be-0963']);
+  shop.sections.find((section) => /30分/.test(`${section.heading} ${section.time} ${section.title}`.normalize('NFKC'))).note += '※夜料金は翌8:00まで';
+  assert.equal(bandEdges(shop), null);
+});
+
+test('見出しと営業時間の欄が合う店は変えない', () => {
+  const row = convert(SHOPS['be-0963']);
+  assert.equal(row.status, 'priced');
+  assert.equal(bandEdges(SHOPS['be-0963']).length, 4);
+  for (const table of row.tables) assert.deepEqual(table.bands, [{ from: 'OPEN', to: '18:00' }, { from: '18:00', to: 'CLOSE' }]);
+  const shop = structuredClone(SHOPS['be-0776']);
+  shop.hours = shop.hours.replace(/11:00～11:00/g, '11:00～8:00');
+  assert.ok(convert(shop).tables.every((table) => table.bands.length === 2));
+});
+
+test('夜の見出しに端が無くても、翌日の昼の表が 8:00 から始まるなら前日の夜の帯を越えさせない', () => {
+  const night = edit('be-0776', (section) => { section.time = section.time.replace(/\(金.*$/, ''); });
+  const row = convert(night);
+  assert.equal(bandsOn(row, '2026-12-25'), CUT);
+  assert.equal(bandsOn(row, '2026-12-31'), CUT);
+  assert.equal(bandsOn(row, '2026-12-28'), PLAIN);
+});
+
+test('昼の見出しの始まりが営業時間の欄の開店より遅い日は、その前を不明にする', () => {
+  const late = edit('be-0776', (section) => { section.time = section.time.replace('土日祝は8：00～', '日は12：00～'); });
+  const row = convert(late);
+  assert.equal(bandsOn(row, '2026-12-27'), 'OPEN-12:00 12:00-17:00 17:00-CLOSE');
+  assert.ok(pricesIn(tableOn(row, '2026-12-27'), 0).every((price) => price === '?'));
+  assert.equal(bandsOn(row, '2026-12-28'), PLAIN);
+});
+
+test('決められない端のある見出しの店は、金額を出さない', () => {
+  for (const [from, to] of [
+    ['金・土・祝前は翌8：00', '金・土・特定日は翌8：00'],
+    ['金・土・祝前は翌8：00', '月～木は翌5：00'],
+    ['金・土・祝前は翌8：00', '土日は16：00～'], // 昼と夜の境目が曜日で変わる
+    ['金・土・祝前は翌8：00', '金・土は18：00～翌8：00'],
+    ['土日祝は8：00～', '土日祝は16：00まで'],
+    ['土日祝は8：00～', '平日は12：00～'],
+  ]) {
+    const shop = edit('be-0776', (section) => { section.time = section.time.replace(from, to); });
+    assert.notDeepEqual(shop, SHOPS['be-0776']);
+    assert.equal(bandEdges(shop), null, to);
+    assert.notEqual(convert(shop).status, 'priced', to);
+  }
+  const shop = regular();
+  shop.sections[0].heading += '※金・土・特定日は翌8:00まで';
+  assert.equal(convert(shop).detail, 'band-edge');
+  assert.equal(bandEdges(SHOPS['be-1110']), null); // 「金・土・祝前日・特定日は翌5:00」
+});
+
+test('端の書き方: 時・7:59 まで・翌朝。日付の曜日・「全日」「料金」は端と読まない', () => {
+  const read = (id) => bandEdges(SHOPS[id]).map((edge) => [[...edge.days].join(''), edge.open ?? null, edge.close ?? null]);
+  assert.deepEqual(read('be-0619'), [['土日', 480, null], ['金土祝前', null, 1920]]);
+  assert.deepEqual(read('be-0970'), [['日祝', null, 1680], ['日祝', null, 1680]]);
+  const plain = (time, heading = '') => bandEdges({ sections: [{ heading, time, title: '30分料金' }] });
+  assert.deepEqual(plain('【12/1(火)～1/3(日)】18：00～CLOSE', '全日9時オープン'), []);
+  assert.deepEqual(plain('30分料金～17:59まで'), []);
+  assert.deepEqual(plain('30分料金 18:00～翌5:00'), []);
+});
+
+test('題・h3 に曜日の無い時刻が残れば、金額を出さない。開店の時刻だけの語は昼の始まりとして読む', () => {
+  const bare = () => edit('be-0776', (section) => { section.time = section.time.replace(/[（(].*$/, ''); });
+  for (const text of ['※翌8:00まで(金・土・祝前)', '※夜料金は翌8:00まで', '※23:00～翌8:00', '※特定日は翌8時まで', '※翌8時半まで']) {
+    for (const field of ['title', 'heading']) {
+      const shop = bare();
+      for (const section of shop.sections) if (/^17/.test(section.time)) section[field] += text;
+      assert.equal(bandEdges(shop), null, `${field} ${text}`);
+      assert.equal(convert(shop).status, 'unknown', `${field} ${text}`);
+    }
+  }
+  const opening = bare();
+  opening.sections.forEach((section) => { section.heading += '【全日9時オープン】'; });
+  const row = convert(opening);
+  assert.equal(bandsOn(row, '2026-12-26'), 'OPEN-17:00 17:00-33:00 33:00-CLOSE');
+  assert.equal(bandsOn(row, '2026-12-28'), PLAIN);
+});
+
+test('時間帯が列見出しにある表の題に端があれば、金額を出さない', () => {
+  const shop = regular();
+  shop.sections.push({ ...shop.sections[0], time: '30分料金', header: ['', 'OPEN～17:00', '17:00～CLOSE'] });
+  assert.ok(Array.isArray(bandEdges(shop)));
+  for (const text of ['金・土は翌8:00', '夜料金は翌8:00まで']) {
+    shop.sections.at(-1).title = `1ドリンクオーダー制（${text}）`;
+    assert.equal(bandEdges(shop), null, text);
+    assert.equal(convert(shop).detail, 'band-edge', text);
+  }
+});
+
+test('注記の時刻: 曜日つきの端と読める文は端に使い、読めない文があれば金額を出さない', () => {
+  const noted = (text, where = /^17/) => {
+    const shop = edit('be-0776', (section) => { section.time = section.time.replace(/[（(].*$/, ''); });
+    for (const section of shop.sections) if (where.test(section.time)) section.note += ` ${text}`;
+    return convert(shop);
+  };
+  assert.equal(bandsOn(noted(''), '2026-12-26'), PLAIN); // 時刻の文が無ければ営業時間の欄のとおり
+  for (const text of ['※金・土・祝前は翌8:00', '※金・土・祝前は翌8：00まで', '※金・土・祝前日は翌8時までとなります。', '※金・土・祝前日は翌8時閉店となります。']) {
+    const row = noted(text);
+    assert.deepEqual(['2026-12-25', '2026-12-26', '2026-12-28', '2026-12-31'].map((date) => bandsOn(row, date)), [CUT, CUT, PLAIN, CUT], text);
+  }
+  for (const text of ['※夜料金は翌8:00まで', '※特定日は翌8:00まで', '※翌8:00以降は昼料金となります。', '※朝8:00からは昼料金でのご案内となります。',
+    '※金・土は翌8:00までが夜料金です。', '※18歳未満は22時まで、夜料金は翌8:00まで']) assert.notEqual(noted(text).status, 'priced', text);
+  // 帯の時刻を変えない文
+  for (const text of ['※18歳未満のご利用は最大22時まで(保護者同伴で最大23時まで)', '※夜料金の最終受付は、4:30です', '※17:00～CLOSEの料金です']) assert.equal(bandsOn(noted(text), '2026-12-26'), PLAIN, text);
+  // 日付のある文は、日付の文の読み方がその日を止めるか、閉店の時刻で切る
+  for (const text of ['※12/26は翌8:00まで', '※12/26は翌8:00以降は昼料金となります。', '※12/26は翌8時閉店となります。']) {
+    const row = noted(text);
+    assert.ok(row.status !== 'priced' || bandsOn(row, '2026-12-26') !== PLAIN, text);
+  }
+});
+
+test('h3 の時間帯が題と違うとき: 同じ h3 の別の期間の表の題と同じなら、その表のものとして読む。ほかは金額を出さない', () => {
+  const at = (titles) => bandEdges({ hours: '', sections: titles.map(([heading, title]) => ({ heading, time: 'お一人様 昼30分料金', title, note: '', header: ['', '全日'], rows: [] })) });
+  assert.deepEqual(at([['昼料金 OPEN～19：00', 'OPEN～19：00'], ['昼料金 OPEN～19：00', 'OPEN～18：00']]), []);
+  assert.equal(at([['昼料金 OPEN～19：00', 'OPEN～18：00']]), null); // h3 と同じ時間帯の表が無い
+  assert.equal(at([['夜料金 19:00～CLOSE', '19：00～CLOSE'], ['昼料金 OPEN～19：00', 'OPEN～18：00']]), null);
+  assert.equal(at([['昼料金 OPEN～19：00 金・土は翌8:00', 'OPEN～19：00'], ['昼料金 OPEN～19：00 金・土は翌8:00', 'OPEN～18：00']]), null); // ほかの時刻は残す
+});
+
+test('昼の表の注記の閉店の時刻は、営業時間の欄と合うときだけ読む', () => {
+  const at = (note) => bandEdges({ hours: SHOPS['be-0776'].hours, sections: [{ heading: '30分料金', time: 'OPEN～17:00', title: '', note, header: [], rows: [] }] });
+  assert.deepEqual(at('※金・土・祝前は翌11時までとなります。'), []);
+  for (const note of ['※金・土・祝前は翌8時までとなります。', '※日曜は16時までとなります。', '※日曜は16時までの料金となります。']) assert.equal(at(note), null, note);
+});
+
+test('平日の開店の文は、祝日でない月～金だけに使う', () => {
+  const shop = edit('be-0776', (section) => {
+    section.heading = 'お1人様30分室料（税込）';
+    section.time = section.time.replace(/[（(].*$/, '');
+    section.header[1] = '12/25-1/3';
+    if (/^OPEN/.test(section.time)) section.note += '※平日は12時からの営業です。';
+  });
+  const row = convert(shop);
+  assert.equal(bandsOn(row, '2026-12-28'), 'OPEN-12:00 12:00-17:00 17:00-CLOSE');
+  assert.equal(bandsOn(row, '2026-12-27'), PLAIN);
+  assert.equal(bandsOn(row, '2027-01-01'), PLAIN); // 金曜の祝日
+});
+
+test('注記の閉店の時刻が営業時間の欄の同じ曜日と合えば、帯を分けない', () => {
+  const shop = regular();
+  shop.sections.forEach((section) => { section.time = section.time.replace(/[（(].*$/, ''); });
+  for (const note of ['※日・祝日は翌6時閉店となります。', '※日曜・祝日は翌6時までとなります。']) {
+    shop.sections.forEach((section) => { if (/^17/.test(section.time)) section.note = note; });
+    assert.equal(bandsOn(convert(shop), '2027-02-06'), PLAIN, note); // 祝日が金・土に当たっても、祝日の営業時間は 6:00 まで
+  }
+  shop.sections.forEach((section) => { section.note = '※日・祝日は翌5時閉店となります。'; });
+  assert.equal(bandsOn(convert(shop), '2027-02-06'), 'OPEN-17:00 17:00-29:00 29:00-CLOSE');
+});
+
+test('30 分表の外（お知らせ・ほかの表の注記）で帯の料金の時刻を言う店は、金額を出さない', () => {
+  const pack = { heading: 'パック料金', time: '3時間パック', title: '', note: '※夜料金は翌8:00まで', header: ['', '全日'], rows: [] };
+  for (const extra of [{ notice: '夜料金は翌8:00まで' }, { price_notes: ['※翌8時以降は昼料金となります'] }, { sections: [...SHOPS['be-0963'].sections, pack] }]) {
+    assert.equal(bandEdges({ ...SHOPS['be-0963'], ...extra }), null);
+  }
+  assert.equal(bandEdges({ ...SHOPS['be-0963'], notice: '翌朝8:00まで営業!' }).length, 4);
+});
+
+test('昼の表が 8:00 と数字で始まる店は、前日の夜の帯がその時刻を越えない', () => {
+  const row = convert(edit('be-0776', (section) => { section.time = section.time.replace(/^OPEN/, '8:00').replace(/[（(].*$/, ''); }));
+  for (const part of ['regular', 'solo']) {
+    assert.match(bandsOn(row, '2026-12-26', part), /17:00-32:00 32:00-CLOSE$/);
+    assert.match(bandsOn(row, '2026-12-28', part), /17:00-CLOSE$/); // 6:00 に閉まる日
+  }
+  const shop = regular();
+  shop.sections.forEach((section) => { section.time = section.time.replace(/^OPEN/, '8:00').replace(/[（(].*$/, ''); });
+  assert.match(bandsOn(convert(shop), '2027-02-06'), /17:00-32:00 32:00-CLOSE$/);
+});
+
+// 日付の無い通常の表にした写し
+const regular = (hours) => {
+  const shop = edit('be-0776', (section) => {
+    section.heading = 'お1人様30分室料（税込）';
+    section.time = section.time.replace('祝前は翌', '祝前～翌');
+    section.header = ['', '全日'];
+    section.rows = section.rows.map((row) => row.slice(0, 2));
+    section.note = '';
+  });
+  return { ...shop, notice: '', price_notes: [], ...(hours ? { hours } : {}) };
+};
+
+test('通常の表は全部の曜日で 1 つの表なので、食い違う時間を全部の曜日で不明にする', () => {
+  const row = convert(regular());
+  for (const part of ['regular', 'solo']) assert.equal(bandsOn(row, '2027-02-06', part), CUT, part);
+  assert.ok(pricesIn(tableOn(row, '2027-02-06'), 2).every((price) => price === '?'));
+  assert.ok(pricesIn(tableOn(row, '2027-02-06'), 1).includes(720));
+  assert.equal(bandsOn(convert(regular(SHOPS['be-0776'].hours.replace(/11:00～11:00/g, '11:00～8:00'))), '2027-02-06'), PLAIN);
+});
+
+test('帯を分けても、フリータイムと外側でない帯のプランは変えない', () => {
+  const plan = (band, price) => ({ kind: 'unit', name: '30分', band, rows: [{ label: '全日', days: ['mon'], prices: [price] }] });
+  const free = { kind: 'free', name: 'フリータイム', window: { from: '23:00', to: 'CLOSE' }, rows: [] };
+  const table = { customers: ['会員'], bands: [{ from: 'OPEN', to: '18:00' }, { from: '18:00', to: 'CLOSE' }], plans: [plan(0, 100), plan(1, 200), free] };
+  assert.equal(cutEdges(table, null), table);
+  const cut = cutEdges(table, { open: 600, close: 1740 });
+  assert.deepEqual(cut.bands.map((band) => `${band.from}-${band.to}`), ['OPEN-10:00', '10:00-18:00', '18:00-29:00', '29:00-CLOSE']);
+  assert.deepEqual(cut.plans.map((item) => [item.band, item.rows[0]?.prices[0]]), [[0, '?'], [1, 100], [2, 200], [3, '?'], [undefined, undefined]]);
+  assert.deepEqual(cut.plans.at(-1), free);
+  // もう不明の帯は分けない
+  assert.deepEqual(cutEdges({ ...table, plans: [plan(0, 100), plan(1, '?')] }, { open: null, close: 1740 }).bands, table.bands);
+});
+
+// ---- 1 ドリンクの最低額 ----
+
+const orders = (row, date, part) => tableOn(row, date, part).plans.map((plan) => plan.order_requirements?.[0].min_yen ?? null);
+
+test('注記に書かれた最低額を、その表のプランだけに入れる', () => {
+  const [a, b, c] = ['be-1301', 'be-1086', 'be-1117'].map((id) => convert(SHOPS[id]));
+  for (const part of ['regular', 'solo']) {
+    assert.deepEqual(orders(a, '2026-12-24', part), [null, 500]); // 昼はドリンクバー付き
+    assert.deepEqual(orders(b, '2026-12-25', part), [480, 480]);
+    assert.deepEqual(orders(b, '2026-12-26', part), [null, null]); // 12/26 からはドリンクバー付きの表
+    assert.deepEqual(orders(c, '2026-12-24', part), [480]);
+    assert.deepEqual(orders(c, '2026-12-26', part), [null]);
+  }
+  assert.equal(tableOn(a, '2026-12-24').plans[1].order_requirements[0].text, '1ドリンク別（500円以上のドリンクの注文か飲み放題の選択が必要）'); // 公式は飲み放題を選んでもよい
+  assert.equal(tableOn(b, '2026-12-25').plans[0].order_requirements[0].text, '1ドリンク別（480円以上のドリンクの注文が必要）');
+});
+
+test('表ごとに額が違えば表ごとに入れ、書いていない表には入れない', () => {
+  const night = (section) => /夜/.test(section.time);
+  assert.deepEqual(orders(convert(edit('be-1086', (section) => { if (night(section)) section.note = section.note.replace('480', '550').replace('500円', '600円'); })), '2026-12-25'), [480, 550]);
+  assert.deepEqual(orders(convert(edit('be-1086', (section) => { if (night(section)) section.note = section.note.replace(/※1ドリンク[^※]*/, ''); })), '2026-12-25'), [480, null]);
+});
+
+test('最低額と言い切らない文・知らない飲み物の文があれば入れない', () => {
+  const base = '※1ドリンクオーダー制はお一人様ドリンク1杯以上(480円～)のご注文をお願いいたします。';
+  const read = (note, extra = {}) => [...orderMinimums({ notice: '', price_notes: [], sections: [{ heading: '30分料金（税込）', time: '18:00～CLOSE', title: '1ドリンクオーダー制', rows: [['会員', '500円']], ...extra, note }] }).values()][0]?.yen ?? null;
+  assert.equal(read(base), 480);
+  assert.equal(read(`${base} ※ドリンクバーのご利用は別途500円(税込)にて承ります。`), 480);
+  assert.equal(read('※室料と別途でワンドリンクは５００円～。'), 500);
+  for (const note of [
+    '※ドリンクバーは別途660円(税込)でご利用頂けます。', '※ドリンクバーは室料＋880円でご利用いただけます。',
+    'お一人様2,500円～＋ドリンク料金', 'カジュアルコースお一人様2,500円(税込)＋ドリンク代', '※別途ワンドリンクが必要です。',
+    '※ドリンクバー料金、別途605円(税込)頂いております。',
+    base.replace('480円～', '平日480円～'), base.replace('のご注文を', 'のご注文を土日祝のみ'),
+    `${base} ※土日祝は600円以上のドリンクをご注文ください。`, `${base} ※学生はドリンクバー付きです。`,
+    `${base} ※12/25からは1ドリンク580円～となります。`, `${base} ※ドリンクバーは別途300円でご利用いただけます。`,
+    `${base} ※ワンドリンクは500円～。`,
+  ]) assert.equal(read(note), null, note);
+  // 税込か決まらない・税抜と税込の両方が並ぶ表
+  assert.equal(read(base, { heading: '30分料金' }), null);
+  assert.equal(read(base, { rows: [['会員', '500円 (550円税込)']] }), null);
+  assert.equal(read(base, { heading: '30分料金（税込） 税抜表示あり' }), null);
+  assert.equal(read(base, { title: '1ドリンクオーダー制(550円～)' }), null);
+  assert.equal(orderMinimums(SHOPS['be-0983']).size, 0);
+});
+
+test('お知らせに飲み物の文がある店には入れない', () => {
+  for (const extra of [{ notice: '12/20からドリンクは全品600円以上となります' }, { price_notes: ['※土日はお一人様2オーダー制'] }]) {
+    assert.equal(orderMinimums({ ...SHOPS['be-1086'], ...extra }).size, 0);
+  }
+  const row = convert({ ...SHOPS['be-1301'], notice: `${SHOPS['be-1301'].notice}\nソフトドリンク各種ご用意しております` });
+  assert.deepEqual(orders(row, '2026-12-24'), [null, null]); // 金額はそのまま、最低額だけ入れない
+});
+
+test('店のどこかに、額や注文の条件を変えるかもしれない文があれば入れない', () => {
+  const pack = { heading: '深夜パック', time: '3時間パック', title: 'ドリンクバー付き', note: '', header: ['', '全日'], rows: [] };
+  const size = (change, id = 'be-1301') => {
+    const shop = structuredClone(SHOPS[id]);
+    shop.sections.push({ ...pack });
+    change(shop);
+    return orderMinimums(shop).size;
+  };
+  for (const id of ['be-1301', 'be-1086', 'be-1117']) {
+    assert.ok(size(() => {}, id) > 0);
+    for (const text of ['※12/25～1/3はワンドリンクは600円～。', '※特別料金期間中はワンドリンク600円～となります。', '※ワンドリンクは600円～', '※お一人様600円以上のご利用をお願いいたします。',
+      '※12/25以降は飲み放題が必須となります', '※飲み放題をご選択でない場合は600円以上のご利用をお願いします', '【12/25から】ワンドリンク600円', '※お一人様最低600より']) {
+      assert.equal(size((shop) => { shop.sections.at(-1).note = text; }, id), 0, `別の表の注記 ${text}`);
+      assert.equal(size((shop) => { shop.sections.at(-1).heading += text; }, id), 0, `h3 ${text}`);
+      assert.equal(size((shop) => { shop.sections[0].title += text; }, id), 0, `題 ${text}`);
+      assert.equal(size((shop) => { shop.sections[0].header[1] += text; }, id), 0, `列見出し ${text}`);
+      assert.equal(size((shop) => { shop.notice += `\n${text}`; }, id), 0, `お知らせ ${text}`);
+      assert.equal(size((shop) => { shop.price_notes.push(text); }, id), 0, `料金欄の見出し ${text}`);
+      const own = structuredClone(SHOPS[id]);
+      for (const section of own.sections) section.note += ` ${text}`;
+      assert.equal(orderMinimums(own).size, 0, `同じ表の注記 ${text}`);
+    }
+  }
+  // 最低額の文の前に、日付だけの見出しがある
+  assert.equal(size((shop) => { shop.sections.forEach((section) => { section.note = section.note.replace('別途500円', '★12/25以降★別途500円'); }); }), 0);
+  // 変換を通しても、金額はそのままで最低額だけ入れない
+  const shop = structuredClone(SHOPS['be-1301']);
+  shop.sections[0].heading += '※ワンドリンクは600円～';
+  assert.deepEqual(orders(convert(shop), '2026-12-24'), [null, null]);
+});
+
+test('関係の無い定型の文があっても入れる', () => {
+  const party = '大満足！選べるお得なパーティーコース【室料3時間無料】お一人様2,500円～＋ドリンク料金※選べる3コース♪※カジュアルコース(2,500円)人気メニューが盛りだくさん！'
+    + '※お得な飲み放題プラン♪ドリンクバー(+700円)アルコール飲み放題(+1,800円)------------・パーティーコースは会員様、一般様とも同一価格となります。・飲み放題プランまたはワンドリンクのご注文をお願いいたします。';
+  const read = (note) => orderMinimums({ ...SHOPS['be-1086'], sections: [...SHOPS['be-1086'].sections, { heading: '', time: 'お得なパーティーコース', title: '', header: ['', '全日'], rows: [], note }] }).size;
+  assert.ok(read(party) > 0);
+  assert.equal(read(party.replace('ワンドリンクの', '600円以上のワンドリンクの')), 0);
+  assert.equal(read(party.replace('盛りだくさん！', '盛りだくさん、ドリンクは600円～')), 0);
+});
+
+test('学生だけドリンクバー込みのプランには入れない（込みの人にも足されるため）', () => {
+  const plan = (extra) => V.tableFromV2([{ band: '30分', plans: [{ name: '30分', hours: '18:00～閉店', drink: '1ドリンク別', order_min: { yen: 500, what: 'ドリンクの注文' }, days: [{ day: '全日', prices: { 学生会員: 300, 会員: 400 } }], ...extra }] }]).plans[0];
+  assert.equal(plan({}).order_requirements[0].min_yen, 500);
+  const [order] = plan({ student_drink: 'ドリンクバー付' }).order_requirements;
+  assert.equal(order.min_yen, undefined);
+  assert.match(order.text, /^1ドリンク別（ワンドリンクの注文が必要）。/);
+});
+
+test('1 つのプランにまとまる列の最低額が食い違えば外す', () => {
+  const column = (yen, hours = '18:00～閉店') => ({ hours, drinks: { drink: '1ドリンク別', ...(yen ? { order_min: yen } : {}) } });
+  const mins = (...columns) => agreeMinimum(columns).map((item) => item.drinks.order_min ?? null);
+  assert.deepEqual(mins(column(480), column(480)), [480, 480]);
+  assert.deepEqual(mins(column(480), column(500)), [null, null]);
+  assert.deepEqual(mins(column(480), column(null)), [null, null]);
+  assert.deepEqual(mins(column(480), column(500, '開店～18:00')), [480, 500]);
+});
+
+test('通常の表にも、元の表の最低額を入れる', () => {
+  const shop = regular();
+  for (const section of shop.sections) if (/^1ドリンク/.test(section.title)) section.note = '※室料と別途でワンドリンクは500円～。';
+  const mins = tableOn(convert(shop), '2027-02-06').plans.filter((plan) => plan.course === '1ドリンク別').map((plan) => plan.order_requirements[0].min_yen);
+  assert.deepEqual(mins, [500, 500, 500]);
+});
+
+test('まとめる表どうしで最低額が違う・片方に無いときは、変換を通しても入れない', () => {
+  const NOTE = (yen) => `※1ドリンクオーダー制はお一人様ドリンク1杯以上(${yen}円～)のご注文をお願いいたします。`;
+  const mins = (row, date) => tableOn(row, date).plans.filter((plan) => plan.order_requirements?.[0].code === 'one_drink').map((plan) => plan.order_requirements[0].min_yen ?? null);
+  // 通常の表: 同じ時間帯の 1 ドリンクの表を、月～木と金～日の 2 つに分ける
+  const split = (first, second) => {
+    const shop = regular();
+    shop.sections = shop.sections.flatMap((section) => (/^1ドリンク/.test(section.title)
+      ? [{ ...section, header: ['', '月～木'], note: first }, { ...section, header: ['', '金～日・祝前日・祝日'], note: second }] : [section]));
+    return mins(convert(shop), '2027-02-06');
+  };
+  assert.deepEqual([...new Set(split(NOTE(500), NOTE(500)))], [500]);
+  assert.deepEqual([...new Set(split(NOTE(500), NOTE(600)))], [null]);
+  assert.deepEqual([...new Set(split(NOTE(500), ''))], [null]);
+  // 日付つきの表: 同じ期間の同じ時間帯の表を、月～木と金～日の 2 つに分ける
+  const dated = (first, second) => {
+    const shop = structuredClone(SHOPS['be-0776']);
+    shop.sections = shop.sections.flatMap((section) => {
+      const one = { ...section, heading: 'お1人様30分室料（税込）', time: `【12/21～12/31】${section.time.replace(/[（(].*$/, '')}`, note: '', rows: section.rows.map((row) => row.slice(0, 2)) };
+      return /^1ドリンク/.test(section.title) ? [{ ...one, header: ['', '月～木'], note: first }, { ...one, header: ['', '金～日・祝前日・祝日'], note: second }] : [{ ...one, header: ['', '全日'] }];
+    });
+    return mins(convert(shop), '2026-12-23');
+  };
+  assert.deepEqual([...new Set(dated(NOTE(500), NOTE(500)))], [500]);
+  assert.deepEqual([...new Set(dated(NOTE(500), NOTE(600)))], [null]);
+  assert.deepEqual([...new Set(dated(NOTE(500), ''))], [null]);
+});

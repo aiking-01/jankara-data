@@ -271,10 +271,10 @@ test('通常の表を使う店（be-1116）も、日付のある知らない文�
     for (const date of ['2026-12-31', '2027-01-02']) assert.equal(priceOn(convert(withNotice('be-1116', text)), date), null, `${text} ${date}`);
   }
   // 通常の表を使う店では、催しの知らせ・もとより長い営業時間では止めない
-  for (const text of ['12/31は8時から営業いたします', '12/31は様子を見て決めます', '12/31はコラボキャンペーン開催']) {
+  for (const text of ['12/31は8時から営業いたします', '12/31はコラボキャンペーン開催']) {
     assert.equal(priceOn(convert(withNotice('be-1116', text)), '2026-12-31'), priceOn(plain, '2026-12-31'), text);
   }
-  assert.equal(priceOn(convert(withNotice('be-1116', '12/31は対象外です')), '2026-12-31'), null);
+  for (const text of ['12/31は対象外です', '12/31は様子を見て決めます']) assert.equal(priceOn(convert(withNotice('be-1116', text)), '2026-12-31'), null, text);
   // 始まりだけの文は、その日から先を全部不明にする
   const later = convert(withNotice('be-1116', '12/29より30分100円増しとなります'));
   assert.ok(priceOn(later, '2026-12-28'));

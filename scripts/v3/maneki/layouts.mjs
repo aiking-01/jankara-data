@@ -2,12 +2,13 @@
 //
 // maneki.mjs の今までの読み方で読めなかった店だけに当てる。どれも、公式の文字の形が下の決まりに合うときだけ、同じ意味の今までの形に書き直した
 // 写しを作り、今までの読み方（rowFromCalendar）をもう一度通す（注記・告知・金額の幅の検査を省かない）。金額の文字は 1 つも作らない・変えない。
-// 日により閉店が違う店は、早い閉店までを読み、遅い閉店までの間（blanks）は読んだ後の表で "?" の帯にする。昼と夜の帯が重なる表と、平日だけ開店の遅い表は読まない。
+// 日により閉店が違う店は、早い閉店までを読み、遅い閉店までの間（blanks）は読んだ後の表で "?" の帯にする。昼と夜の帯が重なる表と、平日だけ開店の遅い表は partial.mjs（決まらない時間・日だけ "?"）。
 // ここで外した文（営業時間など）は notes に残し、行の notices に原文で載せる。
 //
 // token は PDF の文字 [文字, 左, 上, 右, 下]。店の id では分けない。
 
 import { addDays } from '../lib.mjs';
+import { withoutWeekdayHead } from './partial.mjs';
 
 const norm = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
 const cx = (token) => (token[1] + token[3]) / 2;
@@ -200,6 +201,7 @@ const PLAN_NOTES = [
   /^※夜フリータイム最終受付\d{1,2}:\d{2}深夜フリータイム翌\d{1,2}:\d{2}$/,
   /^※\d{1,2}月\d{1,2}日~\d{1,2}月\d{1,2}日までの期間はZEROカラ週末料金となります。?$/,
   /^※営業時間は24時間営業です。?$/,
+  /^※その他、店舗毎でのコースやパックは店舗までお問い合わせくださいませ。?$/, // まふの行のすぐ下に書いてある（亀有南口店）
 ];
 const GENERAL_NOTES = [
   /^※非会員の方は時間制の場合、?30分ごとに\+\d+円、?3時間パック、?フリータイムの場合は\+\d+円となります。?$/,
@@ -218,6 +220,12 @@ function tableTokens(source, state) {
   raw = raw.map((token) => (norm(token[0]) === 'パターンごとの料金' ? retext(token, TABLE_TITLE) : token));
   let head = headOf(raw);
   if (!head) return raw;
+  // 見出しの中の「※平日は 12時OPEN」（表の下に同じ文があるときだけ）
+  const weekday = withoutWeekdayHead(raw, head);
+  if (weekday) {
+    raw = weekday.raw;
+    state.notes.push(...weekday.notes);
+  }
   // 題の無い表（飲み物の条件の行だけがある）
   if (!raw.some((token) => norm(token[0]).includes(TABLE_TITLE))) {
     const above = raw.filter((token) => cy(token) < head.y - 6);
@@ -412,7 +420,7 @@ function unknownInFrame(raw) {
   if (raw.some((token) => cy(token) > cy(title) + 6 && cy(token) < head.y - 4 && !/^(?:料金|体系|料金体系|時間|時間帯)$/.test(norm(token[0])))) return true;
   if (!raw.some((token) => norm(token[0]) === TITLE)) return false;
   return linesOf(raw.filter((token) => cy(token) < cy(title) - 6)).some((line) => !line.text.startsWith('※')
-    && line.tokens.some((token) => !/^(?:特別料金表カレンダー|(?:複数名|1名)料金|[日月火水木金土]|\d{1,2}\/\d{1,2}|[A-H]|通常|週末|平日)$/.test(norm(token[0]))));
+    && line.tokens.some((token) => !/^(?:特別料金表カレンダー|会員|(?:複数名|1名)料金|[日月火水木金土]|\d{1,2}\/\d{1,2}|[A-H]|通常|週末|平日)$/.test(norm(token[0]))));
 }
 
 // 列の分かれた 2 ページで、夜の終わりだけが違う（「A 翌3:00」と「B〜D 翌5:00」）: 早いほうに揃え、読んだ後に列ごとの終わりに戻す

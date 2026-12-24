@@ -367,7 +367,6 @@ export function rowNote(text, { rows, out, left }) {
 
 // ---- 暦の題 ----
 
-export const STORE_HEAD = /^【[^\s【】]{1,30}店】$/; // 暦の題の後の店名（「【郡山安積店】」）
 // 暦の題と曜日の間の「B、Dについては翌3:00閉店となります。」（列の閉店が遅い話）。ほかの文なら undefined
 export const columnCloseHead = (text) => /^特別料金表カレンダー\s+([A-Z](?:\s*[、・]\s*[A-Z])*\s*については\s*翌\d{1,2}:\d{2}閉店となります\s*。?)\s+(?=日\s+月\s+火\s)/.exec(text)?.[1];
 export const laterCloseText = (text) => String(text).replace('については', 'は'); // laterCloseOnly に渡すときの言い換え

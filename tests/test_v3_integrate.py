@@ -1488,6 +1488,8 @@ if sys.argv[0].endswith("publish_v3.py"):
         sys.exit(1)
     if mode == "hang":
         print("::error::v3 途中まで書いた知らせ", flush=True)
+        time.sleep(1)  # 書いた行がログに渡ってから、この段に着いた合図を置く
+        pathlib.Path(os.environ["STUB_HANG_MARK"]).write_text("1", encoding="utf-8")
         time.sleep(600)
     if mode == "race":
         # 1 回目だけ、ほかのワークフローが先に main を進める（PIPE2-04）
@@ -1778,7 +1780,14 @@ class PushDataRunTests(unittest.TestCase):
 
     def test_output_of_a_step_cut_off_by_the_time_limit_is_shown(self):
         # PIPE2-06: 時間の上限で切られた段の出力も、ログに残る（書きながら表示する）
-        proc = self.run_push(STUB_V3_PUBLISH="hang", V3_TIME_LIMIT="20")
+        # 遅い機械では、止まる段（公開）より前の段で上限が来る。そのときは確かめたい場面になっていないので、上限を延ばしてやり直す
+        mark = self.work.parent / "hang_mark"
+        for limit in ("20", "60", "180"):
+            self.output.unlink(missing_ok=True)
+            proc = self.run_push(STUB_V3_PUBLISH="hang", V3_TIME_LIMIT=limit, STUB_HANG_MARK=str(mark))
+            if mark.exists():
+                break
+        self.assertTrue(mark.exists(), "公開の段に着く前に時間の上限が来た\n" + proc.stdout + proc.stderr)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("::error::v3 途中まで書いた知らせ", proc.stdout)
         self.assertEqual(self.state(), "v3=failed")

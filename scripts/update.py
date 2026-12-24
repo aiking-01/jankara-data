@@ -463,7 +463,8 @@ def parse_maneki(url, markup):
     else:
         listed = re.search(r"住所</dt>\s*<dd>\s*(?:<span>〒[^<]*</span>\s*<br>\s*)?<span>([^<]+)</span>", markup)
         address = normalize(listed.group(1)) if listed else ""
-    hours = re.search(r"営業時間</[^>]+>\s*(?:<[^>]+>\s*)*((?:\d|24時間)[^<]{2,40})", markup)
+    # 「平日 9:00～翌5:00」のように曜日から始まる欄も、時刻があれば残す（空にすると、記載なしと区別できない。v3 は狭い側の時刻だけに使う）
+    hours = re.search(r"営業時間</[^>]+>\s*(?:<[^>]+>\s*)*((?:\d|24時間)[^<]{2,40}|(?:平日|全日|毎日|年中無休|[月火水木金土日祝])[^<\d]{0,20}\d[^<]{1,60})", markup)
     return shop_data("まねきねこ", "mn-" + url.rstrip("/").split("/")[-1], name,
                      address, coords.group(1), coords.group(2), url,
                      hours.group(1) if hours else "", reserve_link("まねきねこ", markup))

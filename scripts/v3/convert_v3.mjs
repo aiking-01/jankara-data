@@ -101,7 +101,7 @@ function cleanBuild(outDir) {
 
 /**
  * build/v3 を作り直す。{ok, today, built, failed} を返す。ok は必須の名前がそろったとき true。
- * converters・root・node・log は試験で差し替える。
+ * converters・root・node・log は試験で差し替える。変換が timeoutMs を持てば、その変換だけの時間の上限にする。
  */
 export function convertV3({ root = ROOT, today = todayJst(), converters = CONVERTERS, node = process.execPath,
   log = console.log, timeoutMs = TIMEOUT_MS, env = process.env } = {}) {
@@ -115,7 +115,7 @@ export function convertV3({ root = ROOT, today = todayJst(), converters = CONVER
     const out = join(outDir, `${name}.jsonl`);
     const started = Date.now();
     const proc = spawnSync(node, [converter.script, ...converter.args(today)], {
-      cwd: root, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 << 20,
+      cwd: root, encoding: 'utf8', timeout: converter.timeoutMs ?? timeoutMs, maxBuffer: 64 << 20,
       env: { ...env, CONVERT_TODAY: today },
     });
     const output = `${proc.stdout ?? ''}`.trimEnd();

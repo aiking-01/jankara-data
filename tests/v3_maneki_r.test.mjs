@@ -126,9 +126,13 @@ test('日を限って早く閉まる・遅く開く・貸切・休館のお知�
     assert.ok(texts(row).some((item) => item.includes(text.slice(0, 8))), text);
   }
   // 遅くまで営業するだけの話・催しの日付は変えない
-  for (const text of ['12/31は翌8時まで営業します', '12/31は翌8時まで営業となります', '12/31は24時間営業です', '12月25日までケーキの食べ放題を実施中♪パーティールームは貸し切りでご利用可能']) {
+  for (const text of ['12/31は翌8時まで営業します', '12/31は翌8時まで営業となります', '12月25日までケーキの食べ放題を実施中♪パーティールームは貸し切りでご利用可能']) {
     const row = convert(name, addNews(text));
     for (const date of ['2026-12-24', '2026-12-31']) assert.equal(on(row, date), on(plain, date), `${text} ${date}`);
+  }
+  // 24 時間営業の日を限る文: ほかの日と、最後の日の翌朝5時からは、営業していると言えない（maneki/open-hours.mjs）
+  for (const date of ['2026-12-24', '2026-12-31']) {
+    assert.equal(on(convert(name, addNews('12/31は24時間営業です')), date), on(plain, date).replace(/18:00-31:00 (\S+)$/, '18:00-29:00 $1 | 29:00-31:00 ?/?'), date);
   }
 });
 

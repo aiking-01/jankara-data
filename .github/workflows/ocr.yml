@@ -25,7 +25,9 @@ env:
   # （gh api repos/ggml-org/llama.cpp/releases/tags/<版> の assets の digest）にある llama-<版>-bin-ubuntu-x64.tar.gz の
   # sha256 と、その行のファイル名の版を書き換える。片方だけ変えると、read の照合で止まる（照合していない実行ファイルは動かさない）
   LLAMA_TAG: b12063
-  MODEL_REPO: https://huggingface.co/nakanishi08/Qwen3.5-ocr-jp-2b-GGUF/resolve/main
+  # モデルの版（コミットの番号）を固定する。main のままだと、上流が更新した後にキャッシュが消えたとき、照合で止まって OCR が動かなくなる。
+  # この版の 2 つのファイルの sha256（LFS の oid）は ocr/models.sha256 と同じ（2026-12-24 に確かめた）。変えるときは両方を同じコミットで変える
+  MODEL_REPO: https://huggingface.co/nakanishi08/Qwen3.5-ocr-jp-2b-GGUF/resolve/3f64928e34e6b619a7ea7a8b804d03f2ed01b978
 
 jobs:
   # 巡回の錠（scripts/crawl_lock.py・README「巡回は 6 時間に 1 回まで」）。公式サイトの画像を確かめる巡回（plan）は 6 時間に 1 回しか始められない。
@@ -143,7 +145,7 @@ jobs:
           name: work
           path: work
 
-      # モデル（約 2GB）。鍵は前のままにする（変えると resolve/main から取り直し、上流が更新していれば照合で止まる。SEC-05）。
+      # モデル（約 2GB）。鍵は前のままにする（変えると取り直しになる。取り直す先は MODEL_REPO の決まった版。SEC-05）。
       # 前の版のキャッシュには、照合していない llama.cpp（models/llama）も入っているが、使わない（下の段で消す）
       - name: Restore model
         id: cache

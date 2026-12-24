@@ -64,7 +64,7 @@ test('行の名前: 完全一致の言い換えだけを読む', () => {
   assert.equal(slotName('夜通常(週末は翌3:00)').laterEnd, 27 * 60);
   assert.equal(slotName('夜通常B、Dは27時閉店').laterEnd, 27 * 60);
   assert.equal(slotName('夜通常B、Dは翌3時ま').laterEnd, 27 * 60);
-  for (const text of ['', '通常', '昼', '夜フリータイム', '昼(平日15時開店)通常', '夜通常(週末は500円)', '夜通常B、Dは翌3時まで600円', '昼通常1名様', '深夜通常']) {
+  for (const text of ['', '通常', '昼', '夜フリータイム', '昼(平日15時閉店)通常', '夜(平日18時開店)通常', '昼(平日15時開店)通常500円', '夜通常(週末は500円)', '夜通常B、Dは翌3時まで600円', '昼通常1名様', '深夜通常']) {
     assert.equal(slotName(text), null, text);
   }
 });
@@ -177,8 +177,9 @@ test('佐世保大塔店: 行の間の「※金土祝前は翌5:00まで」は�
   }
 });
 
-test('読まない形: 単位が 1 回利用ごと・平日だけ開店が遅い・単位が書いていない', () => {
+test('読まない形: 単位が 1 回利用ごと・単位が書いていない。平日だけ開店が遅い表は、平日の時間帯を切る', () => {
   unread(convert('takamatsu-higashiyamazaki'), /^pattern-unit 夜/);
-  unread(convert('hiroshima-ebisudori'), /^pattern-row 昼\(平日15時開店\)通常/);
+  // 平日の 15 時前（営業していない時間）に金額を出さない決まり。平日の時間帯を 15 時から翌5時に切るので守られる（2026-12-24）
+  assert.equal(on(convert('hiroshima-ebisudori'), '2026-12-25'), '昼 15:00-18:00 330'); // この見本に夜の行は無い
   unread(convert('meieki-3chome'), /^pattern-unit 昼/);
 });

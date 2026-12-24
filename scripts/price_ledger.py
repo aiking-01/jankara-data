@@ -20,6 +20,9 @@
 店は ID で突き合わせる。店の一覧（chains）の ID の 1 つ 1 つを、料金の行（同じ ID）の組に入れる。一覧に無い料金の行
 （閉店した店の残りなど）は全店に数えず、別に数だけ出す。ジャンカラは店の一覧を料金の本体（jankara）が兼ねる。
 
+「数字あり」は表がある店の数で、今日の金額が出るとは限らない。今日 30 分の金額がある店の数は、下の 2 つ目の表に出す
+（scripts/today_prices.py。--today で先の日の数も分かる。確かめ直しが無いとしたときの数）。
+
 完成の判定（docs の計画）は、下の 2 つが 0 になり、「期間の告知で不明」の店に根拠が付いていること。
 """
 from __future__ import annotations
@@ -31,6 +34,8 @@ import sys
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+
+import today_prices  # scripts/ にある（今日の金額がある店の数）
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS = ("数字あり", "公式に数字なし", "期間の告知で不明", "読めていない・未収集")
@@ -106,6 +111,19 @@ def stale_flags(entry: dict, count: int, today: date) -> list[bool]:
     return flags
 
 
+def today_counts(manifest: dict, name: str, rows: list[dict], flags: list[bool], ids: set, today: date, common) -> dict | None:
+    """一覧にある店の、確認の古くない priced の行の、今日 30 分の金額がある店の数（today_prices.count_today）。common が無ければ None。"""
+    if common is None:
+        return None
+    seen = today_prices.seen_days(manifest["files"][name], len(rows)) if rows else []
+    kept = {row.get("id"): (row, last) for row, last, stale in zip(rows, seen, flags)
+            if row.get("status") == "priced" and not stale and row.get("id") in ids}
+    held = {row.get("id") for row, stale in zip(rows, flags) if row.get("id") in ids
+            and (stale if row.get("status") == "priced" else group_of(row, stale, today)[0] == GROUPS[2])}
+    return today_prices.count_today([row for row, _ in kept.values()], [last for _, last in kept.values()], today, common, name,
+                                    len(held - set(kept)))
+
+
 def ledger(dist: Path, today: date) -> dict:
     manifest = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))
     if "chains" not in manifest.get("files", {}):
@@ -114,6 +132,7 @@ def ledger(dist: Path, today: date) -> dict:
     for row in rows_of(dist, manifest, "chains"):
         if row.get("chain") != JANKARA:  # ジャンカラの一覧は料金の本体が兼ねる
             listed.setdefault(row.get("chain"), set()).add(row.get("id"))
+    common = today_prices.Common(rows_of(dist, manifest, "common")) if "common" in manifest["files"] else None
     result = {}
     for chain in [JANKARA, *listed]:
         name = "jankara" if chain == JANKARA else CHAIN_FILES.get(chain, "")
@@ -130,7 +149,8 @@ def ledger(dist: Path, today: date) -> dict:
             reasons[reason] += 1
         result[chain] = {"total": len(ids), "groups": {group: groups.get(group, 0) for group in GROUPS},
                          "reasons": dict(sorted(reasons.items())),
-                         "unlisted_rows": len(set(by_id) - ids), "duplicate_rows": len(rows) - len(by_id)}
+                         "unlisted_rows": len(set(by_id) - ids), "duplicate_rows": len(rows) - len(by_id),
+                         "today": today_counts(manifest, name, rows, flags, ids, today, common)}
     return {"rev": manifest.get("rev"), "today": today.isoformat(),
             "chains": dict(sorted(result.items(), key=lambda item: -item[1]["total"]))}
 
@@ -151,6 +171,11 @@ def markdown(doc: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def today_table(doc: dict) -> str:
+    return f"{doc['today']} の 30 分の金額がある店\n\n" + today_prices.markdown(
+        {chain: item["today"] for chain, item in doc["chains"].items()})
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="全店の料金の台帳（数えるだけ。通信しない）")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist" / "v3")
@@ -160,7 +185,7 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     doc = ledger(args.dist, args.today or datetime.now(_JST).date())
-    print(json.dumps(doc, ensure_ascii=False, indent=1) if args.json else markdown(doc), end="")
+    print(json.dumps(doc, ensure_ascii=False, indent=1) if args.json else markdown(doc) + "\n" + today_table(doc), end="")
     return 0
 
 

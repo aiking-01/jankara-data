@@ -98,7 +98,7 @@ test('明記の期間が延びれば不明の日も延びる。期間の後の�
 });
 
 test('問い合わせ: 確かめた日の料金を店舗に聞くよう書いてある店だけ contact_only', () => {
-  for (const id of ['be-0768', 'be-0804', 'be-1007', 'be-1097']) assert.equal(stateOf(convert(shopOf(id))), 'contact_only', id);
+  for (const id of ['be-0804', 'be-1007', 'be-1097']) assert.equal(stateOf(convert(shopOf(id))), 'contact_only', id);
   assert.match(convert(shopOf('be-0804')).detail, /2026-12-21〜2027-01-11/);
   const not = (shop, why) => assert.notEqual(stateOf(convert(shop)), 'contact_only', why);
   not(inNotice('be-1007', '特別料金は店舗までお問合せをお願い致します。', ''), '問い合わせの文が無い');
@@ -107,8 +107,12 @@ test('問い合わせ: 確かめた日の料金を店舗に聞くよう書いて
   not(shopOf('be-0804', { checked_at: noonOf('2026-12-20') }), '記載の料金の日のうち');
   not(inNotice('be-0804', '12/21(月)以降', '12/23(水)以降'), '記載の料金の日とつながらない');
   not(inNotice('be-0804', '料金が異なりますので店舗までお問合せください', '料金が異なります'), '問い合わせの文が無い');
-  not(inNotes('be-0768', '表示の料金は通常時の料金となっております', '', (_, i) => i === 1), '明記の無い 30 分表');
-  not(shopOf('be-0768', { checked_at: noonOf('2027-01-20') }), '期間の後');
+  // 30 分表の全部に「表示の料金は通常時の料金」とある店は、期間 12/1〜1/3 の外だけ通常の表（中は "?"）。1 つでも明記が無い・期間が食い違えば使わない
+  const normal = convert(shopOf('be-0768'));
+  assert.equal(stateOf(normal), 'priced');
+  assert.deepEqual(['2026-11-30', '2026-12-01', '2026-12-28', '2027-01-03', '2027-01-04'].map((day) => Number.isInteger(tableOn(normal, day))), [true, false, false, false, true]);
+  assert.ok(normal.notes.some((text) => /^一部のプラン/.test(text)), '明記の無い学生限定のパックは載せない');
+  for (const shop of [inNotes('be-0768', '表示の料金は通常時の料金となっております', '', (_, i) => i === 1), inNotice('be-0768', '2027/1/3', '2027/1/6')]) assert.notEqual(stateOf(convert(shop)), 'priced');
 });
 
 test('日を決められない告知があっても、書いてある日だけの表は使う。通常の表は使わず、文が読めなければ店ごと不明', () => {
@@ -166,8 +170,9 @@ test('「18:00～OPEN」（開店まで）は閉店までと読む。始まり�
   assert.equal(openAsClose('18:00～OPEN'), '18:00～CLOSE');
   assert.equal(openAsClose('夜 18：00~OPEN 30分'), '夜 18：00~CLOSE 30分');
   for (const text of ['OPEN～18:00', '18:00～CLOSE', '18:00～OPENING', '18:00～OPEN～20:00', '']) assert.equal(openAsClose(text), text);
-  // be-1393: 表は読めるが、「※土・日・祝は8時からの料金となります。」が知らない文なので、店としては不明のまま
-  assert.notEqual(stateOf(convert(shopOf('be-1393'))), 'priced');
+  // be-1393: 「※土・日・祝は8時からの料金となります。」が営業時間の欄（土日祝は 8 時から）と合うので、日付つきの表の日だけ金額が出る
+  assert.equal(stateOf(convert(shopOf('be-1393'))), 'priced');
+  assert.ok(unpriced(convert(edit('be-1393', (shop) => { for (const section of shop.sections) section.note = section.note.replace('8時', '7時'); })), '2026-11-20', '2027-03-31'), '営業時間と合わない');
 });
 
 test('料金の見出しだけの店: 取得が「見出しの下に何も無い」と記録した店だけ、見出しを数字なしと読む', () => {
@@ -202,7 +207,7 @@ test('日付が注記にしか無い表: 最初に見た日の記録があれば
 });
 
 const NORMAL_SHOPS = ['be-0304', 'be-0470', 'be-0945', 'be-1437', 'be-1438'];
-const ASK_SHOPS = ['be-0768', 'be-0804', 'be-1007', 'be-1097', 'be-1377', 'be-1436'];
+const ASK_SHOPS = ['be-0804', 'be-1007', 'be-1097', 'be-1377', 'be-1436'];
 const says = (id, text) => edit(id, (shop) => { shop.notice += `\n${text}`; });
 const noteAdds = (id, text) => edit(id, (shop) => { shop.sections[0].note += ` ※${text}`; });
 

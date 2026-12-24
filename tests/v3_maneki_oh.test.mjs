@@ -1,0 +1,379 @@
+// まねきねこの、公式の別の記録では営業していない時間の金額（scripts/v3/maneki/open-hours.mjs）の試験。公式には行かない。
+// 見本は実データの写し（tests/fixtures/v3/maneki/shops-oh-20261224.json）と、それを試験の中で書き換えた写し。
+// 期待する時刻・日は、公式のお知らせ・営業時間の欄・料金表の注記から人が読んだもの。書き換えた写しでは「誤った金額を出さない」ことを確かめる。
+// 実行: node --test tests/v3_maneki_oh.test.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { validateRow } from '../scripts/v3/lib.mjs';
+import { convertManekiV3, convertShop, storeHoursOf } from '../scripts/v3/maneki.mjs';
+import { doubtTable, narrowHours, newsHours, pageHours } from '../scripts/v3/maneki/open-hours.mjs';
+
+const { shops, hours, today } = JSON.parse(readFileSync(new URL('./fixtures/v3/maneki/shops-oh-20261224.json', import.meta.url), 'utf8'));
+const idOf = (name) => `mn-${name}-store`;
+const convert = (name, { edit = () => {}, storeHours = hours[idOf(name)] } = {}) => {
+  const shop = structuredClone(shops[idOf(name)]);
+  edit(shop);
+  const row = convertShop(idOf(name), shop, { today, looks: new Set(), storeHours });
+  assert.deepEqual(validateRow(row, { name: 'maneki', idType: 'str' }), []);
+  return row;
+};
+const at = (row, date) => row.schedule.regular.periods.find((item) => (item.from === null || item.from <= date) && (item.to === null || date <= item.to))?.table ?? row.schedule.regular.base;
+// その日に会員の金額が残る時間「始まり-終わり」。帯が続けばつなぐ
+const priced = (row, date) => {
+  assert.equal(row.status, 'priced', row.detail);
+  const table = row.tables[at(row, date)];
+  if (!table) return '?';
+  const out = [];
+  for (const plan of table.plans) {
+    if (plan.rows.every((item) => item.prices.every((price) => price === '?'))) continue;
+    const { from, to } = table.bands[plan.band];
+    if (out.at(-1)?.[1] === from) out.at(-1)[1] = to; else out.push([from, to]);
+  }
+  return out.map((span) => span.join('-')).join(' ');
+};
+const days = (row, expected) => { for (const [date, text] of Object.entries(expected)) assert.equal(priced(row, date), text, date); };
+const addNews = (text, date = '2026-12-01') => (shop) => { shop.news = [{ text, date }]; };
+// 空白を消したお知らせの文字を書き換える
+const packed = (text) => text.normalize('NFKC').replace(/\s+/g, '').replace(/〜/g, '~');
+const replaceNews = (from, to) => (shop) => {
+  const found = shop.news.filter((notice) => packed(notice.text).includes(packed(from)));
+  assert.ok(found.length > 0, `お知らせに無い: ${from}`);
+  for (const notice of found) notice.text = packed(notice.text).replace(packed(from), to);
+};
+// 注記と表の文字の両方を書き換える
+const replacePdf = (from, to) => (shop) => {
+  let hit = 0;
+  const swap = (text) => { const next = text.normalize('NFKC'); if (!next.includes(from)) return text; hit += 1; return next.replace(from, to); };
+  for (const notice of shop.notices) notice.text = swap(notice.text);
+  for (const page of shop.tables) for (const token of page ?? []) token[0] = swap(token[0]);
+  assert.ok(hit > 0, `料金表に無い: ${from}`);
+};
+const spans = (text) => newsHours(text)?.items.map((item) => `${[...item.days.sure].join('/')} ${item.open / 60}-${item.close / 60}`);
+
+// ---- 1. お知らせの曜日ごとの営業時間 ----
+
+test('お知らせの曜日ごとの営業時間より後だけを "?" にする（実データの 5 店）', () => {
+  // 平日 9:00〜翌5:00 に変更。土曜は書かれていないので減らさない。日曜の夜は、次の日が 9 時開店なので翌5時まで
+  days(convert('aobadai'), { '2027-01-05': '11:00-29:00', '2027-01-08': '11:00-29:00', '2027-01-09': '11:00-31:00', '2027-01-03': '11:00-29:00' });
+  // 月〜木 翌6時、金は通し、土は 24 時間、日は翌6時
+  days(convert('suwa-inter'), { '2027-01-07': '11:00-30:00', '2027-01-08': '11:00-31:00', '2027-01-09': '11:00-31:00', '2027-01-10': '11:00-30:00' });
+  days(convert('hodogaya-ekimae'), { '2027-01-05': '11:00-29:00', '2027-01-09': '11:00-29:00' });
+  // 月〜木・日 翌3時、金土祝前 翌5時。12/31 は祝前日
+  days(convert('iwaki-yumoto'), { '2027-01-07': '12:00-27:00', '2027-01-08': '12:00-29:00', '2027-01-09': '12:00-29:00', '2027-01-03': '12:00-27:00', '2026-12-31': '12:00-29:00' });
+  // 月〜木・日・祝 翌6時、金・祝前・土 翌7時
+  days(convert('numazu-kitaguchi'), { '2027-01-07': '11:00-30:00', '2027-01-08': '11:00-31:00', '2027-01-09': '11:00-31:00', '2027-01-11': '11:00-30:00', '2026-12-31': '11:00-31:00' });
+});
+
+test('残す時間の金額は、お知らせが無いときと同じ', () => {
+  const cut = convert('aobadai');
+  const whole = convert('aobadai', { edit: (shop) => { shop.news = []; } });
+  const night = (row) => { const table = row.tables[at(row, '2027-01-05')]; return table.plans.filter((plan) => table.bands[plan.band].from === '18:00').map((plan) => plan.rows); };
+  assert.equal(priced(whole, '2027-01-05'), '11:00-31:00');
+  assert.deepEqual(night(cut), night(whole));
+  assert.ok(cut.notices.some((notice) => notice.text.includes('新営業時間9:00')), 'お知らせの原文が無い');
+});
+
+test('お知らせの時刻・曜日を変えると、"?" の時間も変わる', () => {
+  days(convert('aobadai', { edit: replaceNews('翌5:00', '翌2:00') }), { '2027-01-05': '11:00-26:00', '2027-01-09': '11:00-31:00' });
+  days(convert('aobadai', { edit: replaceNews('平日の営業時間', '全日の営業時間') }), { '2027-01-05': '11:00-29:00', '2027-01-09': '11:00-29:00' });
+  days(convert('iwaki-yumoto', { edit: replaceNews('金土祝前日9時~翌5時', '金土祝前日9時~翌1時') }), { '2027-01-08': '12:00-25:00', '2027-01-07': '12:00-27:00' });
+  // これから変わる店: 変更の日より前は【変更前】の時間。変更の日からは、先の日付を書いたお知らせの決まり（maneki.mjs）で "?"。前の日の夜は、次の日が 9 時開店なので翌5時まで
+  const later = (from, to) => convert('aobadai', { edit: (shop) => { replaceNews('2026年10月1日', '2027年1月6日')(shop); replaceNews(from, to)(shop); } });
+  days(later('', ''), { '2027-01-04': '11:00-31:00', '2027-01-05': '11:00-29:00', '2027-01-06': '?', '2027-01-07': '?' });
+  days(later('旧営業時間24時間営業', '旧営業時間9:00~翌3:00'), { '2026-12-24': '11:00-27:00', '2027-01-05': '11:00-27:00', '2027-01-06': '?' });
+  // 前の時間が書いていなければ、変更の日の前にも新しい時間を当てる
+  days(later('【変更前】旧営業時間24時間営業', ''), { '2026-12-24': '11:00-29:00', '2027-01-05': '11:00-29:00' });
+  // 営業時間と別の文の日付は、変わる日ではない
+  days(convert('gifu-kitakata', { edit: addNews('2027年2月1日より駐車場が有料になります。営業時間は9:00～翌3:00です。') }), { '2027-01-05': '11:00-27:00' });
+});
+
+test('営業時間の話なのに決まった形で読めないお知らせは、書いてあるいちばん遅い開店・いちばん早い閉店で全部の日を切る', () => {
+  const odd = '営業時間は日によって異なり、早い日は翌2時に閉まり、遅い日は翌5時閉店です。';
+  days(convert('fukuroi', { edit: addNews(odd) }), { '2027-01-05': '11:00-26:00', '2027-01-09': '11:00-26:00' });
+  days(convert('aobadai', { edit: replaceNews('【変更後】', '【変更後】日により 23:00閉店、') }), { '2027-01-05': '11:00-23:00' });
+  assert.deepEqual(spans('当面の間、営業時間を23時までに短縮いたします。').map((text) => text.split(' ')[1]), ['0-23']);
+});
+
+test('曜日ごとの並びの読み方', () => {
+  assert.deepEqual(spans('日~木9:00~翌3:00 金・土・祝前9:00~翌5:00'), ['sun/mon/tue/wed/thu 9-27', 'fri/sat/pre_hol 9-29']);
+  assert.deepEqual(spans('月~木・・・13時オープン、0時閉店'), ['mon/tue/wed/thu 13-24']);
+  assert.deepEqual(spans('【金・祝前日営業時間】は午前9時~翌朝6時となります!'), ['fri/pre_hol 9-30']);
+});
+
+test('営業時間の話でない時刻・開店の予定・24 時間営業の宣伝では減らさない', () => {
+  for (const text of ['平日9時~12時は30分50円(税込55円)♪', '朝うた毎日8:00~12:00にて営業中!', '5月22日(金)12時OPEN予定!', '24時間営業中!', 'アプリから24時間いつでも簡単予約']) {
+    assert.equal(newsHours(text), null, text);
+    days(convert('fukuroi', { edit: addNews(text) }), { '2027-01-05': '11:00-30:00', '2027-01-09': '11:00-30:00' });
+  }
+  days(convert('fukuroi'), { '2027-01-05': '11:00-30:00', '2027-01-09': '11:00-30:00' });
+});
+
+// ---- 2. 店のページの営業時間の欄 ----
+
+test('営業時間の欄の読み方。空・時刻の無い文は「何も言えない」', () => {
+  for (const [text, open, close] of [['09:00～翌05:00', 9, 29], ['9:00-6:00', 9, 30], ['12:00～24:00', 12, 24], ['9:00～0:00', 9, 24], ['平日9:00～翌3:00 土日10:00～翌5:00', 10, 27], ['午後1:00～翌5:00', 13, 29], ['PM1:00-AM5:00', 13, 29]]) {
+    const { open: a, close: b } = pageHours(text);
+    assert.deepEqual([a / 60, b / 60], [open, close], text);
+  }
+  for (const text of ['', '  ', null, undefined, '要確認']) assert.equal(pageHours(text), null, String(text));
+  for (const text of ['24時間営業', '24H', '24時間営業(年中無休)', '年中無休 24時間', '0:00～24:00', '00:00～00:00']) assert.deepEqual(pageHours(text), { allDay: true }, text);
+  for (const text of ['99:99～翌99:99', 900]) assert.deepEqual(pageHours(text), { unclear: true }, String(text));
+});
+
+test('欄が帯より狭い店は、狭い所だけを "?" にする。欄の値が変われば追従する', () => {
+  days(convert('kumoji'), { '2027-01-05': '12:00-30:00', '2027-01-09': '12:00-30:00' });
+  days(convert('kumoji', { storeHours: '13:00～翌04:00' }), { '2027-01-05': '13:00-28:00' });
+  for (const wide of ['09:00～翌07:00', '24時間営業', '', null]) days(convert('kumoji', { storeHours: wide }), { '2027-01-05': '11:00-30:00' });
+  days(convert('iidabashi-higashiguchi-2nd'), { '2027-01-05': '12:00-29:00' }); // お知らせの「24時間営業中」では広げない
+});
+
+test('欄に数字があるのに時刻として読めなければ、ほかのプランの終わりより後を "?" にする', () => {
+  const row = convert('utsunomiya-yanase', { storeHours: '99:99～翌99:99' });
+  days(row, { '2027-01-05': '11:00-29:00' });
+});
+
+test('欄が広くても、お知らせの狭い営業時間は残る', () => {
+  days(convert('aobadai', { storeHours: '24時間営業' }), { '2027-01-05': '11:00-29:00' });
+});
+
+test('営業時間が帯と重ならなければ、金額を残さない', () => {
+  const row = convert('kumoji', { storeHours: '06:00～10:00' });
+  assert.equal(row.status, 'unknown');
+  assert.equal(row.reason, 'notice_unclear');
+});
+
+test('店の一覧から欄を取る。まねきねこの店が無い一覧は止める', () => {
+  assert.deepEqual(storeHoursOf({ shops: [{ id: 'mn-a-store', chain: 'まねきねこ', hours: '9:00～翌5:00' }, { id: 'x', chain: 'ビッグエコー', hours: '1' }] }), { 'mn-a-store': '9:00～翌5:00' });
+  assert.throws(() => storeHoursOf({ shops: [] }));
+  assert.throws(() => storeHoursOf({}));
+  // 欄が一斉に空になったら（公式の作りが変わった・取れない）止める
+  const shopsOf = (...list) => ({ shops: list.map((text, i) => ({ id: `mn-${i}-store`, chain: 'まねきねこ', hours: text })) });
+  assert.throws(() => storeHoursOf(shopsOf('', '', '')), /営業時間の欄/);
+  assert.throws(() => storeHoursOf(shopsOf('24時間営業', '', null)), /営業時間の欄/);
+  assert.equal(Object.keys(storeHoursOf(shopsOf('24時間営業', '9:00～翌5:00', ''))).length, 3);
+});
+
+test('変換の入口から欄が渡る', () => {
+  const id = idOf('kumoji');
+  const one = (storeHours) => convertManekiV3({ updated_at: '2026-12-24', shops: { [id]: structuredClone(shops[id]) } }, { today, storeHours }).find((row) => row.id === id);
+  assert.equal(priced(one(hours), '2027-01-05'), '12:00-30:00');
+  assert.equal(priced(one({}), '2027-01-05'), '11:00-30:00');
+});
+
+// ---- 3. ★の開店 ----
+
+test('「★マークの記載箇所は9時開店、それ以外は12時開店」は、どの日も 12:00 より前を "?" にする', () => {
+  const row = convert('shinsakae');
+  days(row, { '2027-01-05': '12:00-29:00', '2027-01-08': '12:00-29:00' });
+  assert.ok(row.notices.some((notice) => notice.text.includes('それ以外は12時開店')), '注記の原文が無い');
+  // 時刻の違う文は、読んでよい文の一覧（maneki.mjs）に無いので店ごと不明
+  assert.equal(convert('shinsakae', { edit: replacePdf('12時開店', '13時開店') }).status, 'unknown');
+});
+
+// ---- 4. 24 時間営業の日を限る文 ----
+
+test('24 時間営業と書かれた日は残し、書かれていない日と最後の日の翌朝は "?" にする', () => {
+  // 富士本吉原「28日~1月3日・10日11日24時間営業」。ほかのプランの終わりは翌6:00
+  days(convert('fuji-honyoshiwara'), { '2026-12-27': '11:00-30:00', '2026-12-28': '11:00-31:00', '2027-01-02': '11:00-31:00', '2027-01-03': '11:00-30:00', '2027-01-08': '11:00-30:00', '2027-01-10': '11:00-31:00', '2027-01-11': '11:00-30:00' });
+  // 「週末24H営業」の週末がどの曜日かは決めない
+  days(convert('utsunomiya-yanase'), { '2027-01-05': '11:00-29:00', '2027-01-09': '11:00-29:00', '2027-01-10': '11:00-29:00' });
+  // 「週末土・日は24時間営業中」。日曜の翌朝（月曜）は書かれていない
+  days(convert('yachiyodai-higashiguchi'), { '2027-01-05': '11:00-29:00', '2027-01-09': '11:00-31:00', '2027-01-10': '11:00-29:00' });
+});
+
+test('お知らせが日付で 24 時間営業と書いた店は、書かれていない日と最後の日の翌朝を "?" にする', () => {
+  const row = convert('kumoji', { storeHours: '', edit: addNews('年末年始12月27日~1月3日まで24時間営業') });
+  assert.equal(row.status, 'priced', row.detail);
+  const plain = convert('utsunomiya-yanase', { edit: (shop) => { replacePdf('週末24H営業', '')(shop); } });
+  days(plain, { '2027-01-05': '11:00-31:00' });
+  days(convert('utsunomiya-yanase', { edit: (shop) => { replacePdf('週末24H営業', '')(shop); addNews('12/31は24時間営業です')(shop); } }), { '2026-12-31': '11:00-29:00', '2027-01-05': '11:00-29:00' });
+});
+
+test('24 時間営業の日をずらす・消すと、残る日も変わる', () => {
+  days(convert('fuji-honyoshiwara', { edit: replacePdf('10日11日', '9日10日') }), { '2027-01-09': '11:00-31:00', '2027-01-10': '11:00-30:00' });
+  days(convert('fuji-honyoshiwara', { edit: replacePdf('・10日11日', '') }), { '2026-12-28': '11:00-31:00', '2027-01-10': '11:00-30:00' });
+  days(convert('yachiyodai-higashiguchi', { edit: replaceNews('週末土・日', '毎日') }), { '2027-01-05': '11:00-31:00' });
+});
+
+test('料金表が日付で 24 時間営業と書いた日は、ふだんの営業時間の欄では減らさない', () => {
+  days(convert('fuji-honyoshiwara', { storeHours: '09:00～翌05:00' }), { '2026-12-29': '11:00-31:00', '2027-01-06': '11:00-29:00' });
+});
+
+test('ほかのプランの終わりが帯の終わりと同じなら減らさない（旭川三六街）', () => {
+  const row = convert('asahikawa-sanrokugai');
+  assert.deepEqual(row, convert('asahikawa-sanrokugai', { storeHours: '24時間営業' }));
+  assert.equal(row.tables.flatMap((table) => table.plans).flatMap((plan) => plan.rows).every((item) => item.prices[0] === '?'), false);
+});
+
+// ---- 行の hours がある店・表の割り方 ----
+
+test('行の hours を読み終えた店は、欄が狭いときだけ切る', () => {
+  const before = convert('kurashiki-sasaoki');
+  assert.ok(before.hours);
+  days(before, { '2027-01-08': '11:00-31:00' });
+  days(convert('kurashiki-sasaoki', { storeHours: '09:00～翌05:00' }), { '2027-01-08': '11:00-29:00' });
+});
+
+test('帯の割り方。もとの表は書き換えず、CLOSE は翌5時までと数える', () => {
+  const table = { customers: ['会員'], bands: [{ from: '18:00', to: 'CLOSE' }], plans: [{ band: 0, kind: 'unit', rows: [{ days: ['rest'], prices: [300] }] }] };
+  const copy = structuredClone(table);
+  assert.equal(doubtTable(table, { close: 29 * 60 }), table);
+  const cut = doubtTable(table, { close: 26 * 60 });
+  assert.deepEqual(cut.bands, [{ from: '18:00', to: '26:00' }, { from: '26:00', to: 'CLOSE' }]);
+  assert.deepEqual(cut.plans.map((plan) => [plan.band, plan.rows[0].prices[0]]), [[0, 300], [1, '?']]);
+  assert.deepEqual(table, copy);
+});
+
+test('いつまでと書いていない表には、いちばん狭い日の営業時間を当てる', () => {
+  const row = {
+    id: 'mn-x-store', status: 'priced', notices: [],
+    tables: [{ customers: ['会員'], bands: [{ from: '18:00', to: '31:00' }], plans: [{ band: 0, kind: 'unit', rows: [{ days: ['rest'], prices: [300] }] }] }],
+    schedule: { regular: { base: 0, periods: [] } },
+  };
+  const out = narrowHours(row, { news: [{ text: '日~木9:00~翌3:00 金・土・祝前9:00~翌5:00', date: '2026-12-01' }], tables: [], notices: [] }, '');
+  assert.deepEqual(out.tables[0].bands, [{ from: '18:00', to: '27:00' }, { from: '27:00', to: '31:00' }]);
+});
+
+// ---- 5. お知らせの言い方（どれも、実データの店のお知らせを差し替えた写し。岐阜北方店の帯は 11:00～翌7:00、ほかのプランの終わりは翌4:00） ----
+
+const gifu = (text, options = {}) => convert('gifu-kitakata', { ...options, edit: (shop) => { shop.news = (Array.isArray(text) ? text : [[text, '2026-12-01']]).map(([body, date]) => ({ text: body, date })); } });
+// 12/26(土)・12/27(日)・12/31(木。祝前日)・1/1(金。祝日)・1/5(火)・1/9(土) の、金額の残る最後の時刻
+const DATES = ['2026-12-26', '2026-12-27', '2026-12-31', '2027-01-01', '2027-01-05', '2027-01-09'];
+const ends = (row) => DATES.map((date) => { const text = priced(row, date); return text === '?' ? '?' : Number(/-(\d+):00$/.exec(text)[1]); });
+const all = (hour) => DATES.map(() => hour);
+
+test('お知らせが無ければ、帯は翌7:00 まで（下の試験の元）', () => {
+  assert.deepEqual(ends(convert('gifu-kitakata', { edit: (shop) => { shop.news = []; } })), all(31));
+});
+
+test('日付（より・から以外）やほかのプラン・駐車場の語が同じ文にあっても、閉店の時刻を捨てない', () => {
+  for (const [text, hour] of [
+    ['10月1日に営業時間を9:00～翌3:00に変更いたしました。', 27], ['2026年10月1日に営業時間を9:00～翌3:00に変更いたしました。', 27],
+    ['12月1日以降、営業時間は9:00～翌3:00となります。', 27], ['当店の営業時間は12月1日付で9:00～翌3:00に変わりました。', 27],
+    ['フリータイムは翌2時まで、お店は翌3時まで営業しています。', 27], ['朝うた・フリータイム実施中、毎日翌3時まで営業しております。', 27],
+    ['飲み放題もあります、毎日9時～翌3時まで営業中!', 27], ['駐車場完備で毎日9時～翌3時まで営業中です。', 27],
+    ['10月1日(木)以降は翌5時閉店となります。', 29], ['24時間営業は9月30日で終了し、10月1日からは9:00~翌5:00で営業いたします。', 29],
+    ['団体様のご予約承り中、9:00~翌5:00営業', 29], ['10月1日9:00~翌5:00に変更しました。', 29], ['9月30日をもって24時間営業を終了し、9:00~翌5:00の営業となりました。', 29],
+    ['10月1日(木)に営業時間を変更しました。9:00~翌5:00', 29], ['当日予約もOK、毎日翌3時まで営業中♪', 27],
+    // 「営業」の語が無い・知らない言い方
+    ['毎日翌3時までご利用いただけます。', 27], ['フリータイム実施中で毎日翌3時まで', 27], ['当店は翌三時に閉まります', 27], ['朝9時から翌3時までフリータイム営業中', 27],
+  ]) assert.deepEqual(ends(gifu(text)), all(hour), text);
+  days(convert('suwa-inter', { edit: replaceNews('翌6時まで営業中', '翌6時までフリータイム営業中') }), { '2027-01-05': '11:00-30:00' });
+});
+
+test('載せないプラン・受付・料金の時刻では減らさない', () => {
+  for (const text of ['朝9時から12時は、”朝うた”を実施', '深夜フリータイム実施中!22時~翌5時まで毎日実施中です。', '高校生限定【ZEROカラ】室料0円(ワンドリンクオーダー制)最大22時までご利用可能!!', 'まふは翌5時までなのでご注意ください。', '前日19時までの予約で、お得なコースが選べます!']) {
+    assert.equal(newsHours(text), null, text);
+    assert.deepEqual(ends(gifu(text)), all(31), text);
+  }
+});
+
+test('日付を書いた日だけの営業時間は、その日を "?" にし、ほかの日は変えない', () => {
+  for (const text of ['12/31は翌3時まで営業します', '12月31日の営業時間は9:00~翌3:00です。', '12月31日は設備点検のため15時からの営業', '12月31日は誠に勝手ながら22時で終了とさせていただきます', '12/31 11:00-22:00']) {
+    assert.deepEqual(ends(gifu(text)), [31, 31, '?', 31, 31, 31], text);
+  }
+  // 告知の期間にならずに残った日も、書いてある時刻で切る。載せないプランの時刻では切らない
+  const row = { id: 'mn-x-store', status: 'priced', notices: [], schedule: { regular: { base: '?', periods: [{ from: '2026-12-30', to: '2027-01-02', table: 0 }] } },
+    tables: [{ customers: ['会員'], bands: [{ from: '18:00', to: '31:00' }], plans: [{ band: 0, kind: 'unit', rows: [{ days: ['rest'], prices: [300] }] }] }] };
+  const only = (text) => narrowHours(row, { news: [{ text, date: '2026-12-10' }], tables: [], notices: [] }, '');
+  for (const text of ['12/31は翌3時まで営業します', '12/31・1/1は翌3時まで', '12/31 9:00-翌3:00']) {
+    const out = only(text);
+    assert.deepEqual(['2026-12-30', '2026-12-31', '2027-01-02'].map((date) => priced(out, date)), ['18:00-31:00', '18:00-27:00', '18:00-31:00'], text);
+  }
+  assert.deepEqual(only('12/31は翌3時までフリータイム実施中'), row);
+  assert.deepEqual(ends(gifu('通常は翌3時まで、12/31は翌1時まで営業')), [27, 27, '?', 27, 27, 27]);
+});
+
+test('日付ごとの営業時間が 2 行以上並んでも、ほかの日は変えない。書かれた日は食い違う時間だけを "?" にする', () => {
+  for (const gap of ['\n', ' ', '　']) {
+    for (const [first, second] of [['12/31(木) 9:00～20:00', '1/1(金) 12:00～翌5:00'], ['12/31(木) 9時～20時', '1/1(金) 12時～翌5時'], ['12月31日 9:00～20:00', '1月1日 12:00～翌5:00']]) {
+      const row = gifu(`年末年始の営業時間${gap}${first}${gap}${second}`);
+      const found = ends(row);
+      assert.deepEqual([found[0], found[1], found[4], found[5]], [31, 31, 31, 31], `${first}${gap}${second}`);
+      for (const at of [2, 3]) assert.ok(found[at] === '?' || found[at] <= [20, 29][at - 2], `${first} ${DATES[at]} ${found[at]}`);
+    }
+  }
+  const three = ends(gifu('12/30 9:00～翌3:00\n12/31 9:00～22:00\n1/1 12:00～翌3:00'));
+  assert.deepEqual([three[0], three[1], three[4], three[5]], [31, 31, 31, 31]);
+});
+
+test('年齢の決まりの時刻では減らさない。同じ文に閉店の時刻があれば切る', () => {
+  for (const text of ['16歳未満は18時まで、18歳未満は22時まで', '22時以降18歳未満の方は入店できません', '高校生は22時までのご利用となります', '18時以降がかなりお得!!', '19時～23時は混み合います', 'ハッピーアワー 15:00～18:00']) assert.deepEqual(ends(gifu(text)), all(31), text);
+  assert.deepEqual(ends(gifu('18歳未満は22時まで、お店は翌3時まで営業しております')), all(27));
+  assert.deepEqual(ends(gifu('営業時間 9:00～22:00 18歳未満の方は保護者同伴')), all(22));
+});
+
+test('午後・PM・正午・夜の時刻と、半角ハイフンの範囲を読む', () => {
+  for (const [text, span] of [
+    ['営業時間は午後1時～翌5時です。', '13:00-29:00'], ['毎日正午オープン、翌5時閉店です。', '12:00-29:00'], ['毎日PM1:00～翌5:00で営業しております。', '13:00-29:00'],
+    ['営業時間 1:00PM~5:00AM', '13:00-29:00'], ['夜10時閉店です', '11:00-22:00'], ['営業時間 12:00-翌5:00', '12:00-29:00'], ['営業時間 9時~翌4時30分', '11:00-28:30'],
+  ]) days(gifu(text), { '2027-01-05': span, '2027-01-09': span });
+  // 開店とも閉店とも書いていない時刻は両方に数える。帯に残る時間が無ければ店ごと不明
+  assert.equal(gifu('営業時間のご案内 13時').status, 'unknown');
+});
+
+test('「24時間営業」を打ち消す文・除いた日のある文は、24 時間営業の日の根拠にしない', () => {
+  for (const text of [
+    '平日の24時間営業を終了いたしました。', '平日は24時間営業を休止しております。', '平日は24時間営業ではございません。', '土日は24時間営業を行っておりません。', '24時間営業を終了いたしました。',
+    '10月1日より24時間営業を終了いたしました。', '24時間営業は12月31日まで', '24時間営業を終了しました。朝9時オープン!', '24時間営業でご愛顧いただきましたが、終了いたしました。', '12/28~1/3(1/1を除く)24時間営業', '1/1を除き毎日24時間営業',
+  ]) assert.deepEqual(ends(gifu(text)), all(28), text);
+  days(convert('yachiyodai-higashiguchi', { edit: replaceNews('24時間営業中', '24時間営業は終了しました') }), { '2027-01-09': '11:00-29:00' });
+  for (const text of ['24時間営業なので始発まで歌えます', '24時間営業ですのでいつでもどうぞ', '24時間営業はまねきねこだけ!', '24時間営業始めました！', '当店は24時間営業のお店です♪', '24時間営業だからいつでも歌える', '24時間営業のカラオケまねきねこ', '24時間営業に変更しました']) assert.deepEqual(ends(gifu(text)), all(31), text);
+});
+
+test('24 時間営業の日付の書き方と、始まりの日', () => {
+  for (const text of ['12/28~1/3は24時間営業です', '12月28日から1月3日まで24時間営業']) assert.deepEqual(ends(gifu(text)), [28, 28, 31, 31, 28, 28], text);
+  assert.deepEqual(ends(gifu('12/28より24時間営業再開!')), [28, 28, 31, 31, 31, 31]);
+});
+
+test('24 時間営業・通しの日の次の日に開店が書いてあれば、翌5時まで', () => {
+  days(convert('suwa-inter', { edit: replaceNews('日曜日 通し~翌6時', '日曜日 9時~翌6時') }), { '2026-12-26': '11:00-29:00', '2027-01-08': '11:00-31:00', '2027-01-09': '11:00-29:00', '2027-01-10': '11:00-30:00' });
+  assert.deepEqual(ends(gifu('平日9:00~翌5:00、土曜24時間営業、日曜・祝日9:00~翌5:00')), all(29));
+  assert.deepEqual(ends(gifu('土・日・祝は24時間営業、平日は9時~翌5時')), [31, 29, 29, 29, 29, 31]);
+});
+
+test('後のお知らせで延長・24 時間営業と分かれば、古い短いほうを使わない。順が逆なら短いほう', () => {
+  const short = '2025年10月1日より営業時間を9:00~翌3:00に変更しました。';
+  assert.deepEqual(ends(gifu([[short, '2025-09-26'], ['2026年11月1日より24時間営業を再開しました!', '2026-10-28']])), all(31));
+  assert.deepEqual(ends(gifu([[short, '2025-09-26'], ['営業時間を9:00~翌7:00に延長しました。', '2026-10-28']])), all(31));
+  assert.deepEqual(ends(gifu([['営業時間を9:00~翌7:00に延長しました。', '2025-09-26'], [short, '2026-10-28']])), all(27));
+  // 決まった形で読めない新しいお知らせでは、古いほうも使う
+  assert.deepEqual(ends(gifu([[short, '2025-09-26'], ['日により翌6時か翌7時まで営業しております。', '2026-10-28']])), all(27));
+  // 同じ日付・閉店の無い新しいお知らせ・曜日を限る新しいお知らせでは、古いほうも使う
+  assert.deepEqual(ends(gifu([[short, '2026-10-28'], ['営業時間を9:00~翌7:00に延長しました。', '2026-10-28']])), all(27));
+  assert.deepEqual(ends(gifu([[short, '2025-09-26'], ['毎日9時オープンです。', '2026-10-28']])), all(27));
+  assert.deepEqual(ends(gifu([[short, '2025-09-26'], ['土曜の営業時間を9:00~翌7:00に延長しました。', '2026-10-28']])), [31, 27, 27, 27, 27, 31]);
+});
+
+test('欄が「24時間営業」の店は、日付だけの 24 時間営業のお知らせでは減らさない。終了・曜日を限る文では減らす', () => {
+  const page = { storeHours: '24時間営業' };
+  assert.deepEqual(ends(gifu('12/28~1/3は24時間営業です', page)), all(31));
+  assert.deepEqual(ends(gifu('24時間営業を終了いたしました。', page)), all(28));
+  assert.deepEqual(ends(gifu('週末は24時間営業中です', page)), all(28));
+});
+
+test('根拠のお知らせの原文を notices に残す（八千代台東口）', () => {
+  assert.equal(convert('yachiyodai-higashiguchi').notices.filter((notice) => notice.text.includes('週末土・日は24時間営業中')).length, 1);
+});
+
+test('行の hours がある店では、お知らせの営業時間を二重に当てない', () => {
+  const row = { ...convert('kurashiki-sasaoki') };
+  const shop = { ...shops[idOf('kurashiki-sasaoki')], news: [{ text: '毎日翌1時まで営業しております。', date: '2026-12-01' }] };
+  assert.deepEqual(narrowHours(row, shop, ''), row);
+});
+
+test('「平日」だけの文では、祝日の平日にも当てる（祝日が入るか分からない）', () => {
+  days(gifu('平日の営業時間は13時～翌3時です。'), { '2027-01-01': '13:00-27:00', '2027-01-05': '13:00-27:00', '2027-01-09': '11:00-31:00' });
+});
+
+test('期限の長い期間・いつまでと書いていない表は、先の日付から変わるお知らせでも切る', () => {
+  const table = { customers: ['会員'], bands: [{ from: '18:00', to: '31:00' }], plans: [{ band: 0, kind: 'unit', rows: [{ days: ['rest'], prices: [300] }] }] };
+  const news = [{ text: '2027年2月1日より、全日の営業時間を下記の通り変更いたします。【変更前】旧営業時間24時間営業【変更後】新営業時間9:00~翌5:00', date: '2026-12-20' }];
+  const want = [{ from: '18:00', to: '29:00' }, { from: '29:00', to: '31:00' }];
+  for (const regular of [{ base: 0, periods: [] }, { base: '?', periods: [{ from: '2026-12-01', to: '2028-12-01', table: 0 }] }, { base: '?', periods: [{ from: '2026-12-01', to: null, table: 0 }] }]) {
+    const out = narrowHours({ id: 'mn-x-store', status: 'priced', notices: [], tables: [table], schedule: { regular } }, { news, tables: [], notices: [] }, '');
+    assert.deepEqual(out.tables[0].bands, want);
+    assert.equal(out.schedule.regular.periods.length, regular.periods.length);
+  }
+});

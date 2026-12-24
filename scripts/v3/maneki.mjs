@@ -34,7 +34,7 @@ import { implausiblePrice } from '../plausible.mjs';
 import { loadCautions, nationalHolidays } from './common.mjs';
 import { boundSeasonal } from './maneki/season.mjs';
 import {
-  columnCloseHead, continuedPlan, everyCellTimed, hoursHead, laterCloseText, parenSoloRead, pricedWithin, readNoteRow, ROW_CALENDAR_HOURS, ROW_NEWS_HOURS, ROW_NOTES, ROW_TITLES, rowNote, STORE_HEAD,
+  columnCloseHead, continuedPlan, everyCellTimed, hoursHead, laterCloseText, parenSoloRead, pricedWithin, readNoteRow, ROW_CALENDAR_HOURS, ROW_NEWS_HOURS, ROW_NOTES, ROW_TITLES, rowNote,
 } from './maneki/rownotes.mjs';
 import {
   addCautionPeriods, addDays, cautionWordsOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, mergePeriods, parseLastEntry, parseWindow, periodsFromDays,
@@ -46,6 +46,9 @@ import {
   MORE_NOTICE_NOTES, MORE_SPLIT_HEADS, MORE_TITLES, pairedTitles, planRowHours, titleFirst, titleOf, withoutTableNotes,
 } from './maneki/notes.mjs';
 import { limitedByName } from './maneki/pdf-name.mjs';
+import { narrowHours } from './maneki/open-hours.mjs';
+import { overlappedSlotName, splitOverlap, weekdaySlotName, weekdaySlotRule } from './maneki/partial.mjs';
+import { beforeCalendar, calendarStray, calendarWord, headerNote, isStoreName, noteText, planNote, planRowNote, unreadToken } from './maneki/unlisted.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const NAME = 'maneki';
@@ -347,7 +350,7 @@ const CALENDAR_PLAIN = new Set([
   'まふのご利用は金土曜日、C料金日は23時からとなります',
   '12月19日~1月11日まで、ZEROカラ室料55円を頂戴いたします',
   'A・B営業日のZEROカラはドリンクバーのみとなります', // EXACT_NOTES と同じ文
-  // どの日が何時開店かは決まらない（★の印は文字の並びに残っていない）。前から通している範囲の限界（POLICIES 7 章）
+  // どの日が何時開店かは決まらない（★の印は文字の並びに残っていない）。どの日も遅いほうの開店より前を "?" にする（maneki/open-hours.mjs）
   '★マークの記載箇所は9時開店、それ以外は12時開店となっております',
 ]);
 // 金曜日の時間帯ごとに別の日・別のパターンの金額を使う決まり（2026-12-24）
@@ -403,6 +406,7 @@ export function laterCloseOnly(text, { firstStart, latestEnd }) {
   const clean = String(text ?? '').replace(FREE_NOTE, '').replace(/^※/, '').replace(/[。.]+$/, '');
   if (/円|料金|室料|価格|除く|除き|休|OPEN|CLOSE|開店|開始|受付|最終|変更|異な|短縮|時短|のみ|限定|未実施|\+/.test(clean)) return false;
   if (!/営業|閉店|まで/.test(clean)) return false;
+  if (/は[A-Z]$/.test(clean)) return false; // 「…24時間営業12/31はD」: 日を料金の区分に当てる話が続いている
   const times = [...clean.matchAll(/(翌朝?)?(\d{1,2})(?::(\d{2})|時(?!間))/g)];
   if (!times.length) return false;
   // 開店・始まりの時刻（「※土日は10時から営業」「10:00より」「9時~」）の文は、閉店が遅い日の文ではない（MK-03）
@@ -430,7 +434,8 @@ function classifyNote(text, bands = null) {
   if (NOTE_HOURS.has(plain)) return { flag: null, hours: NOTE_HOURS.get(plain) };
   if (FRIDAY_NOTES.get(plain) === 'normalThenA') return { flag: null, friday: 'normalThenA' };
   if (NOTICE_NOTES.has(plain)) return { flag: null, keep: true };
-  if (onlySkipped(text)) return { flag: null };
+  // 載せないプランだけの注記は、読んでよい語だけの文のとき（unlisted.mjs）。同じ高さの別の文が 1 つにつながっていることがある
+  if (onlySkipped(text)) return planNote(text, { readable: (part) => !onlySkipped(part) && Boolean(classifyNote(part, bands)), plan: SKIPPED_PLAN }) ? { flag: null } : null;
   if (bands && laterCloseOnly(text, bands)) return { flag: null, keep: true };
   return dayNote(text) ?? danglingNote(text);
 }
@@ -478,7 +483,7 @@ export function slotName(text) {
   m = /^夜通常[A-Z](?:、[A-Z])*は翌(\d{1,2})時ま(?:で)?$/.exec(text); // 欄の幅で「で」が切れている
   if (m) return { name: '夜通常', laterEnd: 1440 + Number(m[1]) * 60 };
   if (text === '夜通常週末24H営業') return { name: '夜通常', laterEnd: Infinity };
-  return null;
+  return weekdaySlotName(text); // 「昼(平日15時開店)通常」
 }
 
 // 営業時間の行の「翌3:00or5:00」（日によって閉店が違う）
@@ -951,7 +956,7 @@ function readPatternRows(raw, byBox) {
     const unitsAll = inside.filter((token) => centerX(token) >= unitLeft && centerX(token) < colLeft && !CLOCK.test(token.text));
     // 30 分の行の名前の言い換え。名前の字の高さが揃わない行は、行ごとに左から読んだ順でも確かめる
     const slot = slotName(name.map((token) => token.text).join(''))
-      ?? slotName(linesOf(name).flatMap((line) => line.tokens).map((token) => token.text).join(''));
+      ?? slotName(linesOf(name).flatMap((line) => line.tokens).map((token) => token.text).join('')) ?? overlappedSlotName(name, raw);
     // 行の枠の外（行と行の間）に書いた「※金土祝前は翌5:00まで」などは、単位ではなく表の注記として読む（classifyNote）
     const box = boxes.find((item) => cluster.y > item.top - 4 && cluster.y < item.end + 4);
     const between = slot && box ? unitsAll.filter((token) => centerY(token) < box.top - 4 || centerY(token) > box.end + 4) : [];
@@ -985,6 +990,7 @@ function readPatternRows(raw, byBox) {
   const systems = new Map(); // 「時間制」の行（group → 行）。閉店の違う 2 つ目の行とまとめる
   const closings = new Map(); // 「12月20日 1月3日のみ」の付いた列（group → 列の番号）。2 つ目の行に同じ列の金額が無ければ読まない
   const laterRows = new Map(); // 「(週末5:00)」を読んだ行（group → 語）。最後の帯でなければ読まない（MK-01）
+  const weekdayRules = []; // 行の名前の「平日15時開店」（日ごとの営業時間の決まり）
   const keptTexts = []; // 帯の終わりより後まで営業する話・載せない別料金（NOTICE_NOTES）の原文（表示用の notices に残す）
   for (const row of rows) {
     const group = SLOT_ROW.exec(row.name)?.[1];
@@ -1002,7 +1008,7 @@ function readPatternRows(raw, byBox) {
       continue;
     }
     // 名前の中の閉店・最終受付（slot）、列ごとの営業時間（hours）、時間制の行は、下の読み方だけで読む
-    const plainName = !row.slot?.timeSystem && row.slot?.lastEntry === undefined && row.slot?.laterEnd === undefined;
+    const plainName = !row.slot?.timeSystem && row.slot?.lastEntry === undefined && row.slot?.laterEnd === undefined && !row.slot?.weekday;
     const split = plainName && !hours && !headOf.some((item) => item.uncertain) ? readSplitSlot(row, group, { labels, centers, spacing, timeLeft, unitLeft }) ?? readNoteRow(row, group, { labels, centers, spacing, timeLeft, unitLeft, tokens, raw }) : null;
     if (split) {
       const { later: _, ...band } = split;
@@ -1034,6 +1040,12 @@ function readPatternRows(raw, byBox) {
     if ((row.slot?.lastEntry !== undefined && row.slot.lastEntry !== endValue) || (row.slot?.laterEnd !== undefined && row.slot.laterEnd < endValue)) {
       return { reason: 'notice_unclear', detail: `pattern-row-end ${group}` };
     }
+    if (row.slot?.weekday) {
+      const rule = hours ? null : weekdaySlotRule(row.slot.weekday, window);
+      if (!rule) return { reason: 'notice_unclear', detail: `pattern-row-end ${group}` };
+      weekdayRules.push(rule);
+      keptTexts.push(`${row.nameText} ${row.times[0].text}~${row.times[1].text}`);
+    }
     const distance = (a, b) => Math.hypot(centerX(a) - centerX(b), centerY(a) - centerY(b));
     for (const token of later) {
       const m = LATER_CELL.exec(token.text);
@@ -1052,7 +1064,8 @@ function readPatternRows(raw, byBox) {
     const cells = row.cells.map((list, i) => {
       if (list.length !== 1 || headOf[i].uncertain || inColumns?.daily.has(i)) return '?';
       if (NOT_OFFERED.test(list[0].text)) return null;
-      return yenOf(list[0].text);
+      const price = yenOf(list[0].text);
+      return row.slot?.weekday && price === 0 ? '?' : price; // 新しく読む行の 0 円は、欄に残ったひな形の値かもしれない（rownotes.mjs の readCell と同じ）
     });
     if (cells.some((cell) => Number.isInteger(cell) && cell > MAX_SLOT_PRICE)) return { reason: 'implausible', detail: `pattern-price ${group}` };
     const item = { group, window, cells };
@@ -1084,6 +1097,9 @@ function readPatternRows(raw, byBox) {
   }
   // 時間帯が重なる（「昼 12:00～20:00」と「夜 18:00～」）なら、どちらの料金か決められない
   out.sort((a, b) => a.window.from.localeCompare(b.window.from));
+  // 重なる時間だけを "?" にできる形なら、そこだけを決めない
+  const overlap = splitOverlap(out);
+  if (overlap) out.splice(0, out.length, ...overlap);
   for (let i = 1; i < out.length; i += 1) {
     if (clockMinutes(out[i].window.from) < endMinutes(out[i - 1].window)) return { reason: 'unreadable', detail: 'pattern-band-overlap' };
   }
@@ -1114,6 +1130,8 @@ function readPatternRows(raw, byBox) {
   kind = exactTitle?.kind ?? kind;
   requirement = exactTitle?.requirement ?? requirement;
   for (const token of titleLine) consumed.add(token);
+  const beside = headerNote(onHeader, headerWords, titleLine);
+  if (beside) return { reason: 'notice_unclear', detail: `pattern-header-note ${beside}`.slice(0, 200) };
 
   // 表の下と、行に属さない注記。題より上（同じページのカレンダー）は見ない。
   // 載せないプランの行の中の文字（金額の欄の「※12月25日のみ実施」、時間帯の欄の「3時間」など）は、その行の話として無視する。
@@ -1141,7 +1159,8 @@ function readPatternRows(raw, byBox) {
   // 載せないプランの行のすぐ下（次の行の前）に書いた文は、表示するときに、そのプランの名前を付ける（「夜フリータイム ※金土祝前は翌4:00まで」）
   const planAbove = new Map();
   for (const line of linesOf(left)) {
-    const text = line.tokens.map((token) => token.text).join('');
+    const joined = line.tokens.map((token) => token.text).join('');
+    const text = onlySkipped(joined) ? noteText(line.tokens, SKIPPED_PLAN) : joined;
     const above = betweenRows(line.tokens[0]) ? rows.filter((row) => row.times.length && centerY(row.times.at(-1)) < centerY(line.tokens[0])).at(-1) : null;
     planAbove.set(text, above && skipped.includes(above) && !planAbove.has(text) ? above.name : null);
     if (/^[、。,]/.test(text) && noteLines.length) noteLines[noteLines.length - 1] += text;
@@ -1151,7 +1170,7 @@ function readPatternRows(raw, byBox) {
   const systemRows = rows.some((row) => row.slot?.timeSystem);
   const earlyClose = [];
   const noteHours = [];
-  const dayRules = [];
+  const dayRules = [...weekdayRules];
   const needs = [];
   // 載せないプランの行の中でも、営業時間の話は捨てない（行の境や単位の欄に掛かって文字が分かれるので、同じ高さの文字を全部つないで読む）
   const planHours = planRowHours(linesOf(tokens, 2.5).filter((line) => line.tokens.some((token) => inSkipped(token) && hoursWords(token.text)))
@@ -1186,6 +1205,12 @@ function readPatternRows(raw, byBox) {
     if (note.keep) keptTexts.push(planAbove.get(text) ? `${planAbove.get(text)} ${text}` : text);
     friday = note.friday ?? friday;
   }
+  // 載せないプランの行の中の、読んでよいと決めていない文
+  const inHours = linesOf(tokens, 2.5).filter((line) => planHours.texts.includes(line.tokens.map((token) => token.text).join(''))).flatMap((line) => line.tokens);
+  const read = new Set([...onHeader, ...titleLine, ...(hours?.tokens ?? []), ...inHours]);
+  const inPlan = planRowNote({ rows, skipped, tokens, rowOf, left, read, timeLeft, unitLeft, colLeft, colRight, firstStart: bands.firstStart })
+    ?? unreadToken(tokens.filter((token) => !rowOf(token) && !(calendarAbove && centerY(token) <= centerY(title) - 8)), consumed, new Set(left), read);
+  if (inPlan) return { reason: 'notice_unclear', detail: `pattern-plan-note ${inPlan}`.slice(0, 200) };
   if (flags.delete('noteOneDrink')) requirement ??= { order: ONE_DRINK };
   if (flags.delete('noteOptionOrder')) requirement ??= { order: { code: 'unknown', text: 'オプションオーダー制（飲み物の注文が要るか・最低額は公式の表から決まらない）' } };
   // 「1 人あたりの室料」と書いていない表は、部屋の料金かもしれない
@@ -1236,6 +1261,8 @@ export function readCalendarText(text, reference, names = []) {
   let raw = String(text ?? '').normalize('NFKC');
   const start = raw.indexOf('特別料金表カレンダー');
   if (start < 0) return { reason: 'unreadable', detail: 'calendar-missing' };
+  const before = beforeCalendar(raw.slice(0, start));
+  if (before) return { reason: 'notice_unclear', detail: `calendar-note ${before}`.slice(0, 200) };
   // 題と曜日の見出しの間の ※ の文（「※金・土、12/25~1/3は翌5:00まで営業」）は headNote として返し、使う側が確かめる
   const headNote = /^特別料金表カレンダー\s+(※[^※]*?)\s+(?=日\s+月\s+火\s)/.exec(raw.slice(start))?.[1] ?? columnCloseHead(raw.slice(start));
   if (headNote) raw = raw.slice(0, start) + raw.slice(start).replace(headNote, '');
@@ -1247,12 +1274,14 @@ export function readCalendarText(text, reference, names = []) {
   const notes = bodyEnd < 0 ? [] : noteSentences(raw.slice(bodyEnd, pattern < 0 ? undefined : pattern));
   if (words[0] !== '特別料金表カレンダー') return { reason: 'unreadable', detail: 'calendar-head' };
   words = words.slice(1);
-  if (/^[^\s]{1,30}店$/.test(words[0] ?? '') || STORE_HEAD.test(words[0] ?? '')) words = words.slice(1); // 題の後の店名（「広大前店」）
+  if (isStoreName(words[0] ?? '')) words = words.slice(1); // 題の後の店名（「広大前店」）
   const solo = words[0] === '1人カラオケ'; // 1 名様のページの暦（柳井店）。2 名様以上のページの暦と同じことは、使う側が確かめる
   if (solo) words = words.slice(1);
   if (words.slice(0, 7).join() !== WEEK_HEAD.join()) return { reason: 'unreadable', detail: 'calendar-head' };
   let rest = words.slice(7);
   if (rest.slice(-7).join() === WEEK_HEAD.join()) rest = rest.slice(0, -7);
+  const word = calendarWord(rest, names);
+  if (word) return { reason: 'notice_unclear', detail: `calendar-note ${word}`.slice(0, 200) };
   const runs = [];
   let i = 0;
   while (i < rest.length) {
@@ -1307,6 +1336,7 @@ export function readCalendarTokens(raw, reference, names = []) {
   const area = tokens.filter((token) => centerY(token) > head.y + 4 && token.bottom < limit);
   const dateLines = linesOf(area.filter((token) => CAL_DATE.test(token.text)));
   if (!dateLines.length) return { reason: 'unreadable', detail: 'calendar-week' };
+  const read = new Set(dateLines.flatMap((line) => line.tokens)); // 日付・見出しとして読んだ文字
   const weeks = [];
   for (const [n, line] of dateLines.entries()) {
     const next = dateLines[n + 1]?.y ?? Math.max(line.y + 30, ...area.map(centerY));
@@ -1318,21 +1348,29 @@ export function readCalendarTokens(raw, reference, names = []) {
     }
     const filled = cells.map((cell, i) => (cell ? i : -1)).filter((i) => i >= 0);
     // 日付は詰めて並ぶ（最初の週は日曜から、最後の週だけ短くてよい）
-    if (filled[0] !== 0 || filled.some((value, i) => value !== i)) return { reason: 'unreadable', detail: 'calendar-week' };
+    // 最初の週は、1 日（火曜）から始まって土曜まで詰まっていてもよい。曜日の列と日付の曜日が合うことは下で確かめる
+    const late = n === 0 && filled[0] > 0 && filled.every((value, i) => value === 7 - filled.length + i);
+    if (!late && (filled[0] !== 0 || filled.some((value, i) => value !== i))) return { reason: 'unreadable', detail: 'calendar-week' };
     const below = area.filter((token) => !CAL_DATE.test(token.text) && centerY(token) > line.y + 4 && centerY(token) < next - 4);
+    const word = calendarWord(below.map((token) => token.text), names);
+    if (word) return { reason: 'notice_unclear', detail: `calendar-note ${word}`.slice(0, 200) };
     let bad = false;
     for (const token of below) {
+      read.add(token);
       const column = columnOf(token);
       if (column < 0 || !cells[column]) bad = true;
       else cells[column].labels.push(token.text);
     }
-    weeks.push({ cells: cells.filter(Boolean), bad });
+    weeks.push({ cells: cells.filter(Boolean), bad, late });
   }
+  const stray = calendarStray(tokens, { used: read, limit, patternTitle });
+  if (stray) return { reason: 'notice_unclear', detail: `calendar-note ${stray}`.slice(0, 200) };
   const monthDays = weeks.flatMap((week) => week.cells.map((cell) => CAL_DATE.exec(cell.date).slice(1, 3).map(Number)));
   const asOf = asOfDate(tokens.map((token) => token.text).join('')) ?? null;
   const dates = datesOf(monthDays, asOf ?? reference);
-  if (!dates) return { reason: 'unreadable', detail: 'calendar-dates' };
-  if (weeks.slice(0, -1).some((week) => week.cells.length !== 7)) return { reason: 'unreadable', detail: 'calendar-week' };
+  if (!dates) return { reason: 'unreadable', detail: weeks[0].late ? 'calendar-week' : 'calendar-dates' };
+  if (weeks[0].late && (dayNumber(dates[0]) + 4) % 7 !== 7 - weeks[0].cells.length) return { reason: 'unreadable', detail: 'calendar-week' };
+  if (weeks.slice(0, -1).some((week) => week.cells.length !== 7 && !week.late)) return { reason: 'unreadable', detail: 'calendar-week' };
   const days = [];
   let k = 0;
   for (const week of weeks) {
@@ -1382,7 +1420,8 @@ export function calendarNoteTouches(text) {
 export function calendarNoteUnclear(text, bands, blanks = 0) {
   const clean = noticeText(text).replace(/[。.]+$/, '');
   if (calendarNoteTouches(clean)) return true;
-  if (CALENDAR_KNOWN_NOTES.some((pattern) => pattern.test(clean)) || onlySkipped(clean) || longerOnly(clean, bands)) return false;
+  if (CALENDAR_KNOWN_NOTES.some((pattern) => pattern.test(clean)) || longerOnly(clean, bands)) return false;
+  if (onlySkipped(clean)) return !planNote(clean, { readable: () => false, plan: SKIPPED_PLAN });
   const cells = /^(?:通常|[A-Z])+$/.test(clean) ? clean.match(/通常|[A-Z]/g).length : 0;
   if (cells && cells <= blanks) return false;
   return /[\p{L}\p{N}]/u.test(clean);
@@ -3235,7 +3274,7 @@ function withoutSolo(row) {
 }
 
 // 店のお知らせの営業時間が、表の最後の帯の終わり（last。分）より早く終わるもの（「月~木・日曜9時~翌3時まで…営業しております」）。
-// 金額は PDF のまま、お知らせの文を notices に残す。閉店とみなすのは「~」「から」の後の、18 時以降か「翌」の付く時刻だけ
+// ここでは帯を変えず、お知らせの文を notices に残す（食い違う時間を "?" にするのは maneki/open-hours.mjs）。閉店とみなすのは「~」「から」の後の、18 時以降か「翌」の付く時刻だけ
 const earlierHours = (shop, last) => (shop.news ?? []).filter((notice) => /営業/.test(notice?.text ?? '') && newsSentences(notice.text)
   .some((part) => /営業|変更後/.test(part) && [...part.matchAll(/(?:[~〜]|から)(翌朝?)?(\d{1,2})(?::(\d{2})|時(?!間))/g)].some(([, next, hour, minute]) => {
     const end = (next ? 1440 : 0) + Number(hour) * 60 + Number(minute ?? 0);
@@ -3283,9 +3322,20 @@ function withNews(row, shop) {
   return row;
 }
 
+// 店の一覧（chains.json）の、まねきねこの営業時間の欄 { id: 文字 }。1 店も無い・欄に値のある店が半分より少ない（2026-12-24 は 732 店のうち 485 店）ときは、
+// 店のページか一覧の形が変わったとみなして止める
+// （欄を見ずに変換すると、閉店後の金額が出る。止まれば公開は前回の行を残す）
+export function storeHoursOf(doc) {
+  const shops = (Array.isArray(doc?.shops) ? doc.shops : []).filter((shop) => shop?.chain === 'まねきねこ' && typeof shop.id === 'string');
+  if (!shops.length) throw new Error('chains.json: まねきねこの店がありません');
+  const filled = shops.filter((shop) => String(shop.hours ?? '').trim()).length;
+  if (filled * 2 < shops.length) throw new Error(`chains.json: まねきねこの営業時間の欄が ${shops.length} 店のうち ${filled} 店にしかありません`);
+  return Object.fromEntries(shops.map((shop) => [shop.id, shop.hours]));
+}
+
 // 1 店を v3 の行にする。readDate は店を読んだ日（"YYYY-MM-DD"。readDateOf）、省略すれば店の checked_at、無ければ today（変換する日）。
 // looks は looksAsRead の結果。seasonal が false なら、季節の時期に差し替わった表を短い期間にする前の行（表の読み取りの試験用）
-export function convertShop(id, record, { today, readDate = readDateOf(record, { today }), looks, cautions = loadCautions(), seasonal = true }) {
+export function convertShop(id, record, { today, readDate = readDateOf(record, { today }), looks, cautions = loadCautions(), seasonal = true, storeHours = null }) {
   const day = dayNumber(readDate);
   const blocked = recordRow(id, record, looks);
   if (blocked) return blocked;
@@ -3297,7 +3347,9 @@ export function convertShop(id, record, { today, readDate = readDateOf(record, {
   if (limited) return unknown(id, 'period_undatable', limited);
   const read = withNews(found, shop);
   const row = seasonal ? boundSeasonal(read, shop, readDate, cautions) : read;
-  return row.undatable ? unknown(id, 'period_undatable', row.undatable) : row;
+  if (row.undatable) return unknown(id, 'period_undatable', row.undatable);
+  const open = narrowHours(row, shop, storeHours); // 公式の別の記録で営業していない時間は "?"
+  return open.undatable ? unknown(id, 'notice_unclear', open.undatable) : open;
 }
 
 // 今までの読み方で読めなかったカレンダーの店を、形を直した写し（maneki/layouts.mjs）で読む。金額が出なければ null（今までの理由のまま）
@@ -3337,7 +3389,8 @@ function rowOfShop(id, shop, day, looks, cautions) {
   return rowFromV2(id, shop, converted, day, cautions);
 }
 
-export function convertManekiV3(source, { today, precedence, cautions = loadCautions() } = {}) {
+// storeHours: 店の id → 店のページの営業時間の欄の文字（店の一覧 chains.json の hours）。無い店・空の欄は、狭い営業時間の記録が無いものとする
+export function convertManekiV3(source, { today, precedence, cautions = loadCautions(), storeHours = {} } = {}) {
   if (!isDate(today)) throw new TypeError('today は YYYY-MM-DD です');
   const shops = source?.shops ?? {};
   const updatedAt = source?.updated_at ?? null;
@@ -3346,7 +3399,7 @@ export function convertManekiV3(source, { today, precedence, cautions = loadCaut
   for (const [id, shop] of Object.entries(shops)) {
     let row;
     try {
-      row = convertShop(id, shop, { today, readDate: readDateOf(shop, { updatedAt, today }), looks, cautions });
+      row = convertShop(id, shop, { today, readDate: readDateOf(shop, { updatedAt, today }), looks, cautions, storeHours: storeHours[id] });
     } catch (error) {
       row = unknown(id, 'conversion_error', `exception ${error?.message ?? error}`);
     }
@@ -3399,7 +3452,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const today = argValue(args, '--today') ?? process.env.CONVERT_TODAY ?? jstDate(Math.floor(Date.now() / 1000));
   const out = argValue(args, '--out') ?? join(ROOT, 'build', 'v3', `${NAME}.jsonl`);
   const source = JSON.parse(readFileSync(join(ROOT, 'source', 'maneki_prices.json'), 'utf8'));
-  const rows = convertManekiV3(source, { today });
+  const storeHours = storeHoursOf(JSON.parse(readFileSync(join(ROOT, 'chains.json'), 'utf8')));
+  const rows = convertManekiV3(source, { today, storeHours });
   const { count } = writeLines(out, NAME, rows);
   const tally = {};
   for (const row of rows) {

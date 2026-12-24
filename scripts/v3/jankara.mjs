@@ -17,6 +17,7 @@ import {
   labelToDays, minutesToClock, parseClock, parseLastEntry, parseWindow, rowsFromV2, unknownOrder, validateRow, weekdayOf, writeLines,
 } from './lib.mjs';
 import { loadPolicies, nationalHolidays } from './common.mjs';
+import { loadSeen } from './megabig.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -305,11 +306,24 @@ function uniqueTables(list, reason) {
   return out;
 }
 
+// 1 名様に通常の表の金額を写してよいか（SPEC 5.8・6.4 の規則 solo: overlay）。規則が無い・ほかの値・店を読んだ日が根拠の期限（expires）を
+// 過ぎている記録は写さず "?" にする（古い根拠で確定を名乗らない。common.mjs は同じ期限の翌日から規則を unknown にする）。
+// 期限は変換した日ではなく、店を最後に確かめた日（読んだ日と source/seen.json の新しいほう）と比べる: 出力が変換した日に依らない決まりを保つ。
+// 中身が前と同じ店は元データの checked_at が前のまま戻るので（select_changes.py）、読んだ日だけでは期限の後もずっと写し続ける
+const SOLO_UNPROVEN = Symbol('solo-unproven');
+let soloRuleCache;
+export function jankaraSoloRule() {
+  soloRuleCache ??= loadPolicies().chains.jankara?.rules.solo ?? 'unknown';
+  return soloRuleCache;
+}
+export const soloCopyProven = (rule, confirmed) => rule?.v === 'overlay' && isDate(rule.expires) && confirmed <= rule.expires;
+
 // 1 名様の表: 1 名様の欄に載る時間帯（欄の名前が同じ表）だけを差し替え、ほかは通常の表を写す（SPEC 5.8、チェーンの規則 solo: overlay）。
 // 欄の名前が違っても、1 名様の欄に同じ名前・同じ時間（hours）のプランがあれば、それは 1 名様の欄に載るプランなので、通常の欄の
 // そのプランは写さない（スーパージャンカラあべの 253 番: 通常は「朝フリータイム」の欄、1 名様は「朝」の欄の中に朝フリータイム 5時～10時。
 // 写すと同じプランが 2 つ重なり、店ごと不明になっていた）。名前か時間が違えば今までどおり写す（重なれば buildTable が不明にする）
-function overlay(regular, solo) {
+// proven が false（規則の根拠の期限が切れた。soloCopyProven）なら、写したプランに印（SOLO_UNPROVEN）を付け、全セルを "?" にする（buildPlan）
+function overlay(regular, solo, proven) {
   const byBand = new Map(solo.map((table) => [table.band, table]));
   const soloPlans = new Set(solo.flatMap((table) => table.plans.map((plan) => canonicalJson([plan.name, plan.hours]))));
   const out = [];
@@ -319,7 +333,8 @@ function overlay(regular, solo) {
       continue;
     }
     const plans = table.plans.filter((plan) => !soloPlans.has(canonicalJson([plan.name, plan.hours])));
-    if (plans.length === table.plans.length) out.push(table);
+    if (!proven && plans.length) out.push({ ...table, plans, [SOLO_UNPROVEN]: true });
+    else if (plans.length === table.plans.length) out.push(table);
     else if (plans.length) out.push({ ...table, plans });
   }
   const known = new Set(regular.map((table) => table.band));
@@ -410,6 +425,7 @@ function variantWindow(v2table, v2plan) {
 function buildPlan(v2table, v2plan, customers, { variants = null, part = null } = {}) {
   const band = v2table.band;
   let unknown = v2plan.unread_days ? '曜日の欄が空の行があり読めない' : null; // 全セルを "?" にする理由
+  if (v2table[SOLO_UNPROVEN]) unknown ??= '1 名様の欄に無い時間帯（通常の表と同じかを確かめ直していない）';
   const unit = /^(\d+)分$/.exec(compact(v2plan.name));
   let kind;
   let name;
@@ -856,7 +872,8 @@ function collectVariants(shop) {
   return out;
 }
 
-function pricedRow(shop, readDate) {
+function pricedRow(shop, readDate, soloRule, seenDate) {
+  const proven = soloCopyProven(soloRule, seenDate && seenDate > readDate ? seenDate : readDate);
   // 曜日の欄が空の行を読まなかったプラン（取得の unread_days）と、窓が曜日で変わるプラン（variantWindow）は、店ごと不明にせず、
   // そのプランの全セルを "?" にする（buildPlan）。残りの行だけで表を作ると、読めなかった曜日にほかの行の金額・通常の金額を
   // 確定で出すので、行は読まずに全部 "?"。入店がそのプランの窓・最終受付に入る見積りでは、エンジンが不明の選択肢を出し、「最安」の印を
@@ -880,7 +897,7 @@ function pricedRow(shop, readDate) {
     if (staleNoticeTable(shop, { from: null, to: null }, readDate, changedDateOf(shop))) throw new Problem('period_no_table', `tab-after-notice ${readDate}`);
     const solo = uniqueTables(shop.solo, 'period_undatable');
     parts = { regular: take(regular, 'regular') };
-    if (solo.length) parts.solo = take(overlay(regular, solo), 'solo');
+    if (solo.length) parts.solo = take(overlay(regular, solo, proven), 'solo');
   } else {
     const un = shop.unperiod_tables ?? { regular: [], solo: [] };
     const regs = tabs.map((tab) => (tab.regular?.length ? uniqueTables([...tab.regular, ...(un.regular ?? [])], 'unreadable') : null));
@@ -913,17 +930,18 @@ function pricedRow(shop, readDate) {
     parts = { regular: tabs.map((_, i) => (i === at ? built.push(regTables[i]) - 1 : '?')) };
     // 1 名様の静的な表も、取得した時点の期間のもの（どのタブの入れ物にあっても）。入れ物ごとに違う・読めない入れ物がある
     // （solo_unread）なら、その期間の 1 名様は "?"。1 名様の欄がどこにも無い店（262・277）は、取得した日の期間の 1 名様料金が
-    // 無い（欄が空）ので通常の表と同じ（AUD-01）。タブの外の 1 名様の表は全期間に使う
+    // 無い（欄が空）ので通常の表と同じ（AUD-01。同じと言う根拠は規則 solo なので、期限が切れたら "?"）。タブの外の 1 名様の表は全期間に使う
     const soloFilled = tabSolo.filter(Boolean);
     let soloLive = null;
     if (hasSoloTab) {
       const readable = !tabs.some((tab) => tab.solo_unread === true) && soloFilled.length
         && soloFilled.every((v2tables) => sameJson(v2tables, soloFilled[0]));
       soloLive = readable ? soloFilled[0] : null;
-    } else soloLive = unSolo.length ? unSolo : 'regular';
+    } else if (unSolo.length) soloLive = unSolo;
+    else soloLive = proven ? 'regular' : null;
     parts.solo = tabs.map((_, i) => {
       if (i !== at || soloLive === null) return '?';
-      return soloLive === 'regular' ? take(regs[i], 'solo') : take(overlay(regs[i], soloLive), 'solo');
+      return soloLive === 'regular' ? take(regs[i], 'solo') : take(overlay(regs[i], soloLive, proven), 'solo');
     });
     // 取得した日のタブの全部の日が料金の告知の日なら、その表は告知の期間の表。期間のものと確かめられないときは、始まりの無いタブで
     // 告知より前の日（通常の日）に置くこともしない（どの日にも置けないので period_no_table。tab-all-notice）
@@ -993,12 +1011,13 @@ function changedDateOf(shop) {
 // 1 店 → 1 行。表せない店は status unknown（理由のコード付き）。lib の検査（validateRow）に通らなければ conversion_error。
 // 想定外の例外（元データの形の崩れなど）は、その店だけ conversion_error にする（1 店のせいで必須の jankara 全体を落とさない。CONVA-07）
 // today は変換する日。店を読んだ日が分からない（checked_at も updatedAt も無い）ときだけ使う
-export function convertShop(shop, { today, updatedAt = null }) {
+// soloRule は 1 名様の規則（policies.json の chains.jankara.rules.solo。試験で差し替える）。seenAt は最後に確かめた日時（source/seen.json。epoch 秒）
+export function convertShop(shop, { today, updatedAt = null, soloRule = jankaraSoloRule(), seenAt = 0 }) {
   if (!isDate(today)) throw new RangeError(`today は YYYY-MM-DD です: ${today}`);
   if (shop.closed) return unknownRow(shop, 'closed');
   let row;
   try {
-    row = pricedRow(shop, readDateOf(shop, { updatedAt, today }));
+    row = pricedRow(shop, readDateOf(shop, { updatedAt, today }), soloRule, Number.isInteger(seenAt) && seenAt > 0 ? jstDate(seenAt) : null);
   } catch (error) {
     if (error instanceof Problem) return unknownRow(shop, error.reason, error.detail);
     return unknownRow(shop, 'conversion_error', `${error?.name ?? 'Error'}: ${error?.message ?? error}`);
@@ -1010,7 +1029,8 @@ export function convertShop(shop, { today, updatedAt = null }) {
 }
 
 // 元データ（prices.json を読んだもの）→ 行の配列と、数え上げ。位置情報の無い店は行にできないので skipped に入れる
-export function convertJankara(source, { today }) {
+// seen: 店ごとの最後に確かめた日時（loadSeen）
+export function convertJankara(source, { today, seen = {}, ...options }) {
   const rows = [];
   const skipped = [];
   for (const shop of source.shops) {
@@ -1018,7 +1038,7 @@ export function convertJankara(source, { today }) {
       skipped.push(shop.id);
       continue;
     }
-    rows.push(convertShop(shop, { today, updatedAt: source.updated_at ?? null }));
+    rows.push(convertShop(shop, { ...options, today, updatedAt: source.updated_at ?? null, seenAt: seen[shop.id] }));
   }
   const counts = {};
   for (const row of rows) {
@@ -1041,7 +1061,7 @@ function main(argv) {
     options[key] = key === 'today' ? argv[i + 1] : resolve(argv[i + 1]);
   }
   const source = JSON.parse(readFileSync(options.source, 'utf8'));
-  const { rows, skipped, counts } = convertJankara(source, options);
+  const { rows, skipped, counts } = convertJankara(source, { today: options.today, seen: loadSeen('source/prices.json') });
   const written = writeLines(options.out, 'jankara', rows);
   console.log(`jankara: ${written.count} 行を書きました（today ${options.today}）→ ${options.out}`);
   console.log(JSON.stringify(counts));

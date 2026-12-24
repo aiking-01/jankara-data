@@ -156,8 +156,10 @@ test('行の境を僅かに越えた時刻は元の行に戻す。離れた時�
   refused(moved, /pattern-time 昼/);
 });
 
-test('昼と夜の帯が重なり、公式に優先の文が無い表は読まない', () => {
-  refused(tableOf('hamura-ekimae'), /pattern-band-overlap/);
+test('昼と夜の帯が重なり、公式に優先の文が無い表は、重なる時間の金額を出さない', () => {
+  // どちらの料金か決まらない 18:00〜20:00 だけが "?"。昼だけの時間・夜だけの時間は、公式の表のとおり（2026-12-24）
+  const read = readPatternTable(tableOf('hamura-ekimae'));
+  assert.deepEqual(bandsOf(read, 'A'), ['12:00-18:00 全=350', '18:00-20:00 全=?', '20:00-29:00 全=550']);
   // パターンごとの終わりで重なる形も読まない（夜の終わりが翌日の昼の始まりを越える）
   refused(edit('annaka', '(BCE翌3:00)', '(BCE翌11:30)'), /pattern-band-overlap/);
 });

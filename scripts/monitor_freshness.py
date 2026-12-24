@@ -23,11 +23,13 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
+import price_ledger  # scripts/ にある（今日 30 分の金額がある店の数）
 import seen  # scripts/ にある（隔離の状態を validate_data.py と同じ数え方で出す）
 import site_stop  # scripts/ にある（公式サイトに止められて待っているチェーン）
+import today_prices  # scripts/ にある（今日 30 分の金額がある店の数）
 
 REQUIRED = ("chains", "jankara")
 # 料金のファイルは、配れる店がなくなると publish.py が manifest に載せない（期間限定の料金や、長く確かめられない店を外した結果）。
@@ -514,6 +516,30 @@ def report_quarantine(source: Path, now: int) -> None:
                 output.write(f"{name}={values[name]}\n")
 
 
+def report_today(dist: Path, now: int) -> None:
+    """v3 で「今日 30 分の金額がある店」の数をチェーンごとに出す（ログと、あれば GITHUB_STEP_SUMMARY）。失敗にはしない。
+
+    「数字あり」の店の数は、期間の終わりに今日の金額が一斉に消えても変わらない。毎回の数をログに残し、元データが新しいのに
+    0 になったチェーンだけを ::warning:: にする（today_prices.alert）"""
+    folder = dist / "v3"
+    if not (folder / "manifest.json").exists():
+        return
+    try:
+        doc = price_ledger.ledger(folder, date.fromisoformat(seen.jst_day(now)))
+        table = price_ledger.today_table(doc)
+        alerts = [today_prices.alert(chain, item["today"]) for chain, item in doc["chains"].items()]
+    except (Exception, SystemExit) as error:  # 数えるだけの段。壊れた本体は inspect_v3 が異常にするので、ここでは止めない
+        print(f"::warning::今日の金額がある店を数えられません: {type(error).__name__}: {error}", flush=True)
+        return
+    print(table, end="", flush=True)
+    for text in filter(None, alerts):
+        print(f"::warning::v3 の知らせ（失敗にはしません）: {text}", flush=True)
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if target:
+        with open(target, "a", encoding="utf-8") as output:
+            output.write(table + "\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
@@ -530,6 +556,7 @@ def main() -> int:
     v3_issues = inspect_v3(args.dist, now, notices=notices, source=source)
     source_issues = inspect_sources(source, args.dist, now)
     report_quarantine(source, now)
+    report_today(args.dist, now)
     # v3 の知らせは失敗にしない（POLICY-02）。v2 の異常と v3 の異常は分けて数える（どちらの異常かを見分ける）
     for notice in notices:
         print(f"::warning::v3 の知らせ（失敗にはしません）: {notice}", flush=True)

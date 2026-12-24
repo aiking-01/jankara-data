@@ -22,13 +22,13 @@ const ASK = '2026年12月4日～2027年1月3日まで年末年始料金となり
 test('見本の店の分類', () => {
   const expected = {
     'be-0321': 'contact_only', 'be-0451': 'contact_only', 'be-0786': 'contact_only', 'be-1398': 'contact_only', 'be-1411': 'contact_only',
-    'be-1172': 'contact_only', 'be-0680': 'contact_only', 'be-1475': 'contact_only', 'be-1222': 'closed',
+    'be-0680': 'contact_only', 'be-1475': 'contact_only', 'be-1222': 'closed',
     // 問い合わせと書いていない・日付を決められない店は、理由を変えない
     'be-0823': 'period_no_table', 'be-1085': 'period_no_table', 'be-0719': 'period_undatable', 'be-1129': 'period_undatable',
     // 案内先・割引の数字がある店
     'be-0646': 'period_no_table', 'be-0489': 'period_no_table', 'be-1316': 'period_no_table', 'be-1311': 'period_no_table',
     // 表が通常の料金と明記された店（期間の外だけ通常の表・問い合わせ。bigecho/rest.mjs、tests/v3_bigecho_x.test.mjs）
-    'be-0470': 'priced', 'be-0768': 'contact_only', 'be-0577': 'unreadable',
+    'be-0470': 'priced', 'be-0768': 'priced', 'be-1172': 'priced', 'be-0577': 'unreadable',
   };
   for (const [id, reason] of Object.entries(expected)) assert.equal(reasonOf(read(id)), reason, id);
   const marks = Object.keys(shops).filter((id) => marked(read(id)));
@@ -106,7 +106,17 @@ test('折り返した文はつないで読む。決まった語だけの文か�
 });
 
 test('表が残る店: 通常期と明記した表だけ。明記の無い表が 1 つでもある・加算の無い日が先に残る・告知と注記の期間が違えば使わない', () => {
-  assert.equal(reasonOf(read('be-1172')), 'contact_only');
+  // 期間 12/1〜1/11 は全部 "?"、金額は「通常期の料金」と明記した表をその外の日だけ
+  const onlyOutside = (row, why) => {
+    assert.equal(reasonOf(row), 'priced', why);
+    for (let day = '2026-11-20'; day <= '2027-02-28'; day = L.addDays(day, 1)) {
+      for (const part of ['regular', 'solo']) {
+        const { table } = V.tableFor(row.schedule[part], day);
+        assert.equal(Number.isInteger(table), part === 'regular' ? day < '2026-12-01' || day > '2027-01-11' : Number.isInteger(table) && (day < '2026-12-01' || day > '2027-01-11'), `${why} ${part} ${day}`);
+      }
+    }
+  };
+  onlyOutside(read('be-1172'), '元のまま');
   const without = shopOf('be-1172');
   without.sections[0].note = without.sections[0].note.replace(/◆?上記に記載の料金は、通常期の料金です。/, '');
   assert.equal(reasonOf(convert(without)), 'period_no_table');
@@ -114,14 +124,14 @@ test('表が残る店: 通常期と明記した表だけ。明記の無い表が
     const shop = shopOf('be-1172');
     assert.ok(shop.notice.includes(from), from);
     shop.notice = shop.notice.replace(from, to);
-    return reasonOf(convert(shop));
+    return convert(shop);
   };
-  assert.equal(change('・12/18(金)～1/11(月)\n【特別料金（週末料金＋加算）】', '・12/18(金)～1/11(月)\n【週末料金】'), 'period_no_table', '表の数字で決まる日');
-  assert.equal(change('・12/18(金)～1/11(月)', '・12/19(土)～1/11(月)'), 'period_no_table', '抜けた日');
-  assert.equal(change('【特別料金（週末料金＋加算）】', '【特別料金（週末料金＋100円）】'), 'period_no_table', '額のある加算');
-  assert.equal(change('店舗までお問い合わせください。', '別紙をご覧ください。'), 'period_no_table');
-  // 加算の無い日がまだ先にある時に取ったなら使わない（12/1〜12/17 の平日は週末料金）
-  assert.equal(reasonOf(read('be-1172', { checked_at: noonOf('2026-12-10') })), 'period_no_table');
+  onlyOutside(change('・12/18(金)～1/11(月)\n【特別料金（週末料金＋加算）】', '・12/18(金)～1/11(月)\n【週末料金】'), '表の数字で決まる日');
+  onlyOutside(change('・12/18(金)～1/11(月)', '・12/19(土)～1/11(月)'), '抜けた日');
+  assert.equal(reasonOf(change('【特別料金（週末料金＋加算）】', '【特別料金（週末料金＋100円）】')), 'period_no_table', '額のある加算');
+  assert.equal(reasonOf(change('店舗までお問い合わせください。', '別紙をご覧ください。')), 'period_no_table');
+  // 期間のどの日に取っても同じ（12/1〜12/17 の平日の週末料金も、期間の中なので出さない）
+  onlyOutside(read('be-1172', { checked_at: noonOf('2026-12-10') }), '12/10 に取った');
 });
 
 test('表が残る店: 期間の始まりより前から変わっていない表だけ。後で変わった・いつ変わったか分からない表は使わない', () => {

@@ -1,0 +1,894 @@
+{
+ "note": "公式の料金 JSON の実データから、開店・閉店の試験（v3_cotedazur_oh.test.mjs）に使う店の項目だけを写したもの（2026-12-24 の元データ。空の欄は省いた）",
+ "shops": {
+  "cd-10342": {
+   "shop_code": 10342,
+   "shop_name": "金沢片町店",
+   "checked_at": 1798071472,
+   "price_plan": [
+    {
+     "label_name": "12月11日～12日、18日～25日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2026-12-26 07:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "ソフトクリーム付ドリンクバー無料"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 310,
+       "normal_30": 370,
+       "ordinary_30": 470,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 1750,
+       "freetime1_student": 1550,
+       "freetime1_ordinary": 2250,
+       "ftfd_premium": "4800",
+       "ftfd_casual": "4300",
+       "ftfd_soft": "3800",
+       "ftfd_light": "3800",
+       "asakara_text": "受付：7:00～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 800,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+       "student_only_freetime1_text": "中学生・高校生限定 890円\n (ドリンクバー込み)",
+       "student_only_freetime2_text": "大学生・専門学生限定 1000円\n (ドリンクバー込み)",
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n・学生以外の方がご一緒の場合は対象外となります。\n・会員証および学生証は必ずご提示ください。 \n・割引券はご利用いただけません。（株主優待・法人割引は除く）"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 590
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 400,
+       "normal_30": 530,
+       "ordinary_30": 630,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 2570,
+       "freetime1_student": 2020,
+       "freetime1_ordinary": 3070,
+       "ftfd_premium": 5300,
+       "ftfd_casual": 4800,
+       "ftfd_soft": 4300,
+       "ftfd_light": 4300,
+       "student_only_freetime1_text": "受付：18:00～CLOSE\nドリンクバー込み",
+       "student_only_freetime1_tax": 1500,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）\n・18歳未満（高校生を含む）の方の深夜のご利用はできません。"
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 390,
+       "normal_30": 450,
+       "ordinary_30": 550,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2480,
+       "freetime1_student": 2140,
+       "freetime1_ordinary": 3040,
+       "ftfd_premium": 5200,
+       "ftfd_casual": 4700,
+       "ftfd_soft": 4200,
+       "ftfd_light": 4200,
+       "asakara_text": "受付：7:00～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1200,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 480,
+       "normal_30": 610,
+       "ordinary_30": 710,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 2970,
+       "freetime1_student": 2420,
+       "freetime1_ordinary": 3470,
+       "ftfd_premium": 5700,
+       "ftfd_casual": 5200,
+       "ftfd_soft": 4700,
+       "ftfd_light": 4700
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    },
+    {
+     "label_name": "12月26日～31日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2027-01-01 07:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "ソフトクリーム付ドリンクバー無料"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 330,
+       "normal_30": 390,
+       "ordinary_30": 490,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 1850,
+       "freetime1_student": 1650,
+       "freetime1_ordinary": 2350,
+       "ftfd_premium": "4800",
+       "ftfd_casual": "4300",
+       "ftfd_soft": "3800",
+       "ftfd_light": "3800",
+       "asakara_text": "受付：7:00～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 800,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 590
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 420,
+       "normal_30": 550,
+       "ordinary_30": 650,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 2670,
+       "freetime1_student": 2120,
+       "freetime1_ordinary": 3170,
+       "ftfd_premium": 5300,
+       "ftfd_casual": 4800,
+       "ftfd_soft": 4300,
+       "ftfd_light": 4300
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 460,
+       "normal_30": 580,
+       "ordinary_30": 780,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2700,
+       "freetime1_student": 2300,
+       "freetime1_ordinary": 3700,
+       "ftfd_premium": 5200,
+       "ftfd_casual": 4700,
+       "ftfd_soft": 4200,
+       "ftfd_light": 4200,
+       "asakara_text": "受付：7:00～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1200,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 600,
+       "normal_30": 860,
+       "ordinary_30": 1060,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 4140,
+       "freetime1_student": 3040,
+       "freetime1_ordinary": 5140,
+       "ftfd_premium": 5700,
+       "ftfd_casual": 5200,
+       "ftfd_soft": 4700,
+       "ftfd_light": 4700
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    }
+   ]
+  },
+  "cd-10355": {
+   "shop_code": 10355,
+   "shop_name": "春江店",
+   "checked_at": 1797904605,
+   "price_plan": [
+    {
+     "label_name": "12月11日、14日～17日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2026-12-18 05:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "ソフトクリーム付ドリンクバー無料"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 370,
+       "normal_30": 390,
+       "ordinary_30": 490,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 1910,
+       "freetime1_student": 1710,
+       "freetime1_ordinary": 2410,
+       "ftfd_premium": "4500",
+       "ftfd_casual": "4000",
+       "ftfd_soft": "3500",
+       "ftfd_light": "3500",
+       "asakara_text": "受付：OPEN～10:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1000,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+       "student_only_freetime1_text": "OPEN～20:00（受付18:00まで）\nドリンクバー込",
+       "student_only_freetime1_tax": 1200,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n・学生以外の方がご一緒の場合は対象外となります。\n・会員証および学生証は必ずご提示ください。 \n・割引券はご利用いただけません。（株主優待・法人割引は除く）"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 590
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 410,
+       "normal_30": 450,
+       "ordinary_30": 550,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 2170,
+       "freetime1_student": 1950,
+       "freetime1_ordinary": 2670,
+       "ftfd_premium": 5000,
+       "ftfd_casual": 4500,
+       "ftfd_soft": 4000,
+       "ftfd_light": 4000,
+       "student_only_freetime1_text": "受付：18:00～CLOSE\nドリンクバー込み",
+       "student_only_freetime1_tax": 1800,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）\n・18歳未満（高校生を含む）の方の深夜のご利用はできません。"
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 450,
+       "normal_30": 470,
+       "ordinary_30": 570,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2350,
+       "freetime1_student": 2250,
+       "freetime1_ordinary": 2850,
+       "ftfd_premium": 4900,
+       "ftfd_casual": 4400,
+       "ftfd_soft": 3900,
+       "ftfd_light": 3900,
+       "asakara_text": "受付：OPEN～10:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1400,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 490,
+       "normal_30": 530,
+       "ordinary_30": 630,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 2570,
+       "freetime1_student": 2350,
+       "freetime1_ordinary": 3070,
+       "ftfd_premium": 5400,
+       "ftfd_casual": 4900,
+       "ftfd_soft": 4400,
+       "ftfd_light": 4400
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    },
+    {
+     "label_name": "1月4日～7日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2027-01-08 02:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "ソフトクリーム付ドリンクバー無料"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 330,
+       "normal_30": 350,
+       "ordinary_30": 450,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 1710,
+       "freetime1_student": 1510,
+       "freetime1_ordinary": 2210,
+       "ftfd_premium": "4000",
+       "ftfd_casual": "3500",
+       "ftfd_soft": "3000",
+       "ftfd_light": "3000",
+       "asakara_text": "受付：OPEN～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1000,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+       "student_only_freetime1_text": "OPEN～20:00（受付18:00まで）\nドリンクバー込",
+       "student_only_freetime1_tax": 900,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n・学生以外の方がご一緒の場合は対象外となります。\n・会員証および学生証は必ずご提示ください。 \n・割引券はご利用いただけません。（株主優待・法人割引は除く）"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 590
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 350,
+       "normal_30": 390,
+       "ordinary_30": 490,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 1870,
+       "freetime1_student": 1650,
+       "freetime1_ordinary": 2370,
+       "ftfd_premium": 4500,
+       "ftfd_casual": 4000,
+       "ftfd_soft": 3500,
+       "ftfd_light": 3500,
+       "student_only_freetime1_text": "受付：18:00～CLOSE\nドリンクバー込み",
+       "student_only_freetime1_tax": 1500,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）\n・18歳未満（高校生を含む）の方の深夜のご利用はできません。"
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 410,
+       "normal_30": 430,
+       "ordinary_30": 530,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2150,
+       "freetime1_student": 2050,
+       "freetime1_ordinary": 2650,
+       "ftfd_premium": 4400,
+       "ftfd_casual": 3900,
+       "ftfd_soft": 3400,
+       "ftfd_light": 3400,
+       "asakara_text": "受付：OPEN～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1400,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 430,
+       "normal_30": 470,
+       "ordinary_30": 570,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 2270,
+       "freetime1_student": 2050,
+       "freetime1_ordinary": 2770,
+       "ftfd_premium": 4900,
+       "ftfd_casual": 4400,
+       "ftfd_soft": 3900,
+       "ftfd_light": 3900
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    },
+    {
+     "label_name": "1月8日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2027-01-09 05:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "ソフトクリーム付ドリンクバー無料"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 330,
+       "normal_30": 350,
+       "ordinary_30": 450,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 1710,
+       "freetime1_student": 1510,
+       "freetime1_ordinary": 2210,
+       "ftfd_premium": "4000",
+       "ftfd_casual": "3500",
+       "ftfd_soft": "3000",
+       "ftfd_light": "3000",
+       "asakara_text": "受付：OPEN～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1000,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+       "student_only_freetime1_text": "OPEN～20:00（受付18:00まで）\nドリンクバー込",
+       "student_only_freetime1_tax": 900,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n・学生以外の方がご一緒の場合は対象外となります。\n・会員証および学生証は必ずご提示ください。 \n・割引券はご利用いただけません。（株主優待・法人割引は除く）"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 590
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 350,
+       "normal_30": 390,
+       "ordinary_30": 490,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 1870,
+       "freetime1_student": 1650,
+       "freetime1_ordinary": 2370,
+       "ftfd_premium": 4500,
+       "ftfd_casual": 4000,
+       "ftfd_soft": 3500,
+       "ftfd_light": 3500,
+       "student_only_freetime1_text": "受付：18:00～CLOSE\nドリンクバー込み",
+       "student_only_freetime1_tax": 1800,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）\n・18歳未満（高校生を含む）の方の深夜のご利用はできません。"
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金295円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 410,
+       "normal_30": 430,
+       "ordinary_30": 530,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2150,
+       "freetime1_student": 2050,
+       "freetime1_ordinary": 2650,
+       "ftfd_premium": 4400,
+       "ftfd_casual": 3900,
+       "ftfd_soft": 3400,
+       "ftfd_light": 3400,
+       "asakara_text": "受付：OPEN～11:00\nカラオケ3時間＋ドリンクバー付き",
+       "asakara_tax": 1400,
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 430,
+       "normal_30": 470,
+       "ordinary_30": 570,
+       "freetime1_title": "フリータイム\n18:00～CLOSE",
+       "freetime1_normal": 2270,
+       "freetime1_student": 2050,
+       "freetime1_ordinary": 2770,
+       "ftfd_premium": 4900,
+       "ftfd_casual": 4400,
+       "ftfd_soft": 3900,
+       "ftfd_light": 3900
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    }
+   ]
+  },
+  "cd-10505": {
+   "shop_code": 10505,
+   "shop_name": "BiVi仙台駅東口店",
+   "checked_at": 1797904685,
+   "price_plan": [
+    {
+     "label_name": "12月18日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2026-12-19 07:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": "600"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 320,
+       "normal_30": 410,
+       "ordinary_30": 490,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2240,
+       "freetime1_student": 1740,
+       "freetime1_ordinary": 3250,
+       "ftfd_premium": "4800",
+       "ftfd_casual": "4300",
+       "ftfd_soft": "3800",
+       "ftfd_light": "3800",
+       "asakara_text": "受付：AM9:00～11:29\n 30分130円+1ドリンクオーダー制\n (ソフトクリーム付ドリンクバー+600円)",
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金300円のみ頂戴いたします。",
+       "student_only_freetime1_text": "OPEN～20:00（受付18:00まで）\nドリンクバー込",
+       "student_only_freetime1_tax": 800,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 600
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 350,
+       "normal_30": 480,
+       "ordinary_30": 660,
+       "freetime1_title": "フリータイム\n18:00～翌6:00",
+       "freetime1_normal": 3140,
+       "freetime1_student": 2230,
+       "freetime1_ordinary": 4400,
+       "freetime2_title": "深夜フリータイム\n23:00～翌7:00",
+       "freetime2_normal": 2770,
+       "freetime2_student": "ー",
+       "freetime2_ordinary": 3200,
+       "ftfd_premium": 5300,
+       "ftfd_casual": 4800,
+       "ftfd_soft": 4300,
+       "ftfd_light": 4300,
+       "student_only_freetime1_text": "受付：18:00～翌6:00\nドリンクバー込み",
+       "student_only_freetime1_tax": 1300,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）\n・18歳未満（高校生を含む）の方の深夜のご利用はできません。"
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金300円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 390,
+       "normal_30": 490,
+       "ordinary_30": 590,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 3250,
+       "freetime1_student": 2550,
+       "freetime1_ordinary": 3950,
+       "ftfd_premium": 5200,
+       "ftfd_casual": 4700,
+       "ftfd_soft": 4200,
+       "ftfd_light": 4200,
+       "asakara_text": "受付：AM9:00～11:29\n 30分130円+1ドリンクオーダー制\n (ソフトクリーム付ドリンクバー+600円)",
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 610,
+       "normal_30": 660,
+       "ordinary_30": 760,
+       "freetime1_title": "フリータイム\n 18:00～翌6:00",
+       "freetime1_normal": 4400,
+       "freetime1_student": 4050,
+       "freetime1_ordinary": 5100,
+       "freetime2_title": "深夜フリータイム\n23:00～翌7:00",
+       "freetime2_normal": 3900,
+       "freetime2_student": 3550,
+       "freetime2_ordinary": 4600,
+       "ftfd_premium": 5700,
+       "ftfd_casual": 5200,
+       "ftfd_soft": 4700,
+       "ftfd_light": 4700
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    },
+    {
+     "label_name": "1月9日、11日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2027-01-12 05:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": "600"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 230,
+       "normal_30": 320,
+       "ordinary_30": 400,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 1790,
+       "freetime1_student": 1290,
+       "freetime1_ordinary": 2800,
+       "ftfd_premium": "4300",
+       "ftfd_casual": "3800",
+       "ftfd_soft": "3300",
+       "ftfd_light": "3300",
+       "asakara_text": "受付：AM9:00～11:29\n 30分130円+1ドリンクオーダー制\n (ソフトクリーム付ドリンクバー+600円)",
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金300円のみ頂戴いたします。"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 600
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 240,
+       "normal_30": 370,
+       "ordinary_30": 550,
+       "freetime1_title": "フリータイム\n18:00～翌6:00",
+       "freetime1_normal": 2590,
+       "freetime1_student": 1680,
+       "freetime1_ordinary": 3850,
+       "freetime2_title": "深夜フリータイム\n23:00～翌7:00",
+       "freetime2_normal": 2220,
+       "freetime2_student": "ー",
+       "freetime2_ordinary": 2650,
+       "ftfd_premium": 4800,
+       "ftfd_casual": 4300,
+       "ftfd_soft": 3800,
+       "ftfd_light": 3800,
+       "student_only_freetime1_text": "受付：18:00～翌6:00\nドリンクバー込み",
+       "student_only_freetime1_tax": 1300,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）\n・18歳未満（高校生を含む）の方の深夜のご利用はできません。"
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金300円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 300,
+       "normal_30": 400,
+       "ordinary_30": 500,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2800,
+       "freetime1_student": 2100,
+       "freetime1_ordinary": 3500,
+       "ftfd_premium": 4700,
+       "ftfd_casual": 4200,
+       "ftfd_soft": 3700,
+       "ftfd_light": 3700,
+       "asakara_text": "受付：AM9:00～11:29\n 30分130円+1ドリンクオーダー制\n (ソフトクリーム付ドリンクバー+600円)",
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 500,
+       "normal_30": 550,
+       "ordinary_30": 650,
+       "freetime1_title": "フリータイム\n 18:00～翌6:00",
+       "freetime1_normal": 3850,
+       "freetime1_student": 3500,
+       "freetime1_ordinary": 4550,
+       "freetime2_title": "深夜フリータイム\n23:00～翌7:00",
+       "freetime2_normal": 3350,
+       "freetime2_student": 3000,
+       "freetime2_ordinary": 4050,
+       "ftfd_premium": 5200,
+       "ftfd_casual": 4700,
+       "ftfd_soft": 4200,
+       "ftfd_light": 4200
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    },
+    {
+     "label_name": "1月10日",
+     "start_date_time": "2026-10-01 10:00",
+     "end_date_time": "2027-01-11 07:00",
+     "switching_noon": "OPEN",
+     "switching_night": "CLOSE",
+     "switching_time": "18:00:00",
+     "noon_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": "600"
+      }
+     ],
+     "noon_weekday": [
+      {
+       "student_30": 280,
+       "normal_30": 370,
+       "ordinary_30": 450,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 2040,
+       "freetime1_student": 1540,
+       "freetime1_ordinary": 3050,
+       "ftfd_premium": "4800",
+       "ftfd_casual": "4300",
+       "ftfd_soft": "3800",
+       "ftfd_light": "3800",
+       "asakara_text": "受付：AM9:00～11:29\n 30分130円+1ドリンクオーダー制\n (ソフトクリーム付ドリンクバー+600円)",
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n・割引券はご利用いただけません。（株主優待・法人割引は除く） \n・お時間の延長は承っておりません。\n  ・小学生のお客様は室料無料、ドリンクバー料金300円のみ頂戴いたします。"
+      }
+     ],
+     "noon_weekend": [
+      {}
+     ],
+     "night_drink": [
+      {
+       "drink_type": "1ドリンクオーダー",
+       "drink_type_text": "ソフトクリーム付ドリンクバー",
+       "drink_type_tax": 600
+      }
+     ],
+     "night_weekday": [
+      {
+       "student_30": 310,
+       "normal_30": 440,
+       "ordinary_30": 620,
+       "freetime1_title": "フリータイム\n18:00～翌6:00",
+       "freetime1_normal": 2940,
+       "freetime1_student": 2030,
+       "freetime1_ordinary": 4200,
+       "freetime2_title": "深夜フリータイム\n23:00～翌7:00",
+       "freetime2_normal": 2570,
+       "freetime2_student": "ー",
+       "freetime2_ordinary": 3000,
+       "ftfd_premium": 5300,
+       "ftfd_casual": 4800,
+       "ftfd_soft": 4300,
+       "ftfd_light": 4300,
+       "student_only_freetime1_text": "受付：18:00～翌6:00\nドリンクバー込み",
+       "student_only_freetime1_tax": 1300,
+       "student_only_freetime_annotation_note": "・学生グループ限定(2名様から可)\n ・学生以外の方がご一緒の場合は対象外となります。\n ・会員証および学生証は必ずご提示ください。 \n ・割引券はご利用いただけません。（株主優待･法人割引は除く）\n・18歳未満（高校生を含む）の方の深夜のご利用はできません。"
+      }
+     ],
+     "night_weekend": [
+      {}
+     ],
+     "price_under_annotation_note": "・小学生のお客様は室料無料、ドリンクバー料金300円のみ頂戴いたします。",
+     "all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n・価格はすべて税込です。\n・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。",
+     "solo_noon_weekday": [
+      {
+       "student_30": 350,
+       "normal_30": 450,
+       "ordinary_30": 550,
+       "freetime1_title": "フリータイム\nOPEN〜20:00\n(18:00まで受付)",
+       "freetime1_normal": 3050,
+       "freetime1_student": 2350,
+       "freetime1_ordinary": 3750,
+       "ftfd_premium": 5200,
+       "ftfd_casual": 4700,
+       "ftfd_soft": 4200,
+       "ftfd_light": 4200,
+       "asakara_text": "受付：AM9:00～11:29\n 30分130円+1ドリンクオーダー制\n (ソフトクリーム付ドリンクバー+600円)",
+       "asakara_annotation_note": "・会員以外のお客様は＋500円が加算されます。\n ・割引券はご利用いただけません。（株主優待･法人割引は除く） \n ・お時間の延長は承っておりません。"
+      }
+     ],
+     "solo_noon_weekend": [
+      {}
+     ],
+     "solo_night_weekday": [
+      {
+       "student_30": 570,
+       "normal_30": 620,
+       "ordinary_30": 720,
+       "freetime1_title": "フリータイム\n 18:00～翌6:00",
+       "freetime1_normal": 4200,
+       "freetime1_student": 3850,
+       "freetime1_ordinary": 4900,
+       "freetime2_title": "深夜フリータイム\n23:00～翌7:00",
+       "freetime2_normal": 3700,
+       "freetime2_student": 3350,
+       "freetime2_ordinary": 4400,
+       "ftfd_premium": 5700,
+       "ftfd_casual": 5200,
+       "ftfd_soft": 4700,
+       "ftfd_light": 4700
+      }
+     ],
+     "solo_night_weekend": [
+      {}
+     ],
+     "solo_all_annotation_note": "・カード会員ご入会の際は、お一人様につき385円頂戴いたします。\n ・価格はすべて税込です。\n ・フリータイムは最低3時間保証、混雑状況に応じてご利用を制限させていただきます。\n・曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。"
+    }
+   ]
+  }
+ }
+}

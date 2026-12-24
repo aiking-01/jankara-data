@@ -261,6 +261,9 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(shop["address"], "山口県柳井市南町4-2-18")
         self.assertEqual((shop["lat"], shop["lng"]), (33.962268, 132.108396))
         self.assertIsNone(module.parse_maneki(url, markup.replace("10:00～翌5:00", "準備中")))
+        for text in ("平日 9:00～翌5:00 / 土日祝 24時間営業", "月～木 11:00～翌3:00", "全日10時～翌5時"):
+            self.assertEqual(module.parse_maneki(url, markup.replace("10:00～翌5:00", text))["hours"], module.normalize(text))
+        self.assertEqual(module.parse_maneki(url, markup.replace("10:00～翌5:00", "日によって異なります"))["hours"], "")
         with self.assertRaises(ValueError):
             module.parse_maneki(url, markup.replace("latitude", "x"))
 

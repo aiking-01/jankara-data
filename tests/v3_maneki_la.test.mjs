@@ -140,9 +140,12 @@ test('「昼A/夜B」の日は 18 時の前後で別のパターン。表に無�
   if (other.status === 'priced') assert.equal(on(other, '2026-12-11'), '?');
 });
 
-test('昼と夜の帯が重なる表・平日だけ開店の遅い表は、前の決まりのまま読まない', () => {
-  assert.equal(convert('hachioji-ekimae').status, 'unknown');
-  unread(convert('komatsu', (shop) => { for (const raw of shop.tables) raw.filter((token) => norm(token[0]) === '18:00')[0][0] = '20:00'; }));
+test('昼と夜の帯が重なる時間・平日の開店の前には金額を出さない', () => {
+  // 平日は 12 時開店。11 時台の金額は土日だけ（2026-12-24。祝日・年末年始は tests/v3_maneki_m2.test.mjs）
+  assert.equal(on(convert('hachioji-ekimae'), '2026-12-24'), '12:00-18:00 390 | 18:00-29:00 750');
+  assert.equal(on(convert('hachioji-ekimae'), '2026-12-26'), '11:00-18:00 400 | 18:00-29:00 990');
+  const overlapped = convert('komatsu', (shop) => { for (const raw of shop.tables) raw.filter((token) => norm(token[0]) === '18:00')[0][0] = '20:00'; });
+  if (overlapped.status === 'priced') assert.match(on(overlapped, '2026-12-24'), /18:00-20:00 \?/);
 });
 
 test('1 人料金の段がある表: 段の金額が欠ければ読まない（段の金額を 2 名様以上の金額にしない）', () => {

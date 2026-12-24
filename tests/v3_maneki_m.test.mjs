@@ -139,11 +139,13 @@ test('年の無い開店の日は、お知らせの日付に近く曜日の合�
   assert.equal(on(price, '2026-12-28'), '?');
 });
 
-test('お知らせの営業時間が帯より早く終わる店: 金額は PDF のまま、お知らせの原文を notices に残す', () => {
+test('お知らせの営業時間が帯より早く終わる店: 食い違う時間だけを "?" にし、お知らせの原文を notices に残す', () => {
   const row = convert('iwaki-yumoto');
   assert.deepEqual(noticeOf(row, '営業'), [[null, null]]);
   const without = convert('iwaki-yumoto', (shop) => { shop.news = []; });
-  assert.deepEqual([row.tables, row.schedule], [without.tables, without.schedule]);
+  assert.equal(on(without, '2027-01-07'), '12:00-18:00 330/? | 18:00-31:00 400/?');
+  assert.equal(on(row, '2027-01-07'), '12:00-18:00 330/? | 18:00-27:00 400/? | 27:00-31:00 ?/?');
+  assert.equal(on(row, '2027-01-08'), '12:00-18:00 400/? | 18:00-29:00 450/? | 29:00-31:00 ?/?');
   // 帯の終わりより遅い・同じ営業時間なら足さない
   assert.deepEqual(noticeOf(convert('iwaki-yumoto', (shop) => { shop.news = [{ date: '2026-12-01', text: '毎日9時~翌7時まで営業しております。' }]; }), '営業'), []);
 });
