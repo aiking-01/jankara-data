@@ -446,6 +446,55 @@ def parse_kan(url, markup):
                      reserve=reserve_link("カラオケ館", markup))
 
 
+HOURS_LIMIT = 500  # schema/v3/chains.schema.json の hours の上限。超えた店は v3 の一覧から外れるので、原文の代わりに下の文を置く
+HOURS_TOO_LONG = "営業時間の欄が長いため（500字を超える）、公式のページで確かめてください"  # 数字があり時刻が無いので、変換は「読めない欄」として扱う
+
+
+def maneki_hours(markup):
+    """店のページの「営業時間」の欄（<dt>営業時間</dt><dd>…</dd>）の文字を、<br> やタグをまたいで全部返す。
+
+    長さでは切らない（後ろの行の「年末年始は 18:00 まで」が黙って消えると、閉店後の金額が出る）。書き方を知らない欄も、数字があれば
+    原文のまま残す。読めるかどうかは v3 の変換（maneki/open-hours.mjs の pageHours）が決める。
+    数字の無い文だけの欄（「準備中」「日によって異なります」）と、欄の無いページは空。電話番号の数字は数えない。
+    1 つの見出しに欄が続くとき（<dd>…</dd><dd>12/31は…</dd>、見出しの後の <p> の並び）は、つないで返す。
+    """
+    markup = re.sub(r"(?is)<!--.*?-->|<(script|style)\b.*?</\1\s*>", " ", markup)
+    cells, others = [], []
+    for label in re.finditer(r"営業時間[※＊*:：\s]*(?:(?:</[^>]+>|<(small|span|sup)\b[^>]*>[^<\d]{0,20}</\1>)\s*)+<([a-z][a-z0-9]*)\b[^>]*>", markup, re.I):
+        tag, rest = label.group(2).lower(), markup[label.end():]
+        depth = 1
+        if tag in ("dd", "td"):  # 終わりのタグは省けるので、次の欄の始まりも終わりとみなす。欄の中の別の表・一覧（dl・table）は飛ばす
+            for found in re.finditer(r"<(/?)(dl|table|dd|dt|td|th|tr)\b[^>]*>", rest, re.I):
+                if found.group(2).lower() in ("dl", "table"):
+                    depth += -1 if found.group(1) else 1
+                closed = found.group(1) and found.group(2).lower() == tag
+                if depth == 1 and (re.match(rf"\s*<{tag}\b", rest[found.end():], re.I) if closed else found.group(2).lower() == tag):
+                    continue  # 同じ見出しの次の欄
+                if not depth or (depth == 1 and found.group(2).lower() not in ("dl", "table")):
+                    cells.append(rest[:found.start()])
+                    break
+            else:
+                cells.append(rest.split("<", 1)[0])
+            continue
+        for found in re.finditer(rf"<(/?){tag}\b[^>]*>", rest, re.I):
+            depth += -1 if found.group(1) else 1
+            if not depth:
+                more = ""
+                if tag == "p":  # 時刻・日付・断り（※）のある段落が続くあいだ
+                    more = re.match(r"(?:</p>\s*<p\b[^>]*>(?:(?!</?p\b).)*?(?:\d\s*[:：時/／]\s*\d?|※|営業)(?:(?!</?p\b).)*)*", rest[found.start():], re.I | re.S).group(0)
+                others.append(rest[:found.start()] + more)
+                break
+        else:
+            others.append(rest.split("<", 1)[0])
+    for cell in cells + others:
+        text = normalize(html_lib.unescape(re.sub(r"<[^>]*>", " ", cell)))
+        plain = re.sub(r"0\d{1,4}[-(]\d{1,4}[-)]\d{3,4}", "", unicodedata.normalize("NFKC", text))
+        if re.search(r"\d|正午|[一二三四五六七八九十]時", plain):
+            text = re.sub(r"\s*([～〜~])\s*", r"\1", text)
+            return text if len(text) <= HOURS_LIMIT else HOURS_TOO_LONG
+    return ""
+
+
 def parse_maneki(url, markup):
     """Skip shops still being prepared; read pages without a map link from their structured data."""
     if re.search(r"businessHoursRow__time\">\s*準備中", markup):
@@ -463,11 +512,9 @@ def parse_maneki(url, markup):
     else:
         listed = re.search(r"住所</dt>\s*<dd>\s*(?:<span>〒[^<]*</span>\s*<br>\s*)?<span>([^<]+)</span>", markup)
         address = normalize(listed.group(1)) if listed else ""
-    # 「平日 9:00～翌5:00」のように曜日から始まる欄も、時刻があれば残す（空にすると、記載なしと区別できない。v3 は狭い側の時刻だけに使う）
-    hours = re.search(r"営業時間</[^>]+>\s*(?:<[^>]+>\s*)*((?:\d|24時間)[^<]{2,40}|(?:平日|全日|毎日|年中無休|[月火水木金土日祝])[^<\d]{0,20}\d[^<]{1,60})", markup)
     return shop_data("まねきねこ", "mn-" + url.rstrip("/").split("/")[-1], name,
                      address, coords.group(1), coords.group(2), url,
-                     hours.group(1) if hours else "", reserve_link("まねきねこ", markup))
+                     maneki_hours(markup), reserve_link("まねきねこ", markup))
 
 
 MANEKI_ATTEMPTS = 3

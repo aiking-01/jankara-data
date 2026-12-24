@@ -11,6 +11,7 @@ import * as Current from '../scripts/web/bigecho.js';
 import * as Frozen from './fixtures/v3/bigecho/bigecho_v2_frozen.mjs';
 import * as L from '../scripts/v3/lib.mjs';
 import * as V from '../scripts/v3/bigecho.mjs';
+import { plainNotes } from '../scripts/v3/bigecho/columns.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const { shops } = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url), 'utf8'));
@@ -1587,7 +1588,8 @@ test('注意する幅: 注意する文の無い店の行は変わらない。変
     const r = row(id);
     if (!found.ids.length && !found.undatable.length && !found.definite.length) {
       for (const part of ['regular', 'solo']) if (r.schedule?.[part]) assert.equal(cautionLabelled(r.schedule[part]).length, 0, id);
-      if (r.notes) assert.deepEqual(r.notes, ['一部のプラン（読み取れなかったフリータイム・パックなど）は掲載していません'], id);
+      // 決まり文句のほかは、金額を変えない注記の原文（小学生の料金など）だけ
+      for (const text of r.notes ?? []) assert.ok(text === '一部のプラン（読み取れなかったフリータイム・パックなど）は掲載していません' || plainNotes(shop).includes(text), `${id}: ${text}`);
       continue;
     }
     withCautions += 1;

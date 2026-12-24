@@ -25,7 +25,8 @@ const on = (row, date, part = 'regular') => {
   const at = periods.find((item) => (item.from === null || item.from <= date) && (item.to === null || date <= item.to))?.table ?? base;
   if (!Number.isInteger(at)) return at;
   const table = row.tables[at];
-  for (const plan of table.plans) for (const item of plan.rows) assert.equal(item.prices[1], '?', '一般はいつも "?"');
+  // fees がある店の一般の欄は会員と同じ額（一般の額は欄＋fees）。額そのものは v3_maneki_general.test.mjs が確かめる
+  for (const plan of table.plans) for (const item of plan.rows) assert.equal(item.prices[1], row.fees ? item.prices[0] : '?', '一般は、追加額の文がある店だけ（会員の額＋fees）');
   return table.plans.map((plan) => {
     const rows = plan.rows.map((item) => (item.days.length === 7 ? '' : `${item.days.join('・')}:`) + item.prices[0]);
     return `${table.bands[plan.band].from}-${table.bands[plan.band].to} ${rows.join(' ')}`;
@@ -106,10 +107,10 @@ test('大垣店: 「翌7:00／A・D・G・H・Kは翌5:00」は、書かれた�
   stops(convert('ogaki', cell), 'pattern-row-note 夜');
 });
 
-test('羽咋店: 行の終わり（翌1:00）より遅いマスの「翌3:00」までは "?"。暦の「B、Dについては翌3:00閉店」を読む', () => {
+test('羽咋店: 行の終わり（翌1:00）より遅いマスの「翌3:00」は、暦の「B、Dについては翌3:00閉店」と合うので、その列の終わり', () => {
   const row = convert('hakui');
   assert.equal(on(row, '2026-12-07'), '11:00-18:00 275 | 18:00-25:00 495'); // A
-  assert.equal(on(row, '2026-12-11'), '11:00-18:00 275 | 18:00-25:00 550 | 25:00-27:00 ?'); // B
+  assert.equal(on(row, '2026-12-11'), '11:00-18:00 275 | 18:00-27:00 550'); // B
   const head = (to) => (shop) => {
     const notice = shop.notices.find((item) => item.text.includes('については翌3:00閉店となります'));
     notice.text = notice.text.replace('については翌3:00閉店となります', to);
@@ -156,27 +157,27 @@ test('氏家店: 載せない行の「※週末は翌4時まで」は、金額�
   stops(convert('ujiie', swap('※週末は翌4時まで', '※週末は翌2時まで')), 'pattern-note ※週末は翌2時まで');
 });
 
-test('真岡店: 列で始まりが違う昼は、いちばん遅い始まり（12:00）から金額。A の夜は平日（月〜木）と金曜だけ', () => {
+test('真岡店: 列で始まりが違う昼は、B・D は 11:00 から、A・C は 12:00 から金額（A・C の 11:00-12:00 は "?"）。A の夜は平日（月〜木）と金曜だけ', () => {
   const row = convert('mooka');
   assert.equal(on(row, '2026-12-07'), '11:00-12:00 ? | 12:00-18:00 230 | 18:00-29:00 mon・tue・wed・thu:510 fri:610 hol・pre_hol:? rest:? | 29:00-31:00 ?');
-  assert.equal(on(row, '2026-12-25'), '11:00-12:00 ? | 12:00-18:00 350 | 18:00-29:00 610 | 29:00-31:00 ?');
+  assert.equal(on(row, '2026-12-25'), '11:00-18:00 350 | 18:00-29:00 610 | 29:00-31:00 ?');
   stops(convert('mooka', swap('A・C/12:00', 'A/12:00')), 'pattern-row-note 昼', 'C の始まりが書いていない');
   stops(convert('mooka', swap('※26日~5日', '※26日~5日は特別料金')), 'pattern-note');
   stops(convert('mooka', swap('/7:00', null)), 'pattern-note ※26日~5日', '朝うたの始まりの話と決まらない');
   // 表示用の原文に、前の行（朝うた）の終わり「B・D/12:00」を混ぜない
-  assert.ok(texts(row).includes('昼通常B・D/11:00A・C/12:0018:00'));
+  assert.ok(texts(row).includes('昼通常B・D/11:00A・C/12:00~18:00'));
 });
 
 test('池袋西口中央店: 「(14時~)」「(12/25は14時~)」「(翌5時まで)」「(1/3は翌5時まで)」', () => {
   const row = convert('ikebukuro-nishiguchi-chuo');
   assert.equal(on(row, '2026-12-07'), '14:00-18:00 280 | 18:00-29:00 590'); // A: どの日も 14 時から・翌 5 時まで
-  assert.equal(on(row, '2026-12-21'), '11:00-14:00 ? | 14:00-18:00 380 | 18:00-29:00 700 | 29:00-31:00 ?'); // B: 一部の日だけ違う
-  assert.equal(on(row, '2026-12-25'), '11:00-14:00 ? | 14:00-18:00 500 | 18:00-29:00 890 | 29:00-31:00 ?'); // D
+  assert.equal(on(row, '2026-12-21'), '14:00-18:00 380 | 18:00-29:00 700'); // B: 12/5・6 以外は 14 時から、12/4・5 以外は翌 5 時まで
+  assert.equal(on(row, '2026-12-25'), '14:00-18:00 500 | 18:00-31:00 890'); // D
   assert.equal(row.order_requirements[0].code, 'unknown'); // ドリンクオプション制
   stops(convert('ikebukuro-nishiguchi-chuo', swap('(14時~)', '(14時~半額)')), 'pattern-row-note 昼');
   stops(convert('ikebukuro-nishiguchi-chuo', swap('(翌5時まで)', '(翌9時まで)')), 'pattern-row-note 夜', '行の終わりより遅い');
   for (const start of ['10', '11', '18', '19']) stops(convert('ikebukuro-nishiguchi-chuo', swap('(14時~)', `(${start}時~)`)), 'pattern-row-note 昼', '行の時間帯の外の始まり');
-  // "?" にした理由の原文を残す
+  // 日ごとの時間の原文を残す
   for (const text of ['(12/5・6以外は14時~)', '(金曜のみ14時~)', '(12/25は14時~)', '(1/3は翌5時まで)']) assert.ok(texts(row).some((item) => item.includes(text)), text);
   // 前の行の終わり（12:00）を外すのは、行の名前が、残る 2 つの時刻の真ん中にあるときだけ
   stops(convert('ikebukuro-nishiguchi-chuo', (shop) => { move('昼', 0, 0, -12)(shop); move('通常', 0, 0, -12)(shop); }), 'pattern-row-note 昼');
@@ -240,8 +241,8 @@ test('八戸城下店: 「お一人様料金は赤文字」とだけあり、色
 
 test('君津中野店: 「2名以上料金」と「1名料金」のページを取り違えない', () => {
   const row = convert('kimitsu-nakano');
-  assert.equal(on(row, '2026-12-25'), '11:00-18:00 350 | 18:00-27:00 550 | 27:00-29:00 ?');
-  assert.equal(on(row, '2026-12-25', 'solo'), '11:00-18:00 430 | 18:00-27:00 700 | 27:00-29:00 ?');
+  assert.equal(on(row, '2026-12-25'), '11:00-18:00 350 | 18:00-29:00 550');
+  assert.equal(on(row, '2026-12-25', 'solo'), '11:00-18:00 430 | 18:00-29:00 700');
   assert.equal(convert('kimitsu-nakano', swap('1名料金', '料金')).status, 'unknown', 'どちらの表か書いていない');
   const later = (shop) => {
     for (const page of shop.tables) for (const token of page) token[0] = token[0].replace(/9時[~〜～]翌5時/, '13時~翌5時');

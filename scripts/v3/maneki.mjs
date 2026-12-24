@@ -46,9 +46,11 @@ import {
   MORE_NOTICE_NOTES, MORE_SPLIT_HEADS, MORE_TITLES, pairedTitles, planRowHours, titleFirst, titleOf, withoutTableNotes,
 } from './maneki/notes.mjs';
 import { limitedByName } from './maneki/pdf-name.mjs';
+import { settleTimes } from './maneki/cell-times.mjs';
 import { narrowHours } from './maneki/open-hours.mjs';
 import { overlappedSlotName, splitOverlap, weekdaySlotName, weekdaySlotRule } from './maneki/partial.mjs';
-import { beforeCalendar, calendarStray, calendarWord, headerNote, isStoreName, noteText, planNote, planRowNote, unreadToken } from './maneki/unlisted.mjs';
+import { spacedPlans, withRangeMark, withSurcharge } from './maneki/surcharge.mjs';
+import { beforeCalendar, calendarStray, calendarWord, headerNote, isStoreName, noteText, planNote, planRowNote, sharedNews, unreadToken } from './maneki/unlisted.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const NAME = 'maneki';
@@ -1208,7 +1210,7 @@ function readPatternRows(raw, byBox) {
   // 載せないプランの行の中の、読んでよいと決めていない文
   const inHours = linesOf(tokens, 2.5).filter((line) => planHours.texts.includes(line.tokens.map((token) => token.text).join(''))).flatMap((line) => line.tokens);
   const read = new Set([...onHeader, ...titleLine, ...(hours?.tokens ?? []), ...inHours]);
-  const inPlan = planRowNote({ rows, skipped, tokens, rowOf, left, read, timeLeft, unitLeft, colLeft, colRight, firstStart: bands.firstStart })
+  const inPlan = planRowNote({ rows, skipped, tokens, rowOf, left, read, timeLeft, unitLeft, colLeft, colRight, firstStart: bands.firstStart, centers })
     ?? unreadToken(tokens.filter((token) => !rowOf(token) && !(calendarAbove && centerY(token) <= centerY(title) - 8)), consumed, new Set(left), read);
   if (inPlan) return { reason: 'notice_unclear', detail: `pattern-plan-note ${inPlan}`.slice(0, 200) };
   if (flags.delete('noteOneDrink')) requirement ??= { order: ONE_DRINK };
@@ -1408,7 +1410,7 @@ const CALENDAR_RISK = /料金|価格|室料|円|休業|休み|閉店|割増|追�
 export function calendarNoteTouches(text) {
   const clean = String(text ?? '').normalize('NFKC').replace(/\s+/g, '').replace(/[。.]+$/, '');
   if (CALENDAR_KNOWN_NOTES.some((pattern) => pattern.test(clean))) return false;
-  if (onlySkipped(clean) && !/休業|臨時休|閉店/.test(clean)) return false;
+  if (onlySkipped(clean) && !/休業|臨時休|閉店/.test(clean)) return sharedNews(clean); // 「まふは未実施、12/31~1/3は600円」は、プランだけの話ではない
   return CALENDAR_RISK.test(clean) || planOnly(clean) || new RegExp(PERIOD_WORDS.source).test(clean);
 }
 
@@ -1467,9 +1469,12 @@ const DATE_ITEM = new RegExp([
   /(?:(20\d{2})年)?(\d{1,2})月(?!\d)(?![~〜](?!\d))/.source,
   /(?<=[~〜・、,])(\d{1,2})(?![\d:/.,月日時分名人円%])/.source,
 ].join('|'), 'g');
-const FOLLOWS = /^(?:\([^()]{0,6}\))?[~〜・、,]$/;
+const FOLLOWS = /^(?:\([^()]{0,6}\))?[~〜∼‐‑−–—―→・、,]$/;
 const AS_OF = /^(?:\([^()]{0,6}\))?(?:現在|時点|更新|掲載|発行|作成|付け?)/;
-const RANGE = /^(?:[~〜\-ー－]|から|より)$/;
+// 「12月31日・1日」: 月の無い日が前の日より小さければ、次の月
+const monthAfter = (last, day) => (last.day === null || Number(day) >= last.day ? { year: last.year, month: last.month }
+  : { year: last.year && last.month === 12 ? last.year + 1 : last.year, month: (last.month % 12) + 1 });
+const RANGE = /^(?:[~〜∼\-ー－‐‑−–—―→]|から|より)$/;
 const DAY = 86400000;
 const dayOf = (year, month, day) => Date.UTC(year, month - 1, day) / DAY;
 const lastDayOf = (year, month) => new Date(Date.UTC(year, month, 0)).getUTCDate();
@@ -1536,10 +1541,10 @@ function dateItems(text) {
     if (m1) item = { ...base, year: y1, month: m1, day: d1 };
     else if (m2) item = { ...base, year: y2, month: m2, day: d2 };
     else if (m3) item = { ...base, year: y3, month: m3, day: d3 };
-    else if (d4 && last) item = { ...base, year: last.year, month: last.month, day: d4, follows: true };
+    else if (d4 && last) item = { ...base, ...monthAfter(last, d4), day: d4, follows: true };
     else if (m5) item = { ...base, year: y5, month: m5, day: null };
     else if (d6 && last && last.day !== null && FOLLOWS.test(text.slice(last.end, match.index))) {
-      item = { ...base, year: last.year, month: last.month, day: d6, follows: true };
+      item = { ...base, ...monthAfter(last, d6), day: d6, follows: true };
     }
     if (!item || AS_OF.test(text.slice(item.end))) continue;
     item.year = item.year ? Number(item.year) : null;
@@ -1702,6 +1707,9 @@ const newsDay = (notice) => (isDate(notice?.date ?? '') ? dayNumber(notice.date)
 // 期間の語を探す前に外す。括弧の中がこの形だけのときに限る（金額・「料金」の語があれば残る）
 const withoutLaterEnds = (text) => String(text).normalize('NFKC').replace(/\(週末・年末年始\s*翌\s*\d{1,2}\s*:\s*\d{2}\s*\)/g, ' ');
 
+// 「年末年始も休まず営業します!」: 休まないと言うだけの 1 文は、料金の期間の告知ではない（時刻・「が」で続く文は残る。同じお知らせに料金・問い合わせの話があれば除かない）
+const OPEN_THROUGH = /(?<=^|[。!?！？★☆♪\s])(?:年末年始|お?正月|元日|元旦|大晦日|[三3]が日)も、?(?:元気に|通常(?:通り|どおり)?|毎日|24時間|年中無休で|休まず(?:に)?)*営業(?:中|中です|です|します|いたします|致します|しております|しています)(?=$|[。!?！？★☆♪\s])/g;
+
 function periodsFromNotices(shop, readDay, { skip = () => false, calendar = null } = {}) {
   const tableDay = pdfDay(shop) ?? readDay;
   const items = [];
@@ -1714,7 +1722,10 @@ function periodsFromNotices(shop, readDay, { skip = () => false, calendar = null
   for (const notice of shop.news ?? []) {
     if (!notice?.text || notice.kind === 'special-hours') continue;
     const reference = newsDay(notice);
-    items.push({ text: notice.text, reference, plain: reference !== null && !affectsPrice(noticeText(notice.text)) });
+    const rest = notice.text.replace(OPEN_THROUGH, ' ');
+    const text = /料金|価格|室料|円|値|割増|問い?合|店舗|詳し|異な|変更|変わ|特別|ただし|但し|除|以外|のみ|\d日/.test(rest) ? notice.text : rest;
+    if (!text.trim()) continue;
+    items.push({ text, reference, plain: reference !== null && !affectsPrice(noticeText(notice.text)) });
   }
   const special = (shop.news ?? []).filter((notice) => notice?.kind === 'special-hours' && notice.text);
   const { undated, spans, hedgeTexts } = noticeSpans(items, readDay);
@@ -2433,6 +2444,8 @@ function rowFromCalendar(id, source, readDay, { rebuilt = false } = {}) {
   }
 
   const row = { id, status: 'priced', tables: usedTables.map((at) => tables[at]), schedule };
+  // 日・列ごとに決まる始まり・終わり（cell-times.mjs の settleTimes が使って外す）
+  row.settle = { rows: { regular: group.rows, solo: merged.solo?.rows ?? [] }, texts: [...headNotes, ...calendar.notes, ...reads.flatMap((read) => read.noteLines)] };
   const requirement = requirements[0];
   if (requirement?.order) row.order_requirements = [requirement.order];
   if (requirement?.fee) row.fees = [requirement.fee];
@@ -2450,7 +2463,7 @@ function rowFromCalendar(id, source, readDay, { rebuilt = false } = {}) {
   row.notices = dedupeNotices([
     { text: calendarText, ...span },
     ...notice.notices,
-    ...later.map((text) => ({ text: shown(asWritten(text, shop.notices.map((item) => item.text))), ...span })),
+    ...later.map((text) => ({ text: shown(withRangeMark(asWritten(text, shop.notices.map((item) => item.text)), shop.notices.map((item) => item.text))), ...span })),
     ...plain.later.map((text) => undatedNotice(text)),
   ]);
   return row;
@@ -3341,7 +3354,7 @@ export function convertShop(id, record, { today, readDate = readDateOf(record, {
   if (blocked) return blocked;
   const shop = (record.news ?? []).some((notice) => NEWS_ADS.has(norm(notice?.text)))
     ? { ...record, news: record.news.filter((notice) => !NEWS_ADS.has(norm(notice?.text))) } : record;
-  const found = rowOfShop(id, shop, day, looks, cautions);
+  const found = settleTimes(rowOfShop(id, shop, day, looks, cautions), shop); // 公式の文字で日・列ごとに決まる時間の "?" を金額にする
   // 日付の無い表の PDF の名前が「年末年始料金」など: 通常の料金として使わない（適用日も決まらないので、店ごと不明）
   const limited = limitedByName(found, record.pdf);
   if (limited) return unknown(id, 'period_undatable', limited);
@@ -3359,17 +3372,18 @@ function rowFromReadableCopy(id, shop, day) {
   const read = rowFromCalendar(id, copy.shop, day, { rebuilt: copy.state.ends.size > 0 || copy.state.mixed.size > 0 });
   const row = read.status === 'priced' ? finishRow(read, copy.state) : null;
   if (!row) return null;
+  row.settle = { ...row.settle, texts: [...row.settle.texts, ...copy.state.notes], blanks: copy.state.blanks };
   // 行の告知の 1 つ目（カレンダーの文）は、直す前の公式の文にする
   const span = { from: row.notices[0].from, to: row.notices[0].to };
   if (copy.calendar) row.notices[0] = { ...row.notices[0], text: shown(copy.calendar.text) };
-  row.notices = dedupeNotices([...row.notices, ...copy.state.notes.map((text) => ({ text: shown(text), ...span }))]);
+  row.notices = dedupeNotices([...row.notices, ...copy.state.notes.map((text) => ({ text: shown(spacedPlans(text, shop.notices.map((item) => item.text))), ...span }))]);
   return row;
 }
 
 function rowOfShop(id, shop, day, looks, cautions) {
   if ((shop.notices ?? []).some(isCalendarNotice) || (shop.tables ?? []).some(hasPatternTable)) {
     const row = (shop.notices ?? []).some(isCalendarNotice) ? rowFromCalendar(id, shop, day) : unknown(id, 'unreadable', 'pattern-without-calendar');
-    return row.status !== 'priced' ? rowFromReadableCopy(id, shop, day) ?? row : row;
+    return withSurcharge(row.status !== 'priced' ? rowFromReadableCopy(id, shop, day) ?? row : row, shop);
   }
   // 古い形: 告知を外して v2 の表の読み方だけを使い、告知は v3 で読み直す（告知を外すので v2 の変換は日付を使わない。読んだ日を渡す）
   // soloColumns: 「会員(1名様利用)」などの 1 名様の列・1 名様のページも読む（v3 だけ。v2 は変えない）

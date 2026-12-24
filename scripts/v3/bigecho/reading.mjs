@@ -198,7 +198,23 @@ const ONLY_FOR = /(?:パック|フリータイム|コース|プラン|会員様?
 const SOLO_FEE = /^【?お?(?:一人|ひとり|1人|1名)様(?:でのご?利用|のご?利用|ご?利用|料金)】?(?:時|の場合|の際)?[はに、]*(?:30分(?:毎に|ごとに)?)?\+?[\d,]+円(?:\(税込み?\))?(?:です|となります|(?:を)?頂戴(?:しております|(?:いた|致)します))?$/;
 // 千円以上の金額だけの行（「2,500円税込」「1時間1,000円」）は、前後の行のパックの値段
 const PACK_PRICE = /^(?:\d時間)?(?:\d{1,3},\d{3}|\d{4,5})円(?:税込み?|\(税込み?\))?!?$/;
-const addsFee = (z) => (FEE.test(z) && !FEE_OF.test(z) && !SOLO_FEE.test(z) && !PACK_PRICE.test(z)) || ONLY_FOR.test(z);
+// 30 分単位の利用を外して、パック・フリータイムだけにすると言うほかの形（「フリータイム限定でのご案内です」「ご案内はパックのみです」「パックでのご案内となります」）
+const PLANS = '(?:パック|フリータイム|コース|プラン)';
+const LONG = String.raw`(?<![\d.])(?:(?:[2-9]|\d{2,})時間|(?:9\d|\d{3})分)`;
+const USE = '(?:ご?案内|ご?利用|ご?入室|ご?提供|営業|受付|受け付け|販売)';
+const PLANS_ONLY = [
+  new RegExp(S`${PLANS}(?:料金)?(?:のみ|だけ|限定)(?:(?:の|で|と|に|を)*${USE}|です|となり|になり|とさせ|(?:を)?承|$)`), new RegExp(S`${USE}は、?[^、。]*${PLANS}(?:のみ|だけ|限定|に限)`),
+  new RegExp(S`${PLANS}(?:料金)?に(?:限|て(?:の|、)?${USE})|${PLANS}制(?:です|で|と|に|を|$)`),
+  new RegExp(S`${PLANS}(?:料金)?(?:から|より)?での?${USE}|${PLANS}(?:料金)?(?:から|より)の?${USE}`),
+  new RegExp(S`(?:^|は|、)(?:\d+時間)?${PLANS}(?:料金)?の${USE}(?:のみ|だけ)?(?:です|となります|になります|(?:と|に)?させて|(?:を)?お願い)`),
+  new RegExp(S`${USE}は、?(?:\d+時間)?${PLANS}|${PLANS}(?:専門|優先)|(?:^|、|は|・|または|か)${PLANS}をご利用(?:ください|下さい|いただ|頂)|(?:全て|すべて|全室|全員|全日)[^、。]*${PLANS}(?:料金)?(?:です|となり|になり)`),
+  // 2 時間以上からの利用（1 時間からは、30 分の金額を変えない）
+  new RegExp(S`${USE}は、?(?:最低)?${LONG}(?:以上|から|より|~)|${LONG}(?:以上|から|より)の?${USE}`),
+];
+// 主語が子ども・年齢・飲み放題の種類・朝の割引に限られる文（「小学生のお子様はドリンクバーコースでのご利用となります」）
+const PLANS_OF = /^(?:小学生|未就学児?|お子様|\d+歳未満|アルコールプラン|朝カラは|パーティーコース|来店時間によって、別途)/;
+const plansOnlyTalk = (z) => !PLANS_OF.test(z) && PLANS_ONLY.some((pattern) => pattern.test(z));
+const addsFee = (z) => (FEE.test(z) && !FEE_OF.test(z) && !SOLO_FEE.test(z) && !PACK_PRICE.test(z)) || ONLY_FOR.test(z) || plansOnlyTalk(z);
 
 // 日付の無い文を読めるか。'ok' か、読めない理由（'table'・'sensitive'・'shut'・'other'）
 const kindOf = (z) => {
@@ -206,7 +222,7 @@ const kindOf = (z) => {
   if (TABLE_REF.test(z)) return TABLE_OK.some((pattern) => pattern.test(z)) ? 'ok' : 'table';
   if (casual(z) || (onlyWords(z) && !otherMeaning(z) && plainPrice(z) && !addsFee(z)) || READ_OK.some((pattern) => pattern.test(z))) return 'ok';
   if (onlyWords(z) || SENSITIVE.test(z.replace(HARMLESS, ''))) return 'sensitive';
-  return shuts(z) ? 'shut' : TOPIC.test(z) ? 'ok' : 'other';
+  return shuts(z) || plansOnlyTalk(z) ? 'shut' : TOPIC.test(z) ? 'ok' : 'other';
 };
 const kinds = new Map(); // 同じ文が多くの店にあるので、読んだ結果を覚えておく
 export function undatedKind(text) {

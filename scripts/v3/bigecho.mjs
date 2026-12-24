@@ -55,7 +55,9 @@ import {
 } from './lib.mjs';
 import { buildCommonRows, loadCautions, loadPolicies, nationalHolidays } from './common.mjs';
 import { absenceWithTables, absenceWithoutTables, closedDay } from './bigecho/absence.mjs';
+import { noticesByBlock, plainNotes, readWithColumns } from './bigecho/columns.mjs';
 import { agreeMinimum, bandEdges, baseMinimums, cutEdges, orderMinimums, readsBandTime, splitEdges, weeklyCut, withMinimum } from './bigecho/edges.mjs';
+import { classesIn, classesSaid, labelParts, readsRegular, readsRegularLabel } from './bigecho/regular.mjs';
 import { askedOutside, gapsBetween, normalSections, normalTables, notedAt, omitsFixed, openAsClose, readsNormal, withoutBareHeadings, withoutOddWindows } from './bigecho/rest.mjs';
 import { aboutBirthday, aboutBooking, aboutCollabRoom, noticePeriod, opensEarlier, restatesHours, sameAsWeekday, tidySection, withoutLongPlanSpans } from './bigecho/labels.mjs';
 import { readsLabel, readsUndated } from './bigecho/reading.mjs';
@@ -1142,7 +1144,10 @@ export function memberOnlyClasses(shop) {
   return classes;
 }
 
-// v2 の表（regular・solo の形）の、決めた区分の金額を "?" にする（memberOnlyClasses）
+// "?" にする区分の全部。区分の金額を変えると言う文（bigecho/regular.mjs の classesSaid）の区分も足す
+const unknownClassesOf = (shop) => [...new Set([...memberOnlyClasses(shop), ...classesSaid(shop, sentenceUnits)])];
+
+// v2 の表（regular・solo の形）の、決めた区分の金額を "?" にする（unknownClassesOf）
 export function classesUnknown(v2tables, classes) {
   if (!classes.length) return v2tables;
   const blank = (prices) => Object.fromEntries(Object.entries(prices).map(([who, price]) => [who, classes.includes(who) ? '?' : price]));
@@ -1196,7 +1201,7 @@ export function datedSectionBase(shop, section, shopBase) {
 export function readDatedTables(shop, refDay, week) {
   const sections = shop.sections ?? [];
   const rule = studentRule(shop);
-  const unknownClasses = memberOnlyClasses(shop);
+  const unknownClasses = unknownClassesOf(shop);
   const ctx = {
     refDay,
     minimums: orderMinimums(shop),
@@ -1677,7 +1682,7 @@ function writtenYearDays(shop, refDay) {
 export function readDatedTablesWide(shop, refDay, week, periods = []) {
   const sections = shop.sections ?? [];
   if (!week) return { reason: 'no-hours' };
-  const unknownClasses = memberOnlyClasses(shop);
+  const unknownClasses = unknownClassesOf(shop);
   // 「特別料金の価格となります」の表に当てる期間: 料金の告知の期間がちょうど 1 つで、始まり・終わりがあり、年の決め方が表と同じとき
   const [only] = periods;
   const announced = periods.length === 1 && Number.isFinite(only.from) && Number.isFinite(only.to) && /特別料金/.test(B.norm(only.label))
@@ -1828,13 +1833,16 @@ const weeklyClosed = (unit) => {
   return /定休/.test(text) || (/毎週|毎月|隔週|第[\d一二三四五]|[月火水木金土日]曜/.test(text) && /休業|休館|店休|休店|(?<![春夏秋冬])休み|お休み/.test(text) && !/\d{1,2}[月/]\d{1,2}/.test(text));
 };
 
+// 文の分け方。帯の端の読み方（bandEdges）にも同じものを渡す
+const sentenceUnits = (text) => unitsOf(namedDays(text), { joinLines: joinDateLines, isDateOnly: (part) => DATE_ONLY.test(dateLists(tidyDates(part)).rest.replace(/[\s【】「」『』<>〈〉]/g, '')) });
+
 function watchSentences(shop, refDay, spans, { wide = false, undated = true, skip = () => false, week = null, handled = () => false, onlyDated = false } = {}) {
   const blocks = [];
   const hours = new Map();
   const hoursText = new Map();
   const rooms = [];
   const restOf = (text) => dateLists(tidyDates(text));
-  const units = (text) => unitsOf(namedDays(text), { joinLines: joinDateLines, isDateOnly: (part) => DATE_ONLY.test(restOf(part).rest.replace(/[\s【】「」『』<>〈〉]/g, '')) });
+  const units = sentenceUnits;
   // 日付のある文 1 つ。読んでよい文なら true、日を止めたら true、日も決められなければ false
   const dated = (unit, inSlot) => {
     const { lists, rest, until } = restOf(unit);
@@ -1957,13 +1965,15 @@ function watchSentences(shop, refDay, spans, { wide = false, undated = true, ski
     const { lists, rest, until } = restOf(unit);
     return lists.length === 1 && lists[0].length === 1 && !lists[0][0].b && !/\u0000\s?(?:より|から|以降)/.test(rest) && scopeOf(rest, { until: Boolean(until), other: !mentionsPrice(rest) }) !== 'day';
   };
-  const watch = (said, inSlot, text, tableDated = false) => {
+  const watch = (said, inSlot, text, tableDated = false, section = null) => {
     const unit = yearSlashDates(said); // 「～翌年1月/7」も日付の範囲
     // 「毎週水曜日は定休日です」: 曜日ごとの休みは日付の並びにならないので、店ごと使わない
     if (weeklyClosed(unit)) return false;
     // 年つきの日付で済んだ変更（「2024年4月1日より税込表示に変更しました」）は、今の表に入っている
     if ((skip(unit) && !onward(unit)) || pastChange(unit, refDay) || aboutBirthday(unit) || aboutBooking(unit, text) || opensEarlier(unit)) return true;
     if (onlyDated && saysNormalPrice(unit)) return false;
+    if (classesIn(unit)) return true; // その区分の列を "?" にする（unknownClassesOf）
+    if (!undated && readsRegular(unit, text, section)) return true; // 通常期のページの文の足し分（bigecho/regular.mjs）
     const from = blocks.length;
     const ok = restOf(unit).lists.length || hasDateText(unit) ? dated(unit, inSlot)
       : undated ? sentenceKind(unit) !== 'unknown' && readsUndated(unit) // 読んでよい文か（bigecho/reading.mjs）
@@ -1980,16 +1990,15 @@ function watchSentences(shop, refDay, spans, { wide = false, undated = true, ski
       if (!slot && (!ROOM_IN_OTHER.test(unit) || dateSentence(unit, refDay)?.kind === 'own')) continue;
       if (slot && readsBandTime(unit, section, week)) continue; // 帯の端は bandEdges が使う
       if (slot && undated && (restatesHours(unit, section, week) || sameAsWeekday(unit, section, shop.sections))) continue;
-      if (!watch(unit, true, section.note, [section.heading, section.time, section.title, ...(section.header ?? [])].some((label) => hasDateText(label)))) return { fail: 'sentence', text: unit };
+      if (!watch(unit, true, section.note, [section.heading, section.time, section.title, ...(section.header ?? [])].some((label) => hasDateText(label)), section)) return { fail: 'sentence', text: unit };
       if (slot && ROOM_EXTRA.test(B.norm(unit)) && !rooms.includes(unit)) rooms.push(unit);
     }
     if (!slot) continue;
     // 見出し・時間帯・題・列見出しの日付は表の読み方が見る。ここでは、日付の無い所の料金の差と、大晦日・元旦などの名前だけ
-    for (const label of [section.heading, section.time, section.title, ...(section.header ?? []).slice(1)]) {
-      for (const part of String(label ?? '').split(/[※【】＊]/)) {
-        if (hasDateText(part) || dateLists(tidyDates(part)).lists.length || (namedDays(part) === part.normalize('NFKC') && !saysChange(part) && readsLabel(part))) continue;
-        if (!watch(namedDays(part), true, part)) return { fail: 'sentence', text: part };
-      }
+    for (const part of labelParts(section)) {
+      if (hasDateText(part) || dateLists(tidyDates(part)).lists.length || (namedDays(part) === part.normalize('NFKC') && !saysChange(part) && readsLabel(part))) continue;
+      if (readsRegularLabel(part, section, undated)) continue;
+      if (!watch(namedDays(part), true, part)) return { fail: 'sentence', text: part };
     }
   }
   return { blocks, hours, hoursText, rooms };
@@ -2250,12 +2259,15 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   }
   const { periods: announced, notices } = arrangeAnnouncements(announcements.items, refDay);
   let periods = announced;
-  const noticeField = notices.length ? { notices } : {};
+  // 見出しで分かれたお知らせの告知は、同じ見出しの期間を付ける（表示だけ。bigecho/columns.mjs）
+  const shownNotices = (list) => noticesByBlock(shop, list, { resolveRange: rangeIn(refDay), isoOf });
+  const noticeField = notices.length ? { notices: shownNotices(notices) } : {};
   let base;
   let baseShop = shop; // 通常の表を読む元。soloUnread なら、1 名様の注記を外した写し
   let soloUnread = false;
   try {
-    const read = (from) => B.convertBigEcho(from.sections, from.hours, { notice: from.notice, priceNotes: from.price_notes, today, periodCheck: false, keepAmbiguous: true, explicitDays: true });
+    const plainRead = (from) => B.convertBigEcho(from.sections, from.hours, { notice: from.notice, priceNotes: from.price_notes, today, periodCheck: false, keepAmbiguous: true, explicitDays: true });
+    const read = (from) => readWithColumns(plainRead, from);
     base = read(shop);
     const plain = base.reason === 'solo-note' ? withoutSoloNotes(shop) : null;
     const again = plain ? read(plain) : null;
@@ -2274,7 +2286,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   if (!base.reason) base = { ...base, regular: baseMinimums(base.regular, shop) };
   // 学割が会員でない学生にも効くか注記から決められない店は、学生の列を "?"（ISAMPLE-01。日付つきの表も同じ）。
   // 表全体が会員の料金だと書いた店は、シニアの列も "?"（G2-conv-02）
-  const unknownClasses = memberOnlyClasses(shop);
+  const unknownClasses = unknownClassesOf(shop);
   if (!base.reason && unknownClasses.length) base = { ...base, regular: classesUnknown(base.regular, unknownClasses), solo: classesUnknown(base.solo ?? [], unknownClasses) };
   const week = B.parseWeekHours(shop.hours);
   const hours = week ? { hours: hoursOf(week) } : {};
@@ -2326,7 +2338,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   // 明記の無い表（学生限定のパックなど）は、期間の中で取った行には載せない
   const stated = normal ? normalSections(shop) : shop;
   if (stated !== shop) {
-    const again = withoutOddWindows(B.convertBigEcho(stated.sections, stated.hours, { notice: stated.notice, priceNotes: stated.price_notes, today, periodCheck: false, keepAmbiguous: true, explicitDays: true }), stated).base;
+    const again = withoutOddWindows(readWithColumns((from) => B.convertBigEcho(from.sections, from.hours, { notice: from.notice, priceNotes: from.price_notes, today, periodCheck: false, keepAmbiguous: true, explicitDays: true }), stated), stated).base;
     if (again.reason) return unknownRow(id, 'unreadable', again.reason, { ...hours, ...noticeField });
     base = { ...again, regular: classesUnknown(again.regular, unknownClasses), solo: classesUnknown(again.solo ?? [], unknownClasses) };
     baseShop = stated;
@@ -2362,7 +2374,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   if (dated && !baseUsable && ![...dated.days.keys()].some((day) => day >= refDay - 1)) dated = null;
   if (!baseUsable && !dated) return withoutBase();
   // 見出しの曜日つきの端（「17:00～CLOSE(金・土・祝前は翌8：00）」）が営業時間の欄と食い違う時間は "?"（bigecho/edges.mjs）
-  const edges = bandEdges(shop);
+  const edges = bandEdges(shop, sentenceUnits);
   if (!edges) return unknownRow(id, 'unreadable', 'band-edge', extra);
   if (dated) dated = splitEdges(dated, edges, week, { hoursOnDay, isHoliday });
   const baseCut = weeklyCut(edges, week, baseUsable ? base.regular : []);
@@ -2371,7 +2383,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   if (cut) {
     const again = arrangeAnnouncements(collectAnnouncements(cut, refDay).items, refDay);
     periods = again.periods;
-    extra.notices = again.notices;
+    extra.notices = shownNotices(again.notices);
   }
   // 表を出せる店で、幅を決められない時期の語（シルバーウィーク・イベントなど）で料金差を言うなら、店ごと不明（ほかの理由で不明の店の理由は変えない）
   if (cautionInfo.undatable.length) return unknownRow(id, 'period_undatable', cautionInfo.undatable[0], extra);
@@ -2454,6 +2466,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
       ...cautionInfo.texts,
       ...(useDated ? dated.texts : []),
     ].slice(0, 32);
+    notes.push(...plainNotes(shop, 32 - notes.length).filter((text) => !notes.includes(text)));
     if (notes.length) row.notes = notes;
     const errors = validateRow(row, { name: 'bigecho', idType: 'str', precedence });
     // 行の検査に落ちた店は conversion_error（SPEC 5.9。公式の表が読めない unreadable とは分ける）

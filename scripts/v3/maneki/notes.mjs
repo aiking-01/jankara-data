@@ -7,6 +7,7 @@
 // どれにも当たらない文がある店は、今までどおり店ごと不明（notice_unclear）。文は NFKC・空白消し・「〜」を「~」にしたあとの文字で比べる。
 // 店の id は見ない。
 
+import { beforeDoubt, eitherWay } from './cell-times.mjs';
 import { partialRules } from './partial.mjs';
 
 const S = String.raw;
@@ -48,7 +49,7 @@ const DRINK_CHOICE = /※ワンドリンクオーダー制C\.D日は/;
 // 表の題の残り。given は、題の全体がこの形のときだけ使うという条件
 export const MORE_TITLES = [
   ['会員様2名様以上', { kind: 'group' }],
-  ['一人カラオケ・一般料金', { kind: 'solo' }], // 会員の 1 名様の金額として読む。一般は今までどおり "?"
+  ['一人カラオケ・一般料金', { kind: 'solo' }], // 会員の 1 名様の金額として読む。一般は surcharge.mjs が決める
   ['※室料+ドリンクオプション制', {}], // 飲み物の条件は「ドリンクオプション制」（maneki.mjs が読む）
   ['orドリンクバー制', { given: OR_BAR, requirement: { order: { code: 'one_drink', text: 'ワンドリンクの注文、またはドリンクバーの注文が必要' } } }],
   // C・D の日は飲み物の条件が違い、額が書いていないので、飲み物の条件を「分からない」にする
@@ -110,13 +111,13 @@ export const danglingLeft = (reads) => reads.flatMap((read, i) => (read.needs ??
 // 決まりは { labels: 文に出てくる区分, at: (day) => cut | null }。day は { date, label, weekday(0=日), holiday, yearEnd }。
 // 営業時間の話でない決まりは clock: false（別のお知らせの営業時間と食い違わないので、突き合わせない）。
 // listed: 区分ごとの営業時間の並び。並びに無い区分の日は決めない。endBy: 表の時間帯の終わり（分）がこれより遅ければ、店ごと決めない。
-// cut は { open?, close?, doubtFrom?, unknown? }（分。close は翌日を 1440 足した値、doubtFrom はその時刻から金額が決まらない、unknown はその日が決まらない理由）
+// cut は { open?, close?, doubtFrom?, doubtUntil?, unknown? }（分。close は翌日を 1440 足した値、doubtFrom はその時刻から・doubtUntil はその時刻まで金額が決まらない、unknown はその日が決まらない理由）
 
 const HOURS_UNKNOWN = '営業時間が公式の文から決まらない日';
 const md = (date) => date.slice(5);
 const isWeekday = (day) => day.weekday >= 1 && day.weekday <= 5;
-// 「平日」。月〜金のうち、祝日と 12/29〜1/3 は、平日の営業時間かどうか書いていないので決めない
-const onPlainDays = (day, cut) => (!isWeekday(day) ? null : day.holiday || day.yearEnd ? { unknown: HOURS_UNKNOWN } : cut);
+// 「平日」。月〜金のうち、祝日と 12/29〜1/3 は、平日の営業時間かどうか書いていないので、時間の違う所だけを決めない
+const onPlainDays = (day, cut) => (!isWeekday(day) ? null : day.holiday || day.yearEnd ? eitherWay(cut) : cut);
 const pad = (n) => String(n).padStart(2, '0');
 
 const EXACT_RULES = new Map([
@@ -128,7 +129,7 @@ const EXACT_RULES = new Map([
     at: ({ label, weekday }) => {
       if (label === 'A' || (label === 'C' && weekday === 0)) return { close: LATE + 180 };
       if (label === 'B' || label === 'D' || (label === 'C' && weekday === 6)) return { close: LATE + 300 };
-      return label === 'C' ? { unknown: HOURS_UNKNOWN } : null;
+      return label === 'C' ? eitherWay({ close: LATE + 180 }) : null; // 3 時までは、どちらでも営業している
     },
   }],
   ['※平日とD期間以外の日曜日(1/3.1/11含む)は翌2時までの営業時間になります', {
@@ -170,8 +171,8 @@ function patternRules(text) {
   if (m) {
     const open = Number(m[1]) * 60;
     if (open < 300 || open > 1080) return null;
-    // 「月~金」は曜日を書いているので年末も当たる。祝日の月〜金はどちらか書いていないので決めない
-    return [{ labels: [], at: (day) => (!isWeekday(day) ? null : day.holiday ? { unknown: HOURS_UNKNOWN } : { open }) }];
+    // 「月~金」は曜日を書いているので年末も当たる。祝日の月〜金はどちらか書いていないので、その時刻より前を決めない
+    return [{ labels: [], at: (day) => (!isWeekday(day) ? null : day.holiday ? eitherWay({ open }) : { open }) }];
   }
   if (!HOURS_LIST.test(text)) return null;
   const items = [...text.matchAll(new RegExp(LABEL_HOURS, 'g'))].map((item) => ({
@@ -205,7 +206,7 @@ export function dayCuts(rules, days, { columns, isHoliday, latestEnd }) {
     const unknown = cuts.find((cut) => cut.unknown)?.unknown;
     if (unknown) return { unknown };
     const pick = (key, choose) => { const values = cuts.map((cut) => cut[key]).filter(Number.isFinite); return values.length ? { [key]: choose(...values) } : {}; };
-    return { ...pick('open', Math.max), ...pick('close', Math.min), ...pick('doubtFrom', Math.min) };
+    return { ...pick('open', Math.max), ...pick('close', Math.min), ...pick('doubtFrom', Math.min), ...pick('doubtUntil', Math.max) };
   });
 }
 
@@ -233,7 +234,7 @@ export const hoursInNews = (text, sentences, skippedPlan) => (HOURS_WORD.test(te
 const show = (n) => `${pad(Math.floor(n / 60))}:${pad(n % 60)}`;
 const minutes = (clock) => Number(clock.slice(0, -3)) * 60 + Number(clock.slice(-2));
 // 表の時間帯を cut で切る。変わらなければ同じ表、時間帯が残らない・切った後の終わりが決まらないなら null
-export function cutTable(table, { open = 0, close = Infinity, doubtFrom = Infinity }) {
+export function cutTable(table, { open = 0, close = Infinity, doubtFrom = Infinity, doubtUntil = 0 }) {
   const bands = [];
   const plans = [];
   let changed = false;
@@ -242,9 +243,9 @@ export function cutTable(table, { open = 0, close = Infinity, doubtFrom = Infini
     const end = band.to === 'CLOSE' ? Infinity : minutes(band.to);
     const to = Math.min(end, close);
     if (from >= to) { changed = true; return; }
-    changed ||= from !== minutes(band.from) || to !== end || to > doubtFrom;
+    changed ||= from !== minutes(band.from) || to !== end || to > doubtFrom || from < doubtUntil;
     const pieces = from >= doubtFrom ? [[from, to, true]] : to > doubtFrom ? [[from, doubtFrom, false], [doubtFrom, to, true]] : [[from, to, false]];
-    for (const [first, last, doubt] of pieces) {
+    for (const [first, last, doubt] of pieces.flatMap((piece) => beforeDoubt(piece, doubtUntil))) {
       bands.push({ ...band, from: show(first), to: last === Infinity ? 'CLOSE' : show(last) });
       for (const plan of table.plans.filter((item) => item.band === at)) {
         plans.push({ ...plan, band: bands.length - 1, rows: plan.rows.map((row) => ({ ...row, days: [...row.days], prices: row.prices.map((price) => (doubt ? '?' : price)) })) });
@@ -256,8 +257,9 @@ export function cutTable(table, { open = 0, close = Infinity, doubtFrom = Infini
 }
 const nice = (n) => (n >= LATE ? `翌${Math.floor((n - LATE) / 60)}:${pad(n % 60)}` : `${Math.floor(n / 60)}:${pad(n % 60)}`);
 // 期間の名前に付ける説明（「14:00から」「翌4:00まで」「23:00からは決まらない」）
-export const cutText = ({ open, close, doubtFrom }) => [
+export const cutText = ({ open, close, doubtFrom, doubtUntil }) => [
   open === undefined ? '' : `${nice(open)}から`, close === undefined ? '' : `${nice(close)}まで`, doubtFrom === undefined ? '' : `${nice(doubtFrom)}からは公式の文から決まらない`,
+  doubtUntil === undefined ? '' : `${nice(doubtUntil)}までは公式の文から決まらない`,
 ].filter(Boolean).join('・');
 
 // ---- カレンダーの題が最後に描かれたページ・パターンの表のページの告知 ----

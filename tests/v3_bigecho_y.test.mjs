@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import * as L from '../scripts/v3/lib.mjs';
 import * as V from '../scripts/v3/bigecho.mjs';
 import { doubtsTable, readsLabel, readsUndated } from '../scripts/v3/bigecho/reading.mjs';
+import { classesIn, isPlanTable, readsRegular } from '../scripts/v3/bigecho/regular.mjs';
 import { restatesHours, withoutLongPlanSpans } from '../scripts/v3/bigecho/labels.mjs';
 
 const SHOPS = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/reading_20261224.json', import.meta.url), 'utf8')).shops;
@@ -303,4 +304,105 @@ test('曜日ごとの閉店時刻は、営業時間の欄と合うときだけ�
   const text = (hour) => `日曜・祝日は${hour >= 24 ? `翌${hour - 24}` : hour}時までとなります`;
   assert.ok(pricedDays(convert(say.note(after('be-1116'), text(close))), '2027-01-13').length > 40);
   assert.deepEqual(pricedDays(convert(say.note(after('be-1116'), text(close - 1))), '2027-01-13'), []);
+});
+
+// ---- 通常期のページの文の足し分（bigecho/regular.mjs）と、パック・フリータイムだけにすると言う文 ----
+
+test('30 分の利用をパック・フリータイムだけにすると言う文は、言い方を変えても、日付つき・通常の表のどちらでも 1 日も金額を出さない', () => {
+  const lines = ['フリータイムのみのご案内です', 'パックのみのご案内となります', 'フリータイム限定でのご案内となります', 'ご案内はフリータイムのみです', 'パックでのご案内となります', 'フリータイムでのご案内のみとさせていただきます',
+    '現在はフリータイムのみです', 'すべてのお客様はパックでのご利用となります', 'ご利用は3時間パックに限らせていただきます', 'フリータイムとパックのみの受付となります',
+    'フリータイムのみ！', 'フリータイムに限りご案内いたします', 'フリータイムにてご案内しております', '全室フリータイム制です', 'パック料金でのご案内となります', '2時間パックからのご案内となります', 'ご利用は2時間からとなります', '120分からのご利用となります',
+    '当店はフリータイム専門店です', 'フリータイム優先でご案内しております', 'ご案内はフリータイムとなります', 'フリータイム・パックをご利用ください', '全室パック料金となります'];
+  for (const line of lines) {
+    for (const add of [say.notice, say.note]) {
+      assert.deepEqual(pricedDays(convert(add(after('be-0411'), line)), '2027-01-13'), [], `be-0411 ${add.name} ${line}`);
+      assert.deepEqual(pricedDays(convert(add(source('be-0534'), line))), [], `be-0534 ${add.name} ${line}`);
+    }
+  }
+});
+
+test('期間の後の通常の表: 設備・商品・宣伝の決まった文では不明にしない。金額・日・営業を変える言い方にしたものは読まない', () => {
+  const usual = daily(convert(after('be-1172')), '2027-01-13', '2027-02-28');
+  assert.ok(usual.length > 40);
+  for (const line of ['最新漫画を多数入荷中♪', '現在、厨房機器不具合により一部メニューの提供が出来ない状況となります。', '--学生様にオススメ【学得パック】---', '▼詳しくは料金表をチェック▼',
+    'お一人様料金（学割、・シニア）は異なりますので詳細は店舗までお問合せください。', '土・日・祝日は3時間パック・5時間パックもご用意しておりますので 店舗まで問い合わせください']) {
+    assert.deepEqual(daily(convert(say.notice(after('be-1172'), line)), '2027-01-13', '2027-02-28'), usual, line);
+  }
+  for (const line of ['最新漫画を多数入荷中のため+50円', '現在、厨房機器不具合により全ての営業を休止しております', '復旧見込みが立っておらず、休業となります', '全7色で500円', '期間限定990円で全日実施中', '料金に関する重要なお知らせ',
+    'お一人様料金は異なりますので詳細は店舗までお問合せください', '土・日・祝日は3時間パック・5時間パックのみご用意しておりますので店舗まで問い合わせください', '月~木・金曜昼: 【通常料金】', '¥2,500から', '近隣ビッグエコーご利用をよろしくお願いいたします']) {
+    for (const add of [say.notice, say.note]) assert.deepEqual(pricedDays(convert(add(after('be-1172'), line)), '2027-01-13'), [], `${add.name} ${line}`);
+  }
+});
+
+test('前後の文が決まっているときだけ読む文は、2 回目の前後が決まっていなければ読まない', () => {
+  const reads = (text) => readsRegular('料金に関する重要なお知らせ', text);
+  assert.equal(reads('料金に関する重要なお知らせ\n1/20~2/10'), true);
+  for (const text of ['料金に関する重要なお知らせ\n1/20~2/10\n料金に関する重要なお知らせ\n値上げしました', '料金に関する重要なお知らせ\n値上げしました\n料金に関する重要なお知らせ\n1/20~2/10']) assert.equal(reads(text), false, text);
+});
+
+test('期間の行の続き（「は年末料金となります」「月~木・金曜昼: 【通常料金】」）は、期間がすぐ前にあるときだけ読み、その期間は不明のまま', () => {
+  for (const text of ['2027年1月20日~2月10日\nは年末料金となります', '1/20~2/10 ・月~木・金曜昼: 【通常料金】', '料金に関する重要なお知らせ\n1/20~2/10']) {
+    const row = convert({ ...after('be-1172'), notice: text });
+    assert.equal(tableOn(row, '2027-01-19'), 0, text);
+    for (const day of ['2027-01-20', '2027-02-01', '2027-02-10']) assert.ok(!Number.isInteger(tableOn(row, day)), `${text} ${day}`);
+  }
+});
+
+test('区分の金額を変えると言う文は、足した額を計算せず、その区分の列だけを不明にする', () => {
+  const day = '2027-01-18';
+  const all = ['学生会員', '学生', '会員', 'シニア', '一般'];
+  const read = (row) => all.map((who) => price(row, day, 'OPEN', who));
+  const usual = read(convert(after('be-1172')));
+  const GUESTS = ['学生', 'シニア', '一般']; // 会員でない人の話は、会員でない学生・シニアにも当たりうる
+  const lines = [
+    ['会員登録されていない一般のお客様は、 上記料金より30分毎に+50円(税込)', GUESTS], ['会員でない学割料金は上記より+150円/30分でのご案内となります', ['学生']], ['一般利用の場合は上記とは異なります', GUESTS],
+    ['高校生料金も実施しております', ['学生会員', '学生']], ['大学生・専門学生はシニア料金と同額となっております', ['学生会員', '学生']], ['月~金の一般学生・シニアは210円 土・日・祝日の一般学生・シニアは280円', ['学生', 'シニア']],
+  ];
+  for (const [line, classes] of lines) {
+    assert.deepEqual([...classesIn(line)].sort(), [...classes].sort(), line);
+    assert.deepEqual(read(convert(say.notice(after('be-1172'), line))), usual.map((value, index) => (classes.includes(all[index]) ? '?' : value)), line);
+    // 表の注記にあれば、会員の料金だと言う文として学生・シニアの列も不明になることがある（memberOnlyClasses）。会員の列は変わらない
+    const noted = read(convert(say.note(after('be-1172'), line)));
+    assert.ok(classes.every((who) => noted[all.indexOf(who)] === '?') && noted[2] === usual[2] && noted.every((value, index) => value === '?' || value === usual[index]), `${line} ${noted}`);
+  }
+  // 見出し（h3・時間帯・題・列見出し）に書いてあっても、注記・お知らせと同じ
+  const put = {
+    heading: (section, line) => { section.heading += ` ※${line}`; },
+    time: (section, line) => { section.time += ` ※${line}`; },
+    title: (section, line) => { section.title += ` ※${line}`; },
+    header: (section, line) => { section.header = section.header.map((cell, index, list) => (index === list.length - 1 ? `${cell} ※${line}` : cell)); },
+  };
+  for (const [where, write] of Object.entries(put)) {
+    for (const [line, classes] of [lines[0], lines[2], lines[3], ['一般利用の場合は上記の2倍です', null]]) {
+      const shop = after('be-1172');
+      const { heading } = shop.sections.find(isSlot);
+      const targets = where === 'heading' ? shop.sections.filter((section) => section.heading === heading) : [shop.sections.find(isSlot)];
+      for (const section of targets) write(section, line);
+      const row = convert(shop);
+      if (classes) assert.deepEqual(read(row), usual.map((value, index) => (classes.includes(all[index]) ? '?' : value)), `${where} ${line}`);
+      else assert.deepEqual(pricedDays(row, '2027-01-13'), [], `${where} ${line}`);
+    }
+  }
+  // 区分の決まらない・形の違う文は、今までどおり店ごと不明
+  for (const line of ['会員のお客様は、上記料金より30分毎に+50円(税込)', '上記料金より30分毎に+50円(税込)', '会員でない一般料金は上記より+150円/30分でのご案内となります', '一般利用の場合は上記の2倍です', '会員料金は上記とは異なります', '高校生料金は500円です',
+    '月~金の会員は210円', '大学生・専門学生はシニア料金と異なります']) {
+    assert.equal(classesIn(line), null, line);
+    for (const add of [say.notice, say.note]) assert.deepEqual(pricedDays(convert(add(after('be-1172'), line)), '2027-01-13'), [], `${add.name} ${line}`);
+  }
+});
+
+test('30 分と同じ見出しに並ぶパックの表の利用時間・人数の文は、その表の注記でだけ読む。お知らせと 30 分表の注記では読まない', () => {
+  const pack = (note) => ({ heading: 'おひとり様30分室料(税込)', time: '早割パック', title: '3時間ドリンクバー付き', note, header: ['', '月～金・祝前日', '土・日・祝日'], rows: [['会員', '800円', '1,100円']] });
+  const usual = daily(convert(after('be-1172')), '2027-01-13', '2027-02-28');
+  const slots = after('be-1172').sections.filter(isSlot);
+  assert.ok(isPlanTable(pack('')) && !slots.some(isPlanTable));
+  for (const line of ['ご入室から最大3時間ご利用いただけます。', '延長の場合は通常料金でのご案内となります', '月～金・祝前日は15:00～22:00まで、土・日・祝日は12:00～20:00までのご利用となります。', '24:00～翌6:00までご利用いただけます', 'お二人様以上から受付しております']) {
+    const packed = { ...after('be-1172') };
+    packed.sections = [...packed.sections, pack(line)];
+    assert.deepEqual(daily(convert(packed), '2027-01-13', '2027-02-28'), usual, line);
+    for (const add of [say.notice, say.note]) assert.deepEqual(pricedDays(convert(add(after('be-1172'), line)), '2027-01-13'), [], `${add.name} ${line}`);
+    assert.equal(readsRegular(line, line, slots[0]), false, line);
+  }
+  // パックの表にあっても、室料・営業の話は読まない
+  for (const line of ['30分料金は+50円となります', '当面のあいだ休業いたします', '30分料金も同額の800円となります']) assert.deepEqual(pricedDays(convert({ ...after('be-1172'), sections: [...after('be-1172').sections, pack(line)] }), '2027-01-13'), [], line);
 });

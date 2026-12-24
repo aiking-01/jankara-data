@@ -15,6 +15,7 @@
 // 日付を書いた営業時間（「12月31日は18時まで」）は、今までどおり告知の期間として maneki.mjs が扱う。店の id は見ない。
 import { addDays, dayNumber, dedupeTables, isDate, WEEK } from '../lib.mjs';
 import { nationalHolidays } from '../common.mjs';
+import { earlyCloses, opensLater, saysLastEntry, skipsDays, unreadClosing } from './closing.mjs';
 
 const S = String.raw;
 const DAY = 1440;
@@ -28,7 +29,7 @@ const kanjiNumber = (text) => { const [, tens, one] = /^(二?十)?(.?)$/.exec(te
 // 時刻の書き方をそろえる: 正午・午後1時・PM1:00・1:00PM・夜10時・翌日5時・翌五時・9時30分、時刻や日付の間のハイフン
 const HALF_HOUR = { am: (n) => (n === 12 ? 0 : n), pm: (n) => (n < 12 ? n + 12 : n), 夜: (n) => (n >= 5 && n <= 12 ? n + 12 : n), 昼: (n) => (n <= 5 ? n + 12 : n) };
 const halfOf = (mark) => (/^(?:AM|午前)$/i.test(mark) ? 'am' : /^(?:PM|午後)$/i.test(mark) ? 'pm' : /昼/.test(mark) ? '昼' : '夜');
-const tidy = (raw) => flat(String(raw ?? '').normalize('NFKC')
+export const tidy = (raw) => flat(String(raw ?? '').normalize('NFKC')
   .replace(/(?<=\d:\d{2}|\d時半?)\s+(?=\d)/g, '、') // 「12/31 9:00～20:00（改行）1/1 12:00～翌5:00」の改行を消すと「20:001/1」になり、2 つ目の日付が読めない
   .replace(/(?<![\d/])(\d{1,2}\/\d{1,2})\s+(?=\d)/g, '$1の')) // 「12/31 11:00」の空白を消すと「3111:00」になる
   .replace(/(?:二?十[一二三四五六七八九]?|[二三四五六七八九]|(?<=翌朝?|深夜|午前|午後)一)(?=時)/g, (text) => String(kanjiNumber(text)))
@@ -37,7 +38,8 @@ const tidy = (raw) => flat(String(raw ?? '').normalize('NFKC')
   .replace(/(?<![\d:])(\d{1,2})(:\d{2}|時半?)?(AM|PM)(?![\dA-Z])/gi, (_, hour, rest, mark) => `${HALF_HOUR[halfOf(mark)](Number(hour))}${rest ?? '時'}`)
   .replace(/(?<![A-Z])(AM|PM|午前|午後|夕方?|夜|深夜|お?昼)の?(翌?)(\d{1,2})(?=[:時])/gi, (_, mark, next, hour) => `${next}${HALF_HOUR[halfOf(mark)](Number(hour))}`)
   .replace(/(?<=:\d{2}|時半?)[-‐‑−–—―ー](?=(?:翌|朝|深夜|夜)*\d{1,2}[:時])/g, '~')
-  .replace(/(?<=\d日?(?:\([^()]*\))?)[-‐‑−–—―](?=\d{1,2}[/月])/g, '~');
+  .replace(/(?<=\d日?(?:\([^()]*\))?)[-‐‑−–—―](?=\d{1,2}[/月])/g, '~')
+  .replace(/(?<![\d./月~]|\d:)(\d{1,2})[~\-‐‑−–—―](?=翌?朝?\d{1,2}時(?!間))/g, '$1時~'); // 「17~24時」: 前の数字も時刻
 const minutesOf = (clock) => Number(clock.slice(0, -3)) * 60 + Number(clock.slice(-2));
 const show = (n) => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
 const weekdayOf = (date) => WEEK[(new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7];
@@ -63,7 +65,8 @@ const openOf = (text) => { const clock = clockOf(text); return clock && !clock.n
 
 // ---- 曜日 ----
 
-const ONE_DAY = S`(?:祝日?前日?|祝中日|祝日?|平日|週末|連休|全日|毎日|年末年始|[月火水木金土日](?:曜日?)?)`;
+// 並びの読み方が 1 通りになるように書く（closing.mjs の WEEKDAY と同じ理由）
+const ONE_DAY = S`(?:祝日?前日?|祝中日|祝日?(?!前)|平日|週末|連休|全日|毎日|年末年始|[月火水木金土](?:曜日?)?|(?<!祝|祝前|曜)日(?:曜日?)?)`;
 const DAYS = S`【?${ONE_DAY}(?:[~・、,と&/]?${ONE_DAY})*】?`;
 const JA = { 月: 0, 火: 1, 水: 2, 木: 3, 金: 4, 土: 5, 日: 6 };
 // 曜日の並び → { sure: 確かに当たる曜日・hol・pre_hol・all, maybe: 当たるかもしれないもの }
@@ -105,7 +108,8 @@ function windowOn(items, date) {
   let found = sure.length ? [...sure, ...maybe] : maybe.length ? items : [];
   if (hol !== pre && WEEK.indexOf(day) < 4 && sure.length) {
     const special = sure.filter((item) => item.days.sure.has(hol ? 'hol' : 'pre_hol'));
-    if (special.length) found = special;
+    // 「全日」の項目は祝日にも当たる
+    if (special.length) found = [...special, ...sure.filter((item) => item.days.sure.has('all') && !special.includes(item))];
   }
   if (!found.length) return null;
   // through: 24 時間営業・「通し」。until: 「24時間営業(7:00~翌7:00)」の終わり
@@ -157,21 +161,37 @@ const TOPIC = S`(?:朝うた|昼うた|フリータイム|(?<![A-Z])FT|まふ|ZE
 // 「朝うたは」「まふ」実施中」「フリータイムは毎日」: 時刻のすぐ前までが、その話の続き
 const TOPIC_BEFORE = new RegExp(S`${TOPIC}[^\d、。]?(?:\([^()]*\))?(?:実施中|開始|終了|時間|限定|のふり幅|室料|無料|オーダー制|最大|通常|朝|[」』】"”)はのがを、:・]|${DAYS})*$`, 'i');
 const TOPIC_AFTER = new RegExp(S`^[^。!?]{0,40}?${TOPIC}`, 'i');
+const TOPIC_ALSO = new RegExp(S`^(?!の)[^。!?]{0,40}?${TOPIC}[」』】]?も`, 'i'); // 「毎日翌2時まで フリータイムも実施中」: 時刻は店の話
 // 年齢の決まり（「16歳未満は18時まで」「22時以降18歳未満の方は入店できません」）
 const AGE_BEFORE = /(?:\d歳(?:未満|以下)|お子様(?:連れ)?|未成年|(?:小|中|高校?)学?生(?:以下)?)(?:の方|のお客様|のみ)?(?:のご?利用|のご?入店)?[はも、]*$/;
 const AGE_AFTER = /(?:以降|以後)(?:は|の)?、?\d{2}歳(?:未満|以下)/;
 // 宣伝・混み具合（「18時以降がかなりお得!!」「19時~23時は混み合います」）
 const PROMO_AFTER = /^(?:の時間帯?)?[がはも]?(?:かなり|とっても|とても|さらに|超|大変|特に|比較的)*(?:お得|おトク|オトク|おすすめ|オススメ|混み?合|混雑|空いて)/;
 const MORNING_SONG = new RegExp(S`朝うた[」』】]?は?(?:${DAYS})?$`);
+// 朝に開いて夜中まで続く範囲（「朝9時~翌2時 フリータイム実施中」）は、どのプランの時間でもなく店の営業時間
+const SHOP_LONG = (span) => {
+  const [open, close] = [...span.matchAll(new RegExp(CLOCK, 'gi'))].map(([text]) => text);
+  return close !== undefined && (openOf(open) ?? DAY) < 11 * 60 && closeOf(close, openOf(open)) >= DAY;
+};
 // 1 つの時刻（範囲なら両方）を、前後の文字から営業時間の話でないと言えるか。after は次の時刻まで
 function otherTopic(span, before, after, lastSentence) {
+  if (SHOP_LONG(span)) return false;
   // 「朝うた毎日8:00~12:00にて営業中!!」。昼までに終わるものだけ
   if (MORNING_SONG.test(before) && /^(?:に|で|にて)営業中[!。♪☆★]*$/.test(after)) return Number(/~(\d{1,2})[:時]/.exec(span)?.[1] ?? 99) <= 14;
   if (HOURS_WORD.test(after)) return false;
   if (PROMO_AFTER.test(after) || TOPIC_BEFORE.test(before) || AGE_BEFORE.test(before) || AGE_AFTER.test(span.slice(-2) + after.slice(0, 12))) return true;
   if (HOURS_WORD.test(before)) return false;
-  return TOPIC_AFTER.test(after) || /(?:歳の方は|空きがあれば)$/.test(before) || /^の時間に.*登場/.test(after)
-    || (new RegExp(TOPIC, 'i').test(lastSentence) && /^(?:(?:制限なく)?ご?利用|(?:毎日|全日)?実施中)/.test(after));
+  // 「当面の間、翌2時までとさせていただきます(フリータイムは…)」「毎日12:00~24:00 ご予約はお電話で」: 後ろのプラン・予約の話は別の話
+  // 「12:00~24:00 フリータイム実施中」: 何の時間とも書かずに始まり、夕方より前から夜中まで続く範囲
+  if (/^(?:毎日|全日|ご利用可能時間)?$/.test(before) && !new RegExp(TOPIC, 'i').test(lastSentence)) {
+    const [open, close] = [...span.matchAll(new RegExp(CLOCK, 'gi'))].map(([text]) => text);
+    if (close !== undefined && (openOf(open) ?? DAY) < 18 * 60 && closeOf(close, openOf(open)) >= DAY) return false;
+  }
+  if (!new RegExp(TOPIC, 'i').test(before) && (/^(?:\([^()]*\))?(?:の?ご?利用)?と(?:させて|なり|なっ|いたし|致し)/.test(after) || (/まで$|~./.test(span) && /^[^。!?、\d]{0,4}?ご?予約は/.test(after)))) return false;
+  // 「18時以降、平日2時間室料0円コース」「まふ(金・土の夜23時以降)」: 営業の語が無い文の「○時以降」は、プランの始まり（閉まる話なら closing.mjs が店ごと止める）
+  if (/(?:以降|以後)$/.test(span) && !HOURS_WORD.test(lastSentence) && new RegExp(TOPIC, 'i').test(lastSentence + before + after)) return true;
+  return (TOPIC_AFTER.test(after) && !TOPIC_ALSO.test(after)) || /(?:歳の方は|空きがあれば)$/.test(before) || /^の時間に.*登場/.test(after)
+    || (/[~]|から/.test(span) && new RegExp(TOPIC, 'i').test(lastSentence) && /^(?:(?:制限なく)?ご?利用|(?:毎日|全日)?実施中)/.test(after));
 }
 const SPAN_TOKEN = new RegExp(S`${CLOCK}(?:${RANGE}(?:${CLOCK})?)?(?:まで|以降)?`, 'gi');
 // 営業時間の話でない時刻を「□」にする。区切りは「、」まで（「フリータイムは翌2時まで、お店は翌3時まで営業」）。「は、」は切らない
@@ -236,7 +256,8 @@ export function newsHours(raw) {
       const span = spanOf(m[2]) ?? { open: null, close: null };
       const last = items.at(-1);
       // 「月~木13時オープン、0時閉店」: 曜日の無い後の時刻は、前の曜日のもの
-      if (m[1] || !last) items.push({ days: daysOf(m[1] ?? '全日'), ...span });
+      // 「土日祝は8時オープン!営業時間9:00~翌2:00」: 「営業時間」で始まり曜日の無い時刻は、全部の日のもの
+      if (m[1] || !last || /^営業時間/.test(m[0])) items.push({ days: daysOf(m[1] ?? '全日'), ...span });
       else if (readable(span)) Object.assign(last, { open: Math.max(last.open, span.open), close: Math.min(last.close, span.close) });
       else last.open = null;
     }
@@ -320,6 +341,8 @@ function datesIn(text, near) {
   const list = [...text.matchAll(/(~|から)?(?:(?:20\d{2}年)?(?:(\d{1,2})月)?(\d{1,2})日|(\d{1,2})\/(\d{1,2}))/g)];
   let month = null;
   const read = list.map((m) => { month = m[2] ?? m[4] ?? month; return { range: Boolean(m[1]), month: m[2] ?? m[4] ?? null, day: Number(m[3] ?? m[5]) }; });
+  // 「12月31日・1日」: 月の無い日が前の日より小さければ、次の月
+  read.forEach((item, i) => { const last = read[i - 1]; if (!item.month && !item.range && !read[i + 1]?.range && last?.month && item.day < last.day) item.month = (Number(last.month) % 12) + 1; });
   read.forEach((item, i) => {
     const next = read[i + 1];
     if (item.range) return;
@@ -342,7 +365,7 @@ function datesIn(text, near) {
 export function limits(raw, near) {
   const out = [];
   const whole = tidy(raw);
-  for (const part of whole.split(/[。!?★☆♪※]/)) {
+  for (const part of whole.split(/[。!?★☆♪※◆◇●■◎▼]/)) {
     const said = [...part.matchAll(/24(?:時間|h)営業/gi)].map((m) => part.slice(m.index + m[0].length));
     if (!said.length) continue;
     if (said.some((after) => ENDED.test(after))) { out.push(UNSURE); continue; }
@@ -445,6 +468,16 @@ const SAMPLE = Array.from({ length: 366 }, (_, i) => addDays('2026-01-01', i));
 export function narrowHours(row, shop, storeHours) {
   if (row.status !== 'priced') return row;
   const news = (Array.isArray(shop.news) ? shop.news : []).filter((notice) => typeof notice?.text === 'string' && notice.kind !== 'special-hours');
+  // 休み・閉まる時間・営業を限る話を読み切れていないお知らせ・欄があれば、どの日のどの時間かを決めない（行の hours を maneki.mjs が読み終えた店も同じ）
+  const readDay = Number.isInteger(shop.checked_at) ? new Date((shop.checked_at + 32400) * 1000).toISOString().slice(0, 10) : null;
+  const words = news.map((notice) => tidy(notice.text));
+  const written = typeof storeHours === 'string' ? tidy(storeHours) : '';
+  const unread = words.map((text) => unreadClosing(text)).find(Boolean) ?? unreadClosing(written, { field: true }) ?? skipsDays(words.join('。'))
+    ?? news.map((notice) => opensLater(tidy(notice.text), [notice.date, readDay].filter((date) => isDate(date ?? '')).sort().at(-1))).find(Boolean);
+  if (unread) return { undatable: `closing-unread ${unread}` };
+  if (row.last_entry === undefined && (words.some((text) => saysLastEntry(text)) || saysLastEntry(written, { field: true }))) {
+    row = { ...row, last_entry: '?' };
+  }
   const span = { from: row.notices?.[0]?.from ?? null, to: row.notices?.[0]?.to ?? null };
   const reference = span.from && span.to ? dayNumber(span.from) : Number.isInteger(shop.checked_at) ? Math.floor((shop.checked_at + 32400) / 86400) : null;
   const nearest = (base, low, high) => (month, day) => (base === null ? null : [-1, 0, 1].map((n) => dateText(new Date(base * 86400000).getUTCFullYear() + n, month, day))
@@ -455,6 +488,12 @@ export function narrowHours(row, shop, storeHours) {
   const records = own ? [] : news.map((notice) => ({ ...newsHours(notice.text), text: notice.text, date: isDate(notice.date ?? '') ? notice.date : null })).filter((item) => item.items);
   const datedHours = own ? [] : news.flatMap((notice) => withoutDated(notice.text).dated.map((item) => (
     { ...item, dates: datesIn(item.days, nearest(isDate(notice.date ?? '') ? dayNumber(notice.date) : null, 0, NEWS_NEAR)), text: notice.text }))).filter((item) => item.dates.size);
+  // 「1月6日(水)は朝5時閉店」: 1/5 の夜の続きも 5 時まで
+  if (!own) for (const notice of news) for (const { days, clock } of earlyCloses(tidy(notice.text))) {
+    const dates = datesIn(days, nearest(isDate(notice.date ?? '') ? dayNumber(notice.date) : null, 0, NEWS_NEAR));
+    for (const date of [...dates]) dates.add(addDays(date, -1));
+    if (dates.size) datedHours.push({ dates, open: 0, close: closeOf(clock), text: notice.text });
+  }
   const renewed = own ? [] : news.map(renewedOf).filter(Boolean);
   const field = pageHours(storeHours);
   const page = field?.unclear || field?.allDay ? null : field;
@@ -469,8 +508,13 @@ export function narrowHours(row, shop, storeHours) {
   const allLimits = [...pdfLimits, ...newsLimits, ...(field?.unclear ? [UNSURE] : [])].filter((limit) => !(field?.allDay && limit.dated));
   if (!records.length && !datedHours.length && !page && !star && !allLimits.length) return row;
 
-  const ends = allLimits.length ? planEnds(shop) : new Map();
-  const repeated = allLimits.length && !ends.size ? repeatedEnds(shop) : 0;
+  // 「金・土は翌5時まで営業」だけで、月〜木の閉店がどの記録にも無い
+  const weekendOnly = (record) => record.items.some((item) => item.close < Infinity && item.close > DAY)
+    && !record.items.some((item) => ['all', ...WEEK.slice(0, 4)].some((key) => item.days.sure.has(key) || item.days.maybe.has(key)));
+  const partly = records.some(weekendOnly);
+  const seeEnds = allLimits.length > 0 || partly;
+  const ends = seeEnds ? planEnds(shop) : new Map();
+  const repeated = seeEnds && !ends.size ? repeatedEnds(shop) : 0;
   const used = new Set(); // 時間帯を変えたお知らせ
   // その日より前に出た、もう使わないお知らせか（後のお知らせで 24 時間営業になった）
   const outdated = (item, date, any) => Boolean(item.date) && renewed.some((later) => later.date > item.date && (later.since === null || (!any && date >= later.since)));
@@ -481,6 +525,7 @@ export function narrowHours(row, shop, storeHours) {
     const allDay = pdfLimits.some((limit) => limit.dates.has(date)); // 日付で 24 時間営業と書いた日は、ふだんの営業時間より優先する
     const night = Math.max(...table.bands.map((band) => (band.to === 'CLOSE' ? MORNING : minutesOf(band.to))));
     let told = false;
+    const silent = []; // この日の閉店を書いていない、夜中の閉店のお知らせ
     const why = [];
     if (!allDay) {
       if (page) { open = Math.max(open, page.open); close = Math.min(close, page.close); told = page.close < Infinity; }
@@ -505,7 +550,7 @@ export function narrowHours(row, shop, storeHours) {
         // 書かれていない日の次の日に開店の時刻があれば、その開店より前（翌5時から）は営業していると言えない。24 時間営業・通しの日も、次の日が続きと書いていなければ同じ
         if (!today && next?.open > 0) last = MORNING;
         else if (today?.through && (!next || next.open > 0)) last = Math.max(MORNING, today.until);
-        else if (!today) continue;
+        else if (!today) { if (weekendOnly(record)) silent.push(record.text); continue; }
         told ||= Boolean(today) && (today.close < Infinity || today.through);
         why.push(record.text);
         open = Math.max(open, today?.open ?? 0);
@@ -513,12 +558,12 @@ export function narrowHours(row, shop, storeHours) {
       }
     }
     const limited = allLimits.filter((limit) => !outdated(limit, date, any));
-    if (limited.length && !told) {
+    if ((limited.length || silent.length) && !told) {
       const on = (day) => limited.some((limit) => limitedOn(limit, day));
       const start = Math.max(...table.bands.map((band) => minutesOf(band.from)).filter((from) => from < DAY));
       const known = Math.max(start, ends.get(/([A-Z]|通常\d?|週末)$/.exec(String(label ?? '').replace(/（.*$/, ''))?.[1]) ?? repeated);
       const last = !on(date) ? known : on(addDays(date, 1)) ? Infinity : Math.max(known, MORNING);
-      if (last < Math.min(close, night)) limited.forEach((limit) => { if (limit.text) why.push(limit.text); });
+      if (last < Math.min(close, night)) why.push(...limited.map((limit) => limit.text).filter(Boolean), ...silent);
       close = Math.min(close, last);
     }
     return { open, close, why };

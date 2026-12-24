@@ -2,11 +2,12 @@
 //
 // 決まり: 決まらない時間・日だけを "?" にし、決まる所の金額はそのまま使う。店の id では分けない。
 //   1. 昼通常と夜通常の時間帯が重なる表（昼 11:00〜20:00 と夜 18:00〜翌5:00）: 重なる時間はどちらの料金か書いていないので "?"
-//   2. 平日だけ開店が遅い・閉店が早い表: 平日の時間帯を、書かれた時刻で切る。「平日」が祝日・年末年始（12/29〜1/3）を含むかは書いていないので、その日は "?"
+//   2. 平日だけ開店が遅い・閉店が早い表: 平日の時間帯を、書かれた時刻で切る。「平日」が祝日・年末年始（12/29〜1/3）を含むかは書いていないので、その日は時間の違う所だけ "?"
 //   3. 期間を書いた閉店の時刻: 書かれた日の時間帯を、その時刻で切る
 
+import { eitherWay } from './cell-times.mjs';
+
 const LATE = 1440;
-const HOURS_UNKNOWN = '営業時間が公式の文から決まらない日';
 const minutes = (clock) => (/^\d/.test(clock) ? Number(clock.slice(0, -3)) * 60 + Number(clock.slice(-2)) : Infinity);
 const norm = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
 
@@ -31,7 +32,7 @@ export function splitOverlap(out) {
 // 「平日」の日の時間帯を cut（{ open } か { close }。分）で切る決まり（notes.mjs の dayCuts が使う）
 const weekdayRule = (cut) => ({
   labels: [],
-  at: ({ weekday, holiday, yearEnd }) => (weekday < 1 || weekday > 5 ? null : holiday || yearEnd ? { unknown: HOURS_UNKNOWN } : cut),
+  at: ({ weekday, holiday, yearEnd }) => (weekday < 1 || weekday > 5 ? null : holiday || yearEnd ? eitherWay(cut) : cut),
 });
 
 // 行の名前「昼(平日15時開店)通常」「夜(平日29時閉店)通常」。{ name, weekday } か null

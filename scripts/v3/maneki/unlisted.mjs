@@ -118,9 +118,18 @@ const WEEKDAY_HOURS = /\(平日\d{1,2}時(?:開店|閉店)\)|(?:開始|終了)�
 const DAY_NAME = /^(?:土日|平日|週末)?(?:昼|夜|深夜)?(?:平日|週末)?(?:フリータイム|フリータイ|フリー|\d時間パック|\d時間P|まふ)$|^朝うた土日祝のみ$/;
 const DAY_TIME = new RegExp(S`^(?:月~金${CLOCKS}土日${CLOCKS}|${CLOCKS})(?:${CLOCKS}|平日${CLOCKS}週末${CLOCKS}|${CLOCKS}\(平日\)${CLOCKS}\(土日祝\))?(?:\((?:週末|週末・年末年始|平日は|日・祝は)${CLOCKS}{1,2}\))?$`);
 
+// マスの中で折り返した文（「土日は実」「施無し」）は、行ごとにつなぐと隣の列の文字と混ざって読めない。列ごとにつないだ文が、どの列でも、金額か、
+// 「（日・曜日は）実施無し」だけのときに読む（金額・時刻・料金の話がある列が 1 つでもあれば読まない）
+const NOT_OFFERED_CELL = new RegExp(S`^(?:(?:(?:${DATE}|平日|週末|年末年始|祝前日?|祝日?|[月火水木金土日])[・、~]?)+は?)?(?:未実施|実施無し|実施なし|なし)$`);
+function notOfferedByColumn(tokens, centers) {
+  const nearest = (token) => centers.reduce((best, x, i) => (Math.abs(x - centerX(token)) < Math.abs(centers[best] - centerX(token)) ? i : best), 0);
+  const columns = centers.map((_, i) => tokens.filter((token) => nearest(token) === i));
+  return columns.every((own) => own.every(plainAmount) || NOT_OFFERED_CELL.test(linesOf(own).join('').replace(/[〜～]/g, '~')));
+}
+
 // 載せないプランの行の中の、読んでよいと決めていない文。無ければ null。rowOf は文字のある載せない行。left は表の注記として読む文字、
 // read は見出し・営業時間として読んだ文字（どちらもここでは見ない）。行の端に掛かって、どの欄の文字としても読まれなかった文字もここで確かめる
-export function planRowNote({ rows, skipped, tokens, rowOf, left, read, timeLeft, unitLeft, colLeft, colRight, firstStart }) {
+export function planRowNote({ rows, skipped, tokens, rowOf, left, read, timeLeft, unitLeft, colLeft, colRight, firstStart, centers = [] }) {
   const aside = new Set([...left, ...read, ...sentenceTokens(tokens, firstStart)]);
   const regionOf = (token) => {
     const x = centerX(token);
@@ -138,7 +147,7 @@ export function planRowNote({ rows, skipped, tokens, rowOf, left, read, timeLeft
     if (inside('outside').length) return inside('outside')[0].text;
     for (const region of ['name', 'time', 'unit', 'cell']) {
       const lines = linesOf(inside(region));
-      if (lines.join('').replace(KNOWN[region], '')) return lines.join(' ');
+      if (lines.join('').replace(KNOWN[region], '') && !(region === 'cell' && centers.length && notOfferedByColumn(inside(region), centers))) return lines.join(' ');
       // 名前・時間帯・単位の欄の日付と、決まった形でない曜日・期間の語は、その日の店の営業時間や料金の話かもしれない
       const text = lines.join('').replace(/[〜～]/g, '~').replace(WEEKDAY_HOURS, '');
       if (region !== 'cell' && (dayTalk(text) || says(inside(region).filter((token) => !WEEKDAY_HOURS.test(token.text)), dayTalk)) && !(region === 'name' && DAY_NAME.test(text)) && !(region === 'time' && DAY_TIME.test(text))) return lines.join(' ');
@@ -169,21 +178,85 @@ export function planRowNote({ rows, skipped, tokens, rowOf, left, read, timeLeft
 // 載せないプランだけの注記（「※土日祝は昼フリータイムではなく、3時間パックとなります」）の読んでよい語。文は ※ と「。」で分け、
 // どの文にもプランの名前があり、この語だけでできていること。1 つの文の終わり（「…となります」「…未実施」）のあとに別の話が続く文、
 // 日を料金の区分に当てる文（「12/31はD」）は読まない。readable はほかの読み方で読める文、plan は載せないプランの名前
-const NOTE_WORDS = words(S`(?:昼|夜|深夜)(?=フリー|FT|まふ|\d時間パック)`, S`小中(?=料金)`, S`黒(?=[A-Z])`, S`(?:ご?利用|未実施|混雑)時`, S`時間を制限`, S`に限り|において`, OFFERED, S`ドリンクバー(?:コース|制)?`, S`室料(?=込み|\d+円を|0円|無料)`, S`混雑(?:状況|時)?`, S`(?:先着)?組数制限|組数|先着順|利用制限|制限|状況`, S`可能性|可能|延長可否|変更`, S`家族割|学割|保護者同伴|会員限定|適用`,
+const NOTE_WORDS = words(S`(?:昼|夜|深夜)(?=フリー|FT|まふ|\d時間パック)`, S`小中(?=料金)`, S`黒(?=[A-Z])`, S`(?:ご?利用|未実施|混雑)時`, S`時間を制限`, S`に限り|において`, OFFERED, S`ドリンクバー(?:コース|制)?`, S`室料(?=込み|\d+円を|0円|無料)`, S`混雑(?:状況|時)?`, S`(?:先着)?組数制限|組数|先着順|利用制限|制限|状況`, S`可能性|可能|延長可否|変更|予告なく|ともに`, S`家族割|学割|保護者同伴|会員限定|適用`,
   S`お?客様|ご案内|ご利用|利用|直接|店舗毎|店舗|お問い合わせ|問い合わせ|その他|各時間帯|同様|運用|保証|保障|最大|二時間|関して|パターン|期間|表記|箇所`,
-  S`無実施|実施|中止|頂戴|料金`, S`させて|いただく|いただき|頂く|頂き|いたします|致します|しております|おります|おりません|ござい|あり|ある|なり|なく|なし|まで|から|より|ではなく|ください|くださいませ|ませ|ます|です|する|して|場合|及び|および|による|により|よって|によって|と|が|に|も|を|や|さ|れ|し|「|」`,
+  S`無実施|実施|中止|頂戴|料金`, S`させて|いただく|いただき|頂く|頂き|いたします|致します|しております|おります|おりません|ござい|あり|ある|なり|なる|なく|なし|まで|から|より|ではなく|ください|くださいませ|ませ|ます|です|する|して|場合|及び|および|による|により|よって|によって|と|が|に|も|を|や|さ|れ|し|「|」`,
   ...COMMON, LABEL);
 const SENTENCE_END = /(?:です|ます|ません|ください|くださいませ)(?!$|ので|[)」]|ませ|\([^()\d]*\)$)|(?:未実施|未実地|無実施|実施無し?|実施なし|中止)(?=\d|[月火水木金土日祝]|平日|週末|年末|連休|[A-Z])/;
 const DAY_TO_LABEL = /(?:\d日?|日|曜|末|始|祝|休)(?:は|も|が|[:~])?[A-Z](?:です|となります|になります)?$/;
-// 「まふは学生証の提示が必要です」: 主語がプランの名前だけで、ほかの主語・句・日・数字の無い文は、知らない語があってもそのプランだけの話
-const onePlan = (part, plan) => part.split('は').length === 2 && !/[、,\d]/.test(part) && !dayTalk(part) && plan.test(part.split('は')[0]) && !part.split('は')[0].replace(NOTE_WORDS, '');
-// 1 つの文に、プランの話と店全体の話（「12/31は18時まで、夜フリータイムは未実施」「まふは未実施、年末年始は料金変更」）が並ぶもの。「、」で区切り、プランの名前の無い
-// 句に日付・曜日と時刻か、料金・変更の話があれば、店全体の話かもしれないので読まない。ONE_PLAN はプランだけの話と決めた文（完全一致。日付は「#」）
-const ONE_PLAN = new Set(['金・土のまふは23:00~翌5:00、#~#まで23:00~翌5:00']);
-const sharedNote = (part, plan) => !ONE_PLAN.has(undated(part.trim())) && (/(?:^|は)料金[・、].*変更/.test(part)
-  || part.split(/、|,(?!\d)/).some((clause) => !plan.test(clause) && ((dayTalk(clause) && timeTalk(clause)) || /料金|変更/.test(clause))));
-export const planNote = (text, { readable, plan }) => text.split(/※|。/).filter(Boolean).every((part) => PLAN_NOTE_PARTS.has(part) || readable(`※${part}`) || readable(part)
-  || (plan.test(part) && (!part.replace(NOTE_WORDS, '') || onePlan(part, plan)) && !SENTENCE_END.test(part) && !DAY_TO_LABEL.test(part) && !sharedNote(part, plan)));
+// 「まふは学生証の提示が必要です」: 主語がプランの名前だけで「…が必要です」と言う、ほかの句・日・数字の無い文は、知らない語があってもそのプランだけの話
+const onePlan = (part, plan) => {
+  const [subject, rest, more] = part.split('は');
+  return more === undefined && plan.test(subject) && !marked(subject).replace('Ｐ', '') && /^[^、,\d]+が必要(?:です|となります)?$/.test(rest) && !dayTalk(rest) && !/中止|実施|なし|料金|変更/.test(rest);
+};
+// 1 つの文に、プランの話と店全体の話（「12/31は18時までとなり夜フリータイムは未実施です」「フリータイム未実施(12/31は18時まで)」「まふは未実施、12/31~1/3は600円」）が
+// 並ぶもの。句の切れ目では分けられないので、文を記号に直し、プランの名前に直接かかる日・時刻・金額・中止の語（BOUND）を取り除く。
+// 残りに日・時刻・金額・料金・変更・中止の語が 1 つでもあれば、店全体の話かもしれないので読まない。ONE_PLAN はプランだけの話と決めた文（完全一致。日付は「#」）
+const ONE_PLAN = new Set(['金・土のまふは23:00~翌5:00、#~#まで23:00~翌5:00', 'ドリンクバー580円、飲み放題フリー...A3,850円、B~D4,400円']);
+// 記号（文は NFKC なので、全角の英字は元の文に出てこない）: Ｐ プランの名前、Ｔ 時刻、Ｙ 金額、Ｄ 日・曜日・期間、Ｌ 料金の区分、Ｏ 実施、Ｎ 中止。長さ・人数は消す
+const MARKS = [
+  ['Ｐ', S`(?:昼|夜|深夜)?(?:フリータイム|フリー|FT|\d{1,2}時間(?:パック|P)|\d?HP|パック|まふ|ZEROカラ|ZERO|小中学生|小中料金|中学生|朝うた|飲み放題)(?:コース)?|家族割`],
+  ['Ｔ', S`翌朝?\d{1,2}(?::\d{2}|時(?!間))?|\d{1,2}(?::\d{2}|時(?!間))|翌`],
+  ['Ｙ', S`[¥\\]?\d{1,3}(?:,\d{3})+円?|\d+円|[¥\\]\d+|円`],
+  ['', S`\d{1,2}(?:時間|名様?|歳)(?:以上|以下|未満)?|DB`],
+  ['Ｄ', S`(?:20\d{2}年)?\d{1,2}月(?:\d{1,2}日?)?|\d{1,2}\/\d{1,2}|\d{1,2}日(?!間)|(?<=[,、・~])\d{1,2}(?=[,、・~の]|は)|\d{1,2}(?=・\d)|年末年始|年末|年始|連休|(?:(?:平日|週末|祝前日?|祝日?|(?<!料)[月火水木金土日])(?:曜日?)?)+`],
+  ['Ｌ', S`(?:パターン)?(?<![A-Za-z])黒?(?:[A-Z]|[A-H]+)(?![A-Za-z0-9])(?:パターン|期間)?`],
+  ['Ｎ', S`未実施|未実地|無実施|実施(?:なし|無し?)|実施(?:して)?おりません|中止|休止|お休み|なし|無し`],
+  ['Ｏ', S`実施(?:あり|して)?`],
+];
+const MARK = new RegExp(MARKS.map(([, words]) => `(${words})`).join('|'), 'g');
+const JOIN = S`(?:[~・/の]|と、?|や|及び|および)`; // 「、」と、つなぎの無い並びはまとめない（「夜フリータイムは金・土、12/31は18時まで」の 12/31 は、プランの日とは限らない）
+const symbols = (part) => part.replace(MARK, (...found) => MARKS[found.slice(1, 1 + MARKS.length).findIndex((word) => word !== undefined)][0])
+  .replace(/[「【〖]Ｐ[」】〗]/g, 'Ｐ').replace(/Ｄ\(Ｄ\)/g, 'Ｄ').replace(new RegExp(`Ｄ(?:${JOIN}Ｄ)+`, 'g'), 'Ｄ').replace(new RegExp(`Ｌ(?:[、,]?${JOIN}?Ｌ)+`, 'g'), 'Ｌ');
+// 日を料金の区分に当てる文（「12/31はD、フリータイムは未実施」「Dは12/31」「12/31(D)」）。「週末及びDパターン」「C、Dのまふ」は当てていない
+const assigns = (part) => new RegExp(S`Ｄ(?:の?期間中?|のみ|まで|から|より|以降|~|[のもが])*[はもが:(]*Ｌ|Ｌの?(?:期間)?[はもが:(]*Ｄ`).test(symbols(part).replace(new RegExp(`Ｄ${JOIN}Ｌ|Ｌ${JOIN}Ｄ`, 'g'), 'Ｄ'));
+const marked = (part) => symbols(part).replace(/Ｌ/g, 'Ｄ').replace(/\((Ｄ(?:[~・、,/]*Ｄ)*)\)/g, '$1').replace(new RegExp(`Ｄ(?:${JOIN}Ｄ)+`, 'g'), 'Ｄ')
+  .replace(/Ｐ(?:(?:[・、/]|と|や|及び|および)?Ｐ)*/g, 'Ｐ').replace(/Ｔ(?:(?:~|から)Ｔ)*(?:まで|から|より|~)?/g, 'Ｔ');
+const DAY_END = S`の?期間中?|に限り|以降|のみ|まで|から|より|~`;
+const DAYS_OF = S`Ｄ(?:${DAY_END}|[のはもが])*`;
+const BUSY = S`混雑(?:時|状況|緩和)?(?:の?(?:ため|場合)|によって?は?|において|[はに])*[、,]?`;
+// 日（の）プラン（は）日（は）、のあとに続く時刻・金額・実施・中止・料金の変更。「、」や「で」で切れた先の時刻・金額はプランにかからない。
+// プランより後ろの「、」で切れた日は、中止の語で終わるときだけプランの日とみなす。「12/31は週末、フリータイムは…」の「は」の後の日も取り除かない。
+// 「フリータイムも18時まで」は、店も 18 時までと読めるので取り除かない
+const BEFORE_PLAN = S`(?:Ｄ(?:${DAY_END}|[のもが])*[、,]?)*(?:${DAYS_OF}[、,]?)?(?:${BUSY})?`;
+const OF_PLAN = S`(?:${DAYS_OF}[、,]?)*(?:${BUSY}|予告なく|ともに|のご?利用は?|ご利用は?)?Ｎ(?:\(${DAYS_OF}Ｎ\))?|(?:(?:Ｄに限り(?=Ｄまで))?${DAYS_OF})?(?:Ｔの?[ＮＯ]?|(?:\(室料込み\)|室料)?Ｙ|室料無料|ＯＴ(?:\(税込み?Ｙ\)?)?|Ｏ|料金(?:[のがは]?変更)?|変更)|${DAYS_OF}`;
+const BOUND = new RegExp(S`${BEFORE_PLAN}Ｐ(?:に関して|ではなく|[はのがを])?(?:${OF_PLAN})?`, 'g');
+
+// 載せないプランだけの、決まった形の注記（文の全体がこの形のとき。日・時刻・料金の話が続けば当たらない）。小中学生の室料無料をしない日と、プランに付く飲み物
+const PLAN_DAYS = S`(?:(?:\d{1,2}月\d{1,2}日|\d{1,2}\/\d{1,2})(?:\([月火水木金土日祝]\))?(?:~(?:(?:\d{1,2}月)?\d{1,2}日|\d{1,2}\/\d{1,2})(?:\([月火水木金土日祝]\))?)?|年末年始)`;
+const NOT_HELD = S`(?:は|が)?(?:未実施|実施なし|実施しておりません)(?:です|となります)?`;
+const PLAN_FORMS = [
+  new RegExp(S`^(?:${PLAN_DAYS}[はの]、?)?小・?中学生(?:の?室料)?無料(?:コース)?${NOT_HELD}$`),
+  new RegExp(S`^小・?中学生(?:の?室料)?無料(?:コース)?は、?${PLAN_DAYS}${NOT_HELD}$`),
+  /^(?:(?:昼|夜|深夜)?フリータイム|\d時間パック|小中学生コース|ZEROカラ|まふ|朝うた)は、?(?:ドリンクバー(?:付き?|制)|ワンドリンク(?:オーダー)?制)(?:です|となります)?$/,
+];
+const planForm = (part) => PLAN_FORMS.some((form) => form.test(part.replace(/[〜～∼]/g, '~').replace(/^[※・]/, '')));
+// 「12/31は昼フリータイムまでの営業となります」「12/31は昼フリータイムまで」: プランの名前で店の終わりを言う文（プランの話ではない）
+const untilPlan = (part) => /Ｐ(?:の?(?:終了)?(?:時間帯?|時刻)?)まで/.test(symbols(part));
+
+export const sharedNote = (part) => !ONE_PLAN.has(undated(part.trim())) && (untilPlan(part) || assigns(part) || /[ＤＴＹＮＯ\dA-Z]|料金|変更|室料|無料|価格|有料|別途|割増|追加/.test(marked(part).replace(BOUND, '')));
+
+// 日付のあるお知らせ（自由な文）で、載せないプランの話のほかに、時刻・金額・料金・休みの話があるか。日付だけの残り（「7月4日より、ZEROカラの運用を一部変更」
+// 「2/15~混雑緩和のため、ZEROカラの保証時間が2時間」）は、始まりの日を言っているだけなので止めない。
+// 室料が「無料」「有料」と言う文は、ZEROカラ・小中学生コースの話（通常の部屋の料金は無料にならない）
+const NEWS_BOUND = new RegExp(S`${BEFORE_PLAN}(?:学生限定)?Ｐ(?:に関して|ではなく|[はのがを]、?)?(?:${OF_PLAN}|(?:の?運用|の?内容)[をの]?(?:一部)?変更|(?:${DAYS_OF})?(?:室料)?[はが]?有料)?`, 'g');
+const FREE_ROOM = /(?:Ｄの?)?室料[:はが]*(?:変わらず|完全)?(?:無料|有料)(?:\(※?料金はスタッフまで\))?/g;
+const NEWS_RISK = /[ＴＹＮ]|料金|価格|室料|変更|有料|別途|割増|割高|値上|値下|改[定訂]|追加|特別|早め|早く|早じまい|早仕舞|正午|お昼|[休閉]/;
+// おかしバーの料金（「中学生以上(13歳以上)770円、4~12歳(小学生)550円、3歳以下(未就学児)無料」）。前の文がおかしバーの話のときだけ
+const SNACK_PRICES = /^(?:(?:中学生以上|小学生|未就学児|\d{1,2}(?:歳?~\d{1,2})?歳(?:以上|以下|未満)?|\((?:小学生|未就学児|\d{1,2}歳(?:以上|以下|未満)?)\))+(?:税込)?(?:\d[\d,]*円(?:\(税込\))?|無料)[、,]?)+$/;
+export function sharedNews(text) {
+  const parts = text.replace(/[〜～∼]/g, '~').split(/[。!?♪☆★●■◆]+/).filter(Boolean);
+  const freePlan = /ZERO|中学生/.test(text);
+  return parts.some((part, i) => {
+    if (i && /おかしバー/.test(parts[i - 1]) && SNACK_PRICES.test(part)) return false;
+    if (planForm(part)) return false;
+    if (untilPlan(part)) return true;
+    const rest = marked(part.replace(/\(税込\)|税込/g, '').replace(/(?<![\d,])0円/g, '無料')).replace(NEWS_BOUND, '');
+    return assigns(part) || NEWS_RISK.test(freePlan ? rest.replace(FREE_ROOM, '') : rest);
+  });
+}
+export const planNote = (text, { readable, plan }) => text.split(/※|。/).filter(Boolean).every((part) => PLAN_NOTE_PARTS.has(part) || planForm(part) || readable(`※${part}`) || readable(part)
+  || (plan.test(part) && (!part.replace(NOTE_WORDS, '') || onePlan(part, plan)) && !SENTENCE_END.test(part) && !DAY_TO_LABEL.test(part) && !sharedNote(part)));
 // 同じ高さに並んだ文字を 1 つの文につなぐ。日付・曜日から始まり、プランの名前も続きの印（「、」「(」）も無い文字と、「…まで」のように言い切った日付・曜日の
 // 文字の次は、別の文かもしれないので ※ で分けておく（planNote がどちらも確かめる）
 export function noteText(tokens, plan) {

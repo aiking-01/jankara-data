@@ -298,3 +298,30 @@ test('昼と言える時刻が遅く、朝カラの最終受付・3 時間が入
     assert.ok(later.includes('30分') && later.includes('フリータイム'), end);
   }
 });
+
+test('休み・早じまい・その日だけの話の注記は、どの言い方でも金額を出さない（休みの日・時短の後に確定の金額を残さない）', () => {
+  for (const line of [
+    '元日はお休みさせていただきます', '元日はお休みをいただきます', '元旦はお休み', '火曜はお休みです', '日曜は早めに閉めさせていただきます', '大晦日は早じまいします', '12月31日は早仕舞いたします',
+    '三が日は休ませていただきます', '年末は早く閉めます', '当面お休みします', '臨時に閉めることがあります', '31日は貸切です', '24H営業', '金曜オールナイト', '土・日は混み合うため2時間制です', '月~木は会員限定です',
+    '毎週火曜日は清掃日です', '平日夜は、ドリンクバー+590円', '【ご利用時間】一般:22時まで', '【ご利用時間】中学生:18時まで 当店は22時まで', '【ご利用時間】高校生:22時まで(※12/31は18時まで)',
+    // 日・時期の語が無く、休み・閉め・開けだけを言う文
+    'お休みをいただく場合がございます', '都合により閉める場合がございます', '都合により開けられない場合がございます',
+    'しばらくの間ご利用いただけません', 'ハロウィンは全館貸しきり', '都合により貸しきり', 'バレンタインデーは特別価格', '年中無休(元日を除く)',
+  ]) {
+    for (const field of ['all_annotation_note', 'price_under_annotation_note']) {
+      const row = convertOne('cd-10342', withText(REAL()['cd-10342'], field, (text) => `${text}\n・${line}`));
+      assert.deepEqual([row.status, row.reason], ['unknown', 'notice_unclear'], `${field} ${line}`);
+    }
+  }
+});
+
+test('学生の区分と「○時まで」だけの行・ドリンクバーの追加額の行は、並び方が違っても読む（cd-10102 の 12 月初めの実文）', () => {
+  for (const line of ['【ご利用時間】中学生：18時まで　高校生：22時まで（※金土祝・祝前日は20時まで）', '【ご利用時間】小学生・中学生：18時まで', '【ご利用時間】中学生：18時まで　高校生・大学生：22時まで']) {
+    assert.equal(convertOne('cd-10342', withText(REAL()['cd-10342'], 'student_only_freetime_annotation_note', (text) => `${text}\n・${line}`)).status, 'priced', line);
+  }
+  assert.equal(convertOne('cd-10342', withText(REAL()['cd-10342'], 'all_annotation_note', (text) => `${text}\n・年中無休`)).status, 'priced');
+  const unread = (key, value) => hourEvidence([{ [key]: value }]).unread;
+  assert.equal(unread('drink_type_text', '平日夜は、ソフトクリーム付ドリンクバー＋590円\n学生会員はソフトクリーム付きドリンクバー無料'), null);
+  for (const line of ['土日祝は、ドリンクバー＋590円', '平日は、ソフトクリーム付ドリンクバー＋590円', '平日昼は、ドリンクバー＋500円/ソフトクリーム食べ放題＋100円', '金・土・祝前日は、ドリンクバー＋590円／ソフトクリーム食べ放題＋100円', '夜は、ドリンクバー無料']) assert.equal(unread('drink_type_text', line), null, line);
+  for (const line of ['土日祝は、ドリンクバー＋590円、18時まで', '平日は、休み', '土日祝は、600円', '12/31は、ドリンクバー＋590円/18時まで', '平日夜はお休み', '平日夜は、ソフトクリーム付ドリンクバー＋590円、18時まで', '日曜夜は休み']) assert.equal(unread('drink_type_text', line) !== null, true, line);
+});

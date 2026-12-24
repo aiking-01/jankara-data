@@ -8,6 +8,7 @@
 // token は PDF の文字 [文字, 左, 上, 右, 下]。店の id では分けない。
 
 import { addDays } from '../lib.mjs';
+import { closedInWeek } from './cell-times.mjs';
 import { withoutWeekdayHead } from './partial.mjs';
 
 const norm = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
@@ -135,6 +136,12 @@ function calendarText(notice, state) {
   // 日付の 1 つが見出しの字になっている週（「12/18 D C B …」で次の週が 12/20 から）: 日付だけ補い、見出しの数が合わないその週は読まない
   text = text.replace(/((?:\d{1,2}\/\d{1,2} ){5}(\d{1,2})\/(\d{1,2}) )((?:[A-H] ){8})(?=(\d{1,2})\/(\d{1,2}) )/g, (all, dates, m, d, labels, m2, d2) => (
     m === m2 && Number(d2) === Number(d) + 2 ? `${dates}${m}/${Number(d) + 1} ${labels}` : all));
+  // 休業日の分だけ見出しの足りない週。補った休業日は "?" にする
+  const week = closedInWeek(text, CLOSED_DAY);
+  if (week) {
+    text = week.text;
+    state.except.push(...week.days.map((day) => ({ from: day, to: day, day })));
+  }
   // 「昼A/夜B」の日: 表に無い字に置き換え、読んだ後に 18 時までと 18 時からの表を合わせる
   text = text.replace(/(?<= )昼([A-H])\/夜([A-H])(?= )/g, (all, day, night) => {
     const key = `${day}${night}`;
@@ -326,7 +333,7 @@ function tableTokens(source, state) {
     const [soon, late] = parts.map((part) => (part ? minutes(part[1]) : null));
     if (soon !== null && late !== null && soon < late && ['|', '平日|土日祝', '日~木|金・土'].includes(tags.join('|'))) {
       raw = replaced(without(raw, [night.ends[1], ...marks.flat()]), [[night.ends[0], retext(night.ends[0], parts[0][1])]]);
-      state.blanks.push({ from: soon, to: late });
+      state.blanks.push({ from: soon, to: late, tag: tags.join('|') });
     }
   }
   return raw;

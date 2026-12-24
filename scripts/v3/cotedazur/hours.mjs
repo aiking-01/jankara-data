@@ -60,15 +60,28 @@ const READ_FORMS = [
   { re: new RegExp(String.raw`^\(${DAY_WORD}は翌(${CLOCK})まで\)`), until: true },
 ];
 const TITLE_KEY = /^(?:freetime\d+_title|student_only_freetime\d+_text|asakara_text)$/;
-// ほかの欄（注記など）で読んでよい、時刻・営業の言葉のある行。開店・閉店を言っていない（学生の利用できる時間）
+// ほかの欄（注記など）で読んでよい、時刻・営業・日の言葉のある行。開店・閉店を言っていない（学生の利用できる時間、1 名での利用を断る場合がある話）
+const STUDENT = '(?:小学生|中学生|高校生|大学生|専門学生)';
 const READ_NOTES = [
   /^18歳未満\(高校生を含む\)の方の深夜のご利用はできません。?$/,
-  /^【ご利用時間】中学生:\d{1,2}時まで高校生・大学生・専門学生:\d{1,2}時まで\(※金土祝・祝前日は\d{1,2}時まで\)$/,
+  // 学生の区分と「○時まで」だけでできた行。区分の並び方は店によって違う（「中学生:18時まで 高校生:22時まで」）
+  new RegExp(String.raw`^【ご利用時間】(?:${STUDENT}(?:・${STUDENT})*:\d{1,2}時まで)+(?:\(※(?:祝前日|[月火水木金土日祝・])+は\d{1,2}時まで\))?$`),
+  /^年中無休(?:です|で営業(?:中|しております)?)?。?$/,
+  /^曜日・時間帯によって、ひとりカラオケのご利用をお断りさせていただく場合がございます。?$/,
 ];
+// 飲み物の欄（drink_type_text）で読んでよい、曜日・昼夜ごとのドリンクバーの追加額（「平日夜は、ソフトクリーム付ドリンクバー+590円」「土日祝は、ドリンクバー+590円/
+// ソフトクリーム食べ放題+100円」）。部屋の料金・営業時間は変わらない
+const DRINK_DAYS = String.raw`(?:(?:平日|週末|祝前日?|祝日?|[月火水木金土日](?:曜日?)?)[・~、]?)+`;
+const DRINK_ITEM = String.raw`(?:(?:ソフトクリーム付き?)?ドリンクバー|ソフトクリーム食べ放題)(?:\+\d+円|無料)`;
+const DRINK_LINE = new RegExp(String.raw`^(?:${DRINK_DAYS}(?:昼|夜)?|昼|夜)は、?${DRINK_ITEM}(?:/${DRINK_ITEM})*$`);
 // 自分の読み方が別にある欄（読めなければ cotedazur.mjs が不明にする）
 const OTHER_KEY = /^(?:label_name|start_date_time|end_date_time|switching_\w+)$/;
 // 時刻・営業を言っているかもしれない言葉（「3時間」「30分」の長さは除く。「24時間」は営業のこと）
-const HOUR_WORDS = /\d\s*:\s*\d|[\d一二三四五六七八九十]\s*時(?!間)|24\s*時間|営業|開店|閉店|開館|閉館|開場|閉場|休業|休館|定休|店休|OPEN|C[LO]*SE|オープン|クローズ|ラスト|\bAM|\bPM|午前|午後|正午|翌|朝|早朝|深夜|夜|終日|始発|終電|短縮|繰り?上げ|繰り?下げ|お昼|昼から/i;
+const CLOCK_WORDS = /\d\s*:\s*\d|[\d一二三四五六七八九十]\s*時(?!間)|24\s*(?:時間|H)|営業|[開閉休]|OPEN|C[LO]*SE|オープン|クローズ|オールナイト|ラスト|\bAM|\bPM|午前|午後|正午|翌|朝|早(?!割)|遅|深夜|夜|終|始発|短縮|時短|繰り?上げ|繰り?下げ|お昼|昼から|貸し?切|貸しき|受付|入店|退店|臨時/i;
+// 日・曜日・時期の言葉。時刻も営業の言葉も無い言い方（「元日はお昼寝会場になります」）でも、その日だけの話なら、金額をそのまま出せない。
+// 題名・受付の欄（TITLE_KEY）の「金曜:中学生・高校生限定」は、cotedazur.mjs がその欄の話として読むので見ない
+const DAY_WORDS = /曜|平日|週末|祝|毎週|[月火水木金土日]{2}|(?<!\p{L})[月火水木金土日](?=[・、,/~]|は)|\d\s*日(?!間)|元日|元旦|大晦日|大みそか|三が日|正月|年末|年始|お盆|GW|ゴールデンウィーク|クリスマス|ハロウィン|バレンタイン|特別(?:料金|価格|期間)|別料金|当面|当分|しばらく|本日|明日/iu;
+const saysHours = (key, line) => CLOCK_WORDS.test(line) || (!TITLE_KEY.test(key) && DAY_WORDS.test(line));
 
 const clockOf = (value) => minutesOf(...value.replace('翌', '').split(':'));
 
@@ -102,10 +115,10 @@ function readLine(key, raw) {
         break;
       }
     }
-  } else if (READ_NOTES.some((re) => re.test(line))) {
+  } else if (READ_NOTES.some((re) => re.test(line)) || (key === 'drink_type_text' && DRINK_LINE.test(line))) {
     line = '';
   }
-  return { ok: ok && !HOUR_WORDS.test(line), mornings };
+  return { ok: ok && !saysHours(key, line), mornings };
 }
 
 const linesOf = (value, key = '') => (typeof value === 'string' ? value.split(/\r?\n|<br\s*\/?>/i).map((line) => [key, line])

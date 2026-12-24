@@ -6,6 +6,7 @@
 // 見出しと営業時間の欄のどちらが正しいかは決めない。食い違わない店の行は変わらない。
 import * as B from '../../web/bigecho.js';
 import { clockToMinutes, labelToDays, minutesToClock } from '../lib.mjs';
+import { namedDays, unitsOf } from './sentences.mjs';
 
 const DAY = 1440;
 const NOON = 720;
@@ -48,7 +49,7 @@ function plain(text, range) {
 }
 const daysIn = (label) => new Set(label.replace(/曜日?/g, '').replace(/祝祭?日/g, '祝').replace(/祝前日/g, '祝前').match(/平日|全日|毎日|祝前|[月火水木金土日祝]/g));
 
-// 1 つの欄の端 { edges: [{ days, open } | { days, close, end }], left（端を外した残り） }。決められない端があれば null。
+// 1 つの欄の端 { edges: [{ days, open } | { days, close, end } | { days, gap: [始まり, 終わり] }], left（端を外した残り） }。決められない端があれば null。
 // range: { end（CLOSE なら null）, from（始まりの分。OPEN は 0）, late（終わりが翌日の時刻） }
 function edgesOf(text, range) {
   const edges = [];
@@ -57,8 +58,9 @@ function edgesOf(text, range) {
     const minutes = Number(h) * 60 + (m === '59' ? 60 : Number(m));
     const morrow = Boolean(next?.startsWith('翌'));
     const days = daysIn(label);
-    // 昼と夜の境目が曜日で変わる見出し（「18:00～CLOSE（土日は17:00～）」「OPEN～18:00（土日は17:00まで）」）は、境目の時間の金額を決められない
-    if (after && after !== 'まで' && !until && !morrow && range.from < NOON) edges.push({ days, open: minutes, start: range.from });
+    const gap = shiftOf({ days, minutes, until, next, after }, range);
+    if (gap) edges.push(gap);
+    else if (after && after !== 'まで' && !until && !morrow && range.from < NOON) edges.push({ days, open: minutes, start: range.from });
     else if ((after === 'まで' || (!after && (until || next))) && (range.end === null || range.late)) {
       edges.push({ days, close: morrow || minutes <= range.from ? (minutes % DAY) + DAY : minutes, end: range.end === null ? Infinity : range.end + DAY });
     } else failed = true;
@@ -70,33 +72,109 @@ function edgesOf(text, range) {
   return failed ? null : { edges, left };
 }
 
+// 昼と夜の境目が曜日で変わる見出し（「18:00～CLOSE（土日は17:00～）」「OPEN～18:00（土日は17:00まで）」）: 名指しの曜日の、2 つの境目の間だけ
+// 昼と夜のどちらの金額か決められない。土・日だけを名指しした見出しは祝日、金・土だけなら祝前日も、どちらの扱いか分からないので同じ
+function shiftOf({ days, minutes, until, next, after }, range) {
+  const starts = after && after !== 'まで' && !until && range.from >= NOON && minutes !== range.from;
+  const ends = (after === 'まで' || (until && !after)) && range.end !== null && !range.late && minutes > range.from;
+  if (next?.startsWith('翌') || !(starts || ends)) return null;
+  const mark = starts ? range.from : range.end;
+  const wide = new Set(days);
+  if (days.has('土') || days.has('日')) wide.add('祝');
+  if (days.has('金') || days.has('土')) wide.add('祝前');
+  return { days: wide, gap: [Math.min(minutes, mark), Math.max(minutes, mark)] };
+}
+
+// ---- 列見出しの時刻 ----
+
+const LAST_ENTRY = /最終受付(?:時間)?は?:?\d{1,2}:\d{2}(?:まで|迄)?|\d{1,2}:\d{2}(?:まで|迄)?最終受付/g;
+const EDGE_WORD = new RegExp(`(?<=^|[${SIDE}])~?(?:翌朝?|朝)?\\d{1,2}:\\d{2}(?:~|から|まで|迄)?(?=$|[${SIDE}])`, 'g');
+// 「金~日・祝前日」の間の曜日も入れる
+const columnDays = (label) => daysIn(label.replace(/([月火水木金土日])(?:曜日?)?[~-]([月火水木金土日])(?:曜日?)?/g, (_, from, to) => {
+  const at = WEEK.indexOf(from);
+  return Array.from({ length: (WEEK.indexOf(to) - at + 7) % 7 + 1 }, (_, i) => WEEK[(at + i) % 7]).join('・');
+}));
+// 列見出しの曜日の全部（区切りは「・」「、」「/」のどれでも、括弧で分かれていてもよい）。曜日が無い列・「週末」「連休」だけの列は、全部の日
+const HEAD_DAY = /祝|平日|[月火水木金土日]/;
+const headerDays = (z) => {
+  const label = z.replace(DATE, '\u0000').replace(DAY_OF_MONTH, '').replace(NOT_DAY, '');
+  return HEAD_DAY.test(label) ? columnDays(label) : new Set(['毎日']);
+};
+// 列見出しの中の、パック・フリータイムの時刻（「（フリータイムは5時まで）」）。「※8時まで」のような、列の曜日の時刻は残す
+const HEAD_PLAN = new RegExp(`(?:${PLAN_LABEL.source.replace('|限定', '')})[^※()]*(?:\\([^()]*\\))?[^※()]*`, 'g');
+
+// 時間帯 said が表の時間帯 range より細かいときの端（「18:00～CLOSE」の表の「18:00～7:59」）。境目が違えば null
+function narrower(said, range, days) {
+  const edges = [];
+  if (said.from !== range.from) {
+    if (range.from !== 0 || said.from >= NOON) return null;
+    edges.push({ days, open: said.from, start: 0 });
+  }
+  if (said.end !== range.end) {
+    if (range.end !== null || said.end === null) return null;
+    edges.push({ days, close: said.late ? said.end + DAY : said.end, end: Infinity });
+  }
+  return edges;
+}
+
+// 30 分表の列見出しの曜日つきの端（「金～日・祝前日・祝日※8時まで」「金・土・日 (金・土は~AM7:59まで)」）。列の曜日（書いていなければ全部の日）に当てる。
+// 表と同じ時間帯・フリータイムの列・最終受付は端にしない。決められない時刻が残れば null
+function headerEdges(cell, range) {
+  const z = clocks(cell).replace(/A\.?M\.?(?=\d)/gi, '').replace(/P\.?M\.?(\d{1,2})(?=:)/gi, (_, h) => String(Number(h) % 12 + 12)).replace(LAST_ENTRY, '\u0000').replace(HEAD_PLAN, '\u0000').replace(/限定/g, '');
+  if (!CLOCK.test(z.replace(DATE, '\u0000'))) return [];
+  const days = headerDays(z);
+  const own = rangeOf(z);
+  const edges = own && range ? narrower(own, range, days) : [];
+  if (!edges) return null;
+  let left = (own ? z.replace(own.text, '\u0000') : z).replace(DATE, '\u0000').replace(NOT_DAY, '');
+  // 表と同じ境目だけを言う列（「【夜】18:00以降」「(17:59まで)」）。時間帯が列見出しにしか無い表も
+  left = left.replace(/(?<=^|[()\[\]【】「」※、昼夜料室\u0000分])(~)?(\d{1,2}):(\d{2})(まで|迄|以降|から|~)?(?=$|[()\[\]【】「」※、\u0000])/g, (text, until, h, m, after) => {
+    const minutes = Number(h) * 60 + (m === '59' ? 60 : Number(m));
+    const ends = until || /まで|迄/.test(after ?? '');
+    return !after && !until ? text : (range ? minutes === (ends ? range.end : range.from) : !own) ? '\u0000' : text;
+  });
+  if (range) {
+    const read = edgesOf(left, range);
+    if (!read) return null;
+    edges.push(...read.edges);
+    left = read.left.replace(EDGE_WORD, (text) => {
+      const at = edgesOf(`日は${text}`, range); // 曜日は下で列の曜日に替える
+      if (at?.edges.length !== 1 || at.left !== '\u0000') return text;
+      edges.push(at.edges[0].gap ? { ...at.edges[0], days: new Set([...days, '祝', '祝前']) } : { ...at.edges[0], days });
+      return '\u0000';
+    });
+  }
+  return CLOCK.test(left) ? null : edges;
+}
+
 // ---- 注記・お知らせの時刻 ----
 
-const SENTENCE = /[※。\n■●◆★☆]/;
-const splitText = (text) => String(text ?? '').split(SENTENCE);
+// 文の分け方は、日付の文の読み方（bigecho.mjs の watchSentences）と同じ unitsOf。片方だけが細かく分けると、どちらも使わない文ができる
+const plainUnits = (text) => unitsOf(namedDays(text), { joinLines: (value) => value, isDateOnly: (part) => /^[()~・]*(?:\d{1,2}(?:\/\d{1,2}|月\d{1,2}日)(?:\([^)]*\))?[~・、]?)+(?:まで)?(?:は)?$/.test(part.replace(/\s/g, '')) });
 const HAS_DATE = /\d{1,2}[/月]\d{1,2}/;
+const MONTH = /\d{1,2}月/; // 「12月は全日9時オープン」は、日付の文の読み方がその月を見る
 // 帯の時刻を変えないと決まる文と節: 年齢の決まり・受付の終わり・早い時間の割引
 const MINOR = /^(?=.*(?:\d歳未満|高校生|中学生|小学生|同伴))(?!.*(?:料金|円|昼|夜|翌|朝))(?:(?!\d{1,2}:\d{2}).|\d{1,2}:\d{2}まで)*$/;
 const AGE_CHECK = /^\d{1,2}:\d{2}以降のご?利用は年齢確認を(?:実施)?して(?:い|おり)ます$/;
 const ENTRY = /^・?(?:(?:[昼夜]料金の)?最終受付(?:時間)?は、?\d{1,2}:\d{2}(?:まで)?|\d{1,2}:\d{2}(?:が|まで)?最終受付)(?:です|となります)$/;
 const EARLY = /\d{1,2}:\d{2}までのご利用開始で(?:コース代金から)?早割\d+%OFF/g;
 const ENDING = String.raw`(?:です|(?:と|に)?なります|(?:いた|致)?します|して(?:い|おり)ます)`;
-const SHOP_HOURS = new RegExp(`^(平日|全日|毎日|${DAY_WORD}(?:[・、]?${DAY_WORD})*)は、?(翌朝?|朝)?(\\d{1,2}):(\\d{2})((?:から|より)の?営業|開店|オープン|OPEN|に?閉店|までの?営業)${ENDING}$`, 'i');
-const SAME_RANGE = new RegExp(`^(?:上記料金の適用時間は)?【?\u0000】?(?:まで|迄)?の?(?:税込)?(?:料金)?${ENDING}$`);
+const SHOP_HOURS = new RegExp(`^(平日|全日|毎日|${DAY_WORD}(?:[・、]?${DAY_WORD})*)は、?(翌朝?|朝)?(\\d{1,2}):(\\d{2})((?:から|より|~)の?営業|開店|オープン|OPEN|に?閉店|までの?営業)${ENDING}$`, 'i');
+const SAME_RANGE = new RegExp(`^(?:上記(?:料金)?の適用時間は)?【?\u0000】?(?:まで|迄)?の?(?:税込)?(?:料金)?${ENDING}$`);
 // 表の外の文で、帯の料金の時刻を言うもの（「夜料金は翌8:00まで」）
 const BAR_ON_ROOM = /ドリンクバーは室料\+\d+円/g; // 「最終受付16:00 ドリンクバーは室料+700円」の室料は、帯の料金の時刻の話ではない
 const BAND_PRICE = /(?:昼|夜|日中|深夜|朝)の?(?:部|時間帯?)?の?(?:室料|料金|価格)|30分(?:料金|室料)|室料/;
 
 // 注記の時刻が、営業時間の欄の同じ曜日と食い違わないか（食い違わなければ、帯の端は営業時間の欄のとおり）
 function agrees(edge, week) {
-  if (!week) return false;
+  if (!week || edge.gap) return false;
   const keys = [...edge.days].flatMap((day) => (day === '平日' ? WEEK.slice(1, 6) : day === '祝' ? ['日祝'] : /全日|毎日/.test(day) ? Object.keys(week) : [day]));
   return keys.every((key) => week[key] && (edge.open !== undefined ? week[key][0] >= edge.open : week[key][1] <= edge.close));
 }
 
 // 時刻のある注記の文 1 つから端を読む。読んでよい形でなければ null。range: その表の時間帯（無ければ null）。week: 営業時間の欄
 function noteEdges(sentence, range, week) {
-  const z = clocks(sentence).replace(EARLY, '');
+  const z = clocks(sentence).replace(EARLY, '').replace(/^[・※]+/, '');
   if (!CLOCK.test(z) || MINOR.test(z) || AGE_CHECK.test(z) || ENTRY.test(z)) return [];
   const hours = SHOP_HOURS.exec(z);
   if (hours) {
@@ -112,19 +190,86 @@ function noteEdges(sentence, range, week) {
   if (closing?.edges.length && closing.left === '\u0000' && closing.edges.every((edge) => agrees(edge, week))) return [];
   if (!range) return null;
   if (SAME_RANGE.test(plain(sentence, range))) return [];
+  // 「上記料金の適用時間は【18:00～7:59】迄となります」: 表の時間帯（18:00～CLOSE）より細かければ、その端
+  const said = rangeOf(z);
+  if (said && SAME_RANGE.test(z.replace(said.text, '\u0000'))) return narrower(said, range, new Set(['毎日']));
   // 文の全部が曜日つきの端のとき（「金・土・祝前は翌8:00まで」）
   // 「土・日・祝は8時からの料金となります」は、営業時間の欄と合うときだけ（合わなければ、料金の時刻なのか開店の時刻なのか決まらない）
   const priced = new RegExp(`の料金${ENDING}$`);
   const read = edgesOf(z.replace(priced, '').replace(new RegExp(`${ENDING}$`), ''), range);
-  if (!read?.edges.length || read.left !== '\u0000') return null;
+  // 境目が曜日で変わる注記は、帯の時刻か開店・閉店の時刻か決まらない
+  if (!read?.edges.length || read.left !== '\u0000' || read.edges.some((edge) => edge.gap)) return null;
   const apart = read.edges.filter((edge) => !agrees(edge, week));
   return apart.length && priced.test(z) ? null : apart;
 }
 
+// ---- 店の開店・閉店の時刻を言う文（お知らせなど、30 分表の外の文と、日付のある文） ----
+
+const DAY_OF_MONTH = /\d{1,2}日(?:\([^)]*\))?/g; // 「11/26日、27日18時OPEN」の「27日」は日曜ではない
+const LABEL = `(?:(?:平日|全日|毎日|毎朝|週末|${DAY_WORD})[~・、/]?)+`;
+const TO_LABEL = '(?:は|も|の|、)*';
+const OPENS = '(?:営業|オープン|OPEN|開店)';
+const SAID = [
+  // 「平日11:00~翌5:00まで営業」「全日10:00オープン」「土日祝のOPEN時間が10:00」
+  new RegExp(`(${LABEL})?${TO_LABEL}(?:朝|午前|AM)?(\\d{1,2}):(\\d{2})~(翌朝?|朝|深夜|AM)?(\\d{1,2}):(\\d{2})(?:まで|迄)?の?営業`, 'gi'),
+  new RegExp(`(${LABEL})?${TO_LABEL}(?:(?:オープン|OPEN|開店)の?(?:時間)?[がはを]?)?(?:朝|午前|AM)?(\\d{1,2}):(\\d{2})(?:から|より|~)?[のにで]?${OPENS}`, 'gi'),
+  new RegExp(`(${LABEL})?${TO_LABEL}(?:オープン|OPEN|開店)の?時間[がはを]?(?:朝|午前|AM)?(\\d{1,2}):(\\d{2})`, 'gi'),
+];
+const SAID_CLOSE = [
+  new RegExp(`(${LABEL})?${TO_LABEL}(翌朝?|朝|深夜|午前|AM)?(\\d{1,2}):(\\d{2})(?:(?:まで|迄)の?営業|[にで]?(?:閉店|CLOSE))`, 'gi'),
+  new RegExp(`(${LABEL})?${TO_LABEL}閉店の?時間[がはを]?(翌朝?|朝|深夜|午前|AM)?(\\d{1,2}):(\\d{2})`, 'gi'),
+];
+const saidDays = (label) => (label ? columnDays(label.replace(/毎朝/g, '全日').replace(/週末/g, '金土日祝・祝前')) : new Set(['全日']));
+const closeAt = (days, h, m) => ({ days, close: Number(h) * 60 + Number(m) + (Number(h) < 12 ? DAY : 0), end: Infinity });
+
+// 文が言う開店・閉店のうち、営業時間の欄より短いもの（「全日10時オープン」と、土曜 8:00 からの欄）。どちらが正しいかは決めず、食い違う時間を "?" にする。
+// 欄より長い時刻は、欄の外の金額を出さないので使わない。曜日の無い文は全部の日
+function hoursSaid(text, week) {
+  const edges = [];
+  const z = text.replace(DAY_OF_MONTH, '\u0000');
+  for (const [index, pattern] of SAID.entries()) {
+    for (const found of z.matchAll(pattern)) {
+      const days = saidDays(found[1]);
+      edges.push({ days, open: Number(found[2]) * 60 + Number(found[3]), start: 0 });
+      if (index === 0) edges.push(closeAt(days, found[5], found[6]));
+    }
+  }
+  for (const pattern of SAID_CLOSE) for (const [, label, , h, m] of z.matchAll(pattern)) edges.push(closeAt(saidDays(label), h, m));
+  return edges.filter((edge) => !agrees(edge, week));
+}
+
+// 日付のある文にまざった、日付の外にも効く時刻。日付の話は日付の文の読み方（watchSentences）が見る。曜日つきの時刻（「12/21～12/31は年末料金となります 金・土は
+// 翌8:00まで」「日曜日、12/21～12/24は翌5時閉店」）は、日付とは別にその曜日の端としても読む。inSlot（30 分表の注記）で読み切れない時刻が残れば null
+const ANY_DAY = `(?:平日|週末|全日|毎日|${DAY_WORD})`;
+const WEEKLY = new RegExp(`(${ANY_DAY}(?:[~・、/]?${ANY_DAY})*)(?:のみ)?(?:[、・~]*\u0000)*[、・~]*は?、?(~?(?:翌朝?|朝)?\\d{1,2}:\\d{2}(?:~|から|より|まで|迄)?(?:の?営業|に?閉店|に?(?:オープン|OPEN|開店))?)(${ENDING})?(?=$|[・${SIDE}])`, 'gi');
+const WEEKDAY = /[月火水木金土日]曜|土日|金土|平日|週末|全日|毎日|祝前|祝日|[月火水木金土日][・~][月火水木金土日]/;
+const AFTER_END = /(?<=です|ます|ました|ません|開催|実施中)/;
+function datedEdges(sentence, range, week, inSlot) {
+  const edges = [];
+  const z = clocks(sentence).replace(DATE, '\u0000').replace(DAY_OF_MONTH, '\u0000');
+  if (!CLOCK.test(z)) return edges;
+  let failed = false;
+  const left = z.replace(WEEKLY, (whole, label, said, ending) => {
+    const apart = /営業|閉店|オープン|OPEN|開店/i.test(said) ? hoursSaid(`${label}は${said}`, week) : noteEdges(`${label}は${said}${ending ?? ''}`, range, week);
+    if (apart) edges.push(...apart);
+    else failed = true;
+    return '\u0000';
+  });
+  for (const part of left.split(AFTER_END)) {
+    if (part.includes('\u0000') || !CLOCK.test(part)) continue;
+    edges.push(...hoursSaid(part, week));
+    failed ||= BAND_PRICE.test(part) || (WEEKDAY.test(part) && /[昼夜]|閉店/.test(part));
+  }
+  return failed || (inSlot && WEEKDAY.test(left.replace(/(?:平日|週末|全日|毎日)の?料金/g, '')) && CLOCK.test(left)) ? null : edges;
+}
+
 const bandSlot = (section) => /30分/.test(B.norm(`${section.time} ${section.title} ${section.heading}`)) && !PLAN_LABEL.test(B.norm(`${section.time} ${section.title}`));
+// 帯の端を見る 30 分表か（regular.mjs が、条件つきのプランの表と分けるのに使う）
+export const bandTable = bandSlot;
 const bandRange = (section) => [section.time, section.title, section.heading].map(rangeOf).find(Boolean) ?? null;
 
-// 30 分表の注記の文の全部が、営業時間・帯の端・受付の終わりだけを言う決まった形か（帯に効くものは bandEdges が使う）
+// 30 分表の注記の文の全部が、営業時間・帯の端・受付の終わりだけを言う決まった形か（帯に効くものは bandEdges が使う）。
+// text は bandEdges に渡す分け方（unitsFor）で分けた文 1 つ。日付のある文を飛ばす条件も bandEdges と同じ HAS_DATE
 export function readsBandTime(text, section, week) {
   const z = clocks(text).replace(/^※/, '');
   if (!CLOCK.test(z) || HAS_DATE.test(z) || EARLY.test(z) || MINOR.test(z)) {
@@ -144,14 +289,34 @@ function groupHeading(section, range, sections) {
   return owner ? clocks(section.heading).replace(head.text, '\u0000') : section.heading;
 }
 
-// 店の 30 分表の見出し（時間帯・題・h3）と注記から、昼・夜の帯の端を集める。
+// 昼・夜・室料の時刻を言う文か（お知らせとほかの表の注記）。「夜料金のご案内！翌8:00まで」のように「！」でつながった文は、つながった全部で見る
+const PART = /[※。\n■●◆★☆]/;
+function bandTalk(units, text) {
+  const tight = (value) => B.norm(value).replace(BAR_ON_ROOM, '');
+  const parts = namedDays(text).split(PART).map(tight);
+  return units.filter((unit) => BAND_PRICE.test(tight(unit)) || parts.some((part) => BAND_PRICE.test(part) && part.includes(tight(unit))));
+}
+
+// 店の 30 分表の見出し（時間帯・題・h3・列見出し）と注記から、昼・夜の帯の端を集める。
 // 読めない時刻が 1 つでも残れば null（どの帯の端か決められないので、その店の帯は使えない）
-export function bandEdges(shop) {
+// unitsFor: 文の分け方（変換では watchSentences と同じ関数）
+export function bandEdges(shop, unitsFor = plainUnits) {
   const edges = [];
   const week = B.parseWeekHours(shop.hours);
   const add = (found) => {
     if (found) edges.push(...found);
     return Boolean(found);
+  };
+  // お知らせ・料金欄の見出し・ほかの表の注記: 昼・夜・室料の時刻を言う文と、店の開店・閉店を言う文
+  const outside = (text) => {
+    const units = unitsFor(text);
+    const talk = new Set(bandTalk(units, text));
+    const found = units.map((unit) => {
+      if (HAS_DATE.test(B.norm(unit))) return datedEdges(unit, null, week, false);
+      const own = talk.has(unit) ? noteEdges(unit, null, week) : [];
+      return own && !MONTH.test(B.norm(unit)) ? [...own, ...hoursSaid(clocks(unit), week)] : own;
+    });
+    return found.includes(null) ? null : found.flat();
   };
   for (const section of shop.sections ?? []) {
     const slot = bandSlot(section);
@@ -167,16 +332,18 @@ export function bandEdges(shop) {
         if (CLOCK.test(left)) return null;
         edges.push(...read.edges);
       }
+      for (const cell of section.header ?? []) if (!add(headerEdges(cell, range))) return null;
     }
-    // 日付のある文は、日付の文の読み方（bigecho.mjs の watchSentences）が日を止めるか時刻を切る
-    for (const sentence of splitText(section.note)) {
-      if (slot ? HAS_DATE.test(B.norm(sentence)) : !BAND_PRICE.test(B.norm(sentence).replace(BAR_ON_ROOM, ''))) continue;
-      if (!add(noteEdges(sentence, range, week))) return null;
+    if (!slot) {
+      if (!add(outside(section.note))) return null;
+      continue;
+    }
+    // 日付のある文は、日付の文の読み方（bigecho.mjs の watchSentences）が日を止めるか時刻を切る。日付の外にも効く時刻だけをここで読む
+    for (const sentence of unitsFor(section.note)) {
+      if (!add(HAS_DATE.test(B.norm(sentence)) ? datedEdges(sentence, range, week, true) : noteEdges(sentence, range, week))) return null;
     }
   }
-  for (const sentence of [shop.notice, ...(shop.price_notes ?? [])].flatMap(splitText)) {
-    if (BAND_PRICE.test(B.norm(sentence)) && !HAS_DATE.test(B.norm(sentence)) && !add(noteEdges(sentence, null, week))) return null;
-  }
+  for (const text of [shop.notice, ...(shop.price_notes ?? [])]) if (!add(outside(text))) return null;
   return edges;
 }
 
@@ -187,7 +354,7 @@ function morningOf(tables) {
   return starts.length ? Math.min(...starts) : null;
 }
 
-// 1 日の食い違い { open, close }（分。食い違わない側は null）。両方とも無ければ null。
+// 1 日の食い違い { open, close, gaps }（分。食い違わない側は null。gaps は昼と夜のどちらか決まらない時間 [[始まり, 終わり]]。無ければ欄ごと無い）。何も無ければ null。
 // today・next: { week（日〜土）, hol, eve }。hours: その日に当たりうる営業時間 [[開店, 閉店]]。morning: 翌日の昼の表が始まる時刻
 function cutOf(edges, today, next, hours, morning) {
   if (!hours.length) return null;
@@ -198,13 +365,20 @@ function cutOf(edges, today, next, hours, morning) {
   let open = null;
   // 翌日の昼の表が始まる時刻を、前日の夜の帯が越えない
   let close = morning !== null && last > morning + DAY ? morning + DAY : null;
+  const gaps = [];
   for (const edge of edges) {
-    if (edge.open !== undefined) {
+    if (edge.gap) {
+      if (hit(edge.days, today) && first < edge.gap[1] && last > edge.gap[0]) gaps.push(edge.gap);
+    } else if (edge.open !== undefined) {
       if (hit(edge.days, today) && Math.max(first, edge.start) < edge.open) open = Math.max(open ?? 0, edge.open);
       if (hit(edge.days, next) && last > edge.open + DAY) close = Math.min(close ?? Infinity, edge.open + DAY);
     } else if (hit(edge.days, today) && Math.min(last, edge.end) > edge.close) close = Math.min(close ?? Infinity, edge.close);
   }
-  return open === null && close === null ? null : { open, close };
+  return cutFrom(open, close, gaps);
+}
+function cutFrom(open, close, gaps) {
+  const own = [...new Map(gaps.map((gap) => [String(gap), gap])).values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return open === null && close === null && !own.length ? null : { open, close, ...(own.length ? { gaps: own } : {}) };
 }
 
 // 日付つきの表: 食い違う日だけを別の表に分ける（dated.edges に { open, close } を残し、build が cutEdges を掛ける）。
@@ -221,7 +395,7 @@ export function splitEdges(dated, edges, week, { hoursOnDay, isHoliday }) {
   const morningAfter = (day) => (mornings.has(dated.days.get(day + 1)) ? mornings.get(dated.days.get(day + 1)) : known.length ? Math.min(...known) : null);
   for (const [day, key] of dated.days) {
     const cut = key === '?' ? null : cutOf(edges, about(day), about(day + 1), hoursOnDay(day, week), morningAfter(day));
-    const own = cut ? `${key}|edge:${cut.open}~${cut.close}` : key;
+    const own = cut ? `${key}|edge:${cut.open}~${cut.close}${cut.gaps ? `|${cut.gaps.join('|')}` : ''}` : key;
     days.set(day, own);
     if (key === '?') continue;
     tables.set(own, dated.tables.get(key));
@@ -241,6 +415,7 @@ export function weeklyCut(edges, week, tables) {
   const morning = morningOf(tables);
   let open = null;
   let close = null;
+  const gaps = [];
   for (let w = 0; w < 7; w += 1) {
     for (const hol of [false, true]) {
       for (const eve of [false, true]) {
@@ -248,13 +423,14 @@ export function weeklyCut(edges, week, tables) {
         const cut = cutOf(edges, { week: WEEK[w], hol, eve }, { week: WEEK[(w + 1) % 7], hol: eve, eve: false }, hours, morning);
         if (cut?.open != null) open = Math.max(open ?? 0, cut.open);
         if (cut?.close != null) close = Math.min(close ?? Infinity, cut.close);
+        gaps.push(...(cut?.gaps ?? []));
       }
     }
   }
-  return open === null && close === null ? null : { open, close };
+  return cutFrom(open, close, gaps);
 }
 
-// 帯を cut の時刻で分け、外側の帯の金額を "?" にする（コースごとに同じプランを残し、「単位料金なし」にはしない）
+// 帯を cut の時刻で分け、外側の帯と cut.gaps の帯の金額を "?" にする（コースごとに同じプランを残し、「単位料金なし」にはしない）
 export function cutEdges(table, cut) {
   if (!table || !cut) return table;
   const at = (edge) => (edge === 'OPEN' ? -Infinity : edge === 'CLOSE' ? Infinity : clockToMinutes(edge));
@@ -263,11 +439,12 @@ export function cutEdges(table, cut) {
   table.bands.forEach((band, index) => {
     // もう全部 "?" の帯は分けない
     const unknown = table.plans.every((plan) => plan.kind !== 'unit' || plan.band !== index || plan.rows.every((row) => row.prices.every((price) => price === '?')));
-    const points = unknown ? [] : [cut.open, cut.close].filter((point) => point !== null && at(band.from) < point && point < at(band.to));
+    const points = unknown ? [] : [...new Set([cut.open, cut.close, ...(cut.gaps ?? []).flat()])].filter((point) => point !== null && at(band.from) < point && point < at(band.to)).sort((a, b) => a - b);
     const edges = [band.from, ...points.map(minutesToClock), band.to];
     for (let i = 0; i + 1 < edges.length; i += 1) {
       const [from, to] = [edges[i], edges[i + 1]];
-      const outside = (cut.open !== null && at(to) <= cut.open) || (cut.close !== null && at(from) >= cut.close);
+      const outside = (cut.open !== null && at(to) <= cut.open) || (cut.close !== null && at(from) >= cut.close)
+        || (cut.gaps ?? []).some(([start, end]) => at(from) >= start && at(to) <= end);
       const at2 = bands.push({ ...band, from, to }) - 1;
       for (const plan of table.plans.filter((item) => item.kind === 'unit' && item.band === index)) {
         const width = (plan.customers ?? table.customers).length;
@@ -307,7 +484,7 @@ const READABLE = [
   /^お得な飲み放題プラン$/, /^ドリンクバー\(\+\d+円\)アルコール飲み放題\(\+\d+円\)$/, /^飲み放題プランまたはワンドリンクのご注文をお願い(?:いた|致)します$/,
 ];
 const PIECE = /[【】♪!]|-{3,}・?|^・/;
-const drinkSentences = (text) => splitText(text).map((part) => B.norm(part).replace(/[〜～]/g, '~').replace(/,/g, '')).filter(Boolean);
+const drinkSentences = (text) => plainUnits(text).map((part) => B.norm(part).replace(/[〜～]/g, '~').replace(/,/g, '')).filter(Boolean);
 const readable = (sentence) => !ABOUT_ORDER.test(sentence) || BAR_PRICE.test(sentence)
   || sentence.split(PIECE).every((piece) => !ABOUT_ORDER.test(piece) || READABLE.some((pattern) => pattern.test(piece)));
 const minimumIn = (sentence) => {

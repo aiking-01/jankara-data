@@ -1,5 +1,6 @@
 """Offline parser and safety tests for the standalone data collector."""
 import importlib.util
+import json
 import re
 import sys
 import unittest
@@ -266,6 +267,57 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(module.parse_maneki(url, markup.replace("10:00～翌5:00", "日によって異なります"))["hours"], "")
         with self.assertRaises(ValueError):
             module.parse_maneki(url, markup.replace("latitude", "x"))
+
+    def test_maneki_hours_keep_the_whole_cell(self):
+        """営業時間の欄: <br>・タグをまたいで全部残し、長さで切らない。数字の無い文だけの欄は空。"""
+        cell = """<dl><dt>電話番号</dt><dd>03-1234-5678</dd>
+            <dt>営業時間</dt><dd><span class="storeDetail__businessHoursRow__time">
+                {}</span></dd><dt>定休日</dt><dd>12/31 18:00まで</dd></dl>"""
+        long = "平日 9:00～翌5:00、金曜・土曜・祝前日 24時間営業、日曜・祝日 9:00～翌3:00 ※年末年始は営業時間が異なります。12/31は18:00まで、1/1は12:00から"
+        notice = "11:00-20:00 ※コラボルームのご予約以外は、アプリ・WEBからのご予約が必要です。前日の18:00までにお願いします"
+        for text, expected in (
+            ("09:00～翌05:00", None), ("24時間営業", None), ("9:00-23:30", None), (long, None), (notice, None),
+            ("【平日】9:00～翌3:00", None), ("(月～木)9:00～翌3:00", None), ("朝9時～翌3時", None), ("通常 9:00～翌3:00", None),
+            ("AM9:00～翌5:00", None), ("当面の間 9:00～翌2:00", None), ("※9:00～翌2:00", None), ("９：００～翌５：００", None), ("正午～翌5時", None),
+            ("週末 24時間営業 / 平日 9:00～翌3:00", None),
+            ("平日 9:00～翌5:00<br>土日祝 9:00～翌3:00", "平日 9:00～翌5:00 土日祝 9:00～翌3:00"),
+            ("9:00～翌5:00<br />\n  ※日～木は<b>翌3:00</b>まで", "9:00～翌5:00 ※日～木は 翌3:00 まで"),
+            ("9:00～翌5:00</span><span>金土 9:00～翌2:00", "9:00～翌5:00 金土 9:00～翌2:00"),
+            ("9:00～<span>翌5:00</span>", "9:00～翌5:00"), ("<!-- 9:00～翌2:00 -->10:00～翌5:00", "10:00～翌5:00"),
+            ("10:00&#65374;翌5:00&nbsp;", "10:00～翌5:00"),
+            ("日によって異なります", ""), ("日によって異なります。お問い合わせ 03-1234-5678", ""), ("準備中", ""), ("", ""),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(module.maneki_hours(cell.format(text)), text if expected is None else expected)
+        # 欄の終わりのタグが無くても、次の欄までにする。ほかの要素の形（見出しの次の要素）も、その要素の終わりまで
+        self.assertEqual(module.maneki_hours("<dt>営業時間<dt>営業時間</dt><dd>9:00～翌5:00<br>金 24時間営業<dt>電話</dt><dd>0120-00-0000"), "9:00～翌5:00 金 24時間営業")
+        self.assertEqual(module.maneki_hours("<div>営業時間</div></div><div><div>11:00～</div><div>翌5:00</div></div><div>12:00</div>"), "11:00～翌5:00")
+        self.assertEqual(module.maneki_hours("<table><tr><th>営業時間</th><td>9:00～翌5:00<br>日 9:00～24:00</td></tr></table>"), "9:00～翌5:00 日 9:00～24:00")
+        inner = "<table><tr><th>平日</th><td>9:00～翌5:00</td></tr><tr><th>日</th><td>9:00～24:00</td></tr></table>※12/31は18:00まで"
+        for nested in (inner, "<dl><dt>平日</dt><dd>9:00～翌5:00</dd><dt>日</dt><dd>9:00～24:00</dd></dl>※12/31は18:00まで"):
+            self.assertEqual(module.maneki_hours(cell.format(nested)), "平日 9:00～翌5:00 日 9:00～24:00 ※12/31は18:00まで")
+        self.assertEqual(module.maneki_hours("<p>12:00</p>"), "")
+        # 1 つの見出しに欄・段落が続くときは、時短の行を落とさない。次の見出しの欄は混ぜない
+        both = "9:00～翌5:00 ※12/31は18:00まで"
+        for markup in (
+            "<dl><dt>営業時間</dt><dd>9:00～翌5:00</dd>\n<dd>※12/31は18:00まで</dd><dt>電話</dt><dd>03-1234-5678</dd></dl>",
+            "<dl><dt>営業時間<dd>9:00～翌5:00<dd>※12/31は18:00まで<dt>定休日<dd>1/1</dl>".replace("<dt>営業時間<dd>", "<dt>営業時間</dt><dd>"),
+            "<dt><span>営業時間</span><small>※</small></dt><dd>9:00～翌5:00<br>※12/31は18:00まで</dd>",
+            "<h2>営業時間</h2><p>9:00～翌5:00</p><p>※12/31は18:00まで</p><p>電話</p><p>03-1234-5678</p>",
+        ):
+            with self.subTest(markup=markup):
+                self.assertEqual(module.maneki_hours(markup), both)
+
+    def test_maneki_hours_over_the_v3_limit(self):
+        """v3 の一覧の上限を超える欄は、店を一覧から外さず、読めない欄だと分かる文（数字があり時刻が無い）にする。"""
+        schema = json.loads((Path(module.__file__).resolve().parents[1] / "schema/v3/chains.schema.json").read_text(encoding="utf-8"))
+        limit = schema["properties"]["hours"]["maxLength"]
+        self.assertEqual(module.HOURS_LIMIT, limit)
+        cell = "<dl><dt>営業時間</dt><dd>9:00～翌5:00{}</dd></dl>"
+        self.assertEqual(len(module.maneki_hours(cell.format("あ" * (limit - 10)))), limit)
+        self.assertEqual(module.maneki_hours(cell.format("あ" * (limit - 9))), module.HOURS_TOO_LONG)
+        self.assertRegex(module.HOURS_TOO_LONG, r"\d")
+        self.assertNotRegex(module.HOURS_TOO_LONG, r"\d\s*[:：時]")
 
     def test_banban_page(self):
         url = "https://karaoke-shin.jp/shop-list/00123.html"

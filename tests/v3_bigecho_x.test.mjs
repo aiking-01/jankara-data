@@ -55,7 +55,8 @@ test('通常の料金と明記された表は、期間の外の日だけに使�
   // 公式の表の数字
   assert.equal(price(convert(shopOf('be-0470')), '2027-01-12', 'OPEN', 'tue', '会員'), 280);
   assert.equal(price(convert(shopOf('be-0470')), '2027-01-16', '18:00', 'sat', '一般'), 580);
-  assert.equal(price(convert(shopOf('be-0304')), '2027-01-05', '19:00', 'tue', '一般'), 450);
+  // 「1ドリンクオーダー制」と「ドリンクバー付」の 2 つのコース
+  assert.deepEqual(price(convert(shopOf('be-0304')), '2027-01-05', '19:00', 'tue', '一般'), [450, 600]);
 });
 
 test('通常の表を使う店で、読めないパック・フリータイムの表があれば、載せていないプランがあると書く', () => {

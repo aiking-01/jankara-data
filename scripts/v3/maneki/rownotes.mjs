@@ -4,6 +4,7 @@
 // 今までどおり店ごと不明（notice_unclear / pattern-row-note）になる。金額が当たると言い切れない時間・曜日・列は "?" にして残す（黙って落とさない）。
 // 店の id では分けない。
 import { minutesToClock, WEEK } from '../lib.mjs';
+import { rowMarks } from './cell-times.mjs';
 
 const MAX_SLOT_PRICE = 1999; // maneki.mjs と同じ（30 分の料金の上限）
 const DAY = 1440;
@@ -301,7 +302,10 @@ export function readNoteRow(row, group, { labels, centers, spacing, timeLeft, un
     ...row.others.filter((token) => /^※週末は/.test(token.text)).map((token) => token.text),
     ...unsure,
   ];
-  return { group, window, cells, parts, timed, ...(solo.some((price) => price !== '?') ? { solo } : {}), ...(texts.length ? { later: texts.join(' ') } : {}) };
+  // 日・列ごとに決まる始まり・終わりの印（cell-times.mjs の settleTimes が使う）
+  const names = [...row.used].filter((token) => centerX(token) < timeLeft && !token.text.startsWith('※'));
+  const marks = rowMarks({ times, tokens: time, names, cells: own.map((list) => linesOf(list).join('')), labels });
+  return { group, window, cells, parts, timed, ...(marks ? { marks } : {}), ...(solo.some((price) => price !== '?') ? { solo } : {}), ...(texts.length ? { later: texts.join(' ') } : {}) };
 }
 
 // 括弧の金額が 1 名様と題に書いてある表（PAREN_SOLO_TITLE）: 1 名様の表。括弧の無いマスの 1 名様は "?"。当てはまらなければ null

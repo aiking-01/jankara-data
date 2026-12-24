@@ -8,7 +8,7 @@ import test from 'node:test';
 import { validateRow } from '../scripts/v3/lib.mjs';
 import { convertShop } from '../scripts/v3/maneki.mjs';
 import { partialRules, splitOverlap, weekdaySlotName } from '../scripts/v3/maneki/partial.mjs';
-import { beforeCalendar, calendarWord, isStoreName, unreadToken } from '../scripts/v3/maneki/unlisted.mjs';
+import { beforeCalendar, calendarWord, isStoreName, planNote, sharedNews, unreadToken } from '../scripts/v3/maneki/unlisted.mjs';
 
 const { today, shops } = JSON.parse(readFileSync(new URL('./fixtures/v3/maneki/shops-m2-20261224.json', import.meta.url), 'utf8'));
 const norm = (text) => String(text).normalize('NFKC').replace(/\s+/g, '');
@@ -89,7 +89,7 @@ test('重なりの分け方: 昼が先に始まって先に終わる 2 行だけ
 
 // ---- 平日だけの開店・閉店 ----
 
-test('平日だけ開店の遅い表: 平日の時間帯を切る。祝日と 12/29〜1/3 の平日は、平日に含むか書いていないので "?"。土日は表のとおり', () => {
+test('平日だけ開店の遅い表: 平日の時間帯を切る。祝日と 12/29〜1/3 の平日は、平日に含むか書いていないので、時間の違う所だけ "?"。土日は表のとおり', () => {
   const ekimae = convert('hachioji-ekimae');
   assert.equal(on(ekimae, '2026-12-24'), '12:00-18:00 390 | 18:00-29:00 750');
   assert.equal(on(ekimae, '2026-12-26'), '11:00-18:00 400 | 18:00-29:00 990');
@@ -97,7 +97,12 @@ test('平日だけ開店の遅い表: 平日の時間帯を切る。祝日と 12
   const misakicho = convert('hachioji-misakicho');
   assert.equal(on(misakicho, '2026-12-24'), '14:00-18:00 390 | 18:00-29:00 750');
   assert.equal(on(misakicho, '2027-01-02'), '12:00-18:00 400 | 18:00-29:00 990');
-  for (const row of [ekimae, misakicho]) for (const date of ['2026-12-29', '2026-12-31', '2027-01-01', '2027-01-11']) assert.equal(on(row, date), '?', date);
+  for (const date of ['2026-12-29', '2026-12-31', '2027-01-01']) {
+    assert.equal(on(ekimae, date), '11:00-12:00 ? | 12:00-18:00 400 | 18:00-29:00 990', date);
+    assert.equal(on(misakicho, date), '12:00-14:00 ? | 14:00-18:00 400 | 18:00-29:00 990', date);
+  }
+  assert.equal(on(ekimae, '2027-01-11'), '11:00-12:00 ? | 12:00-18:00 390 | 18:00-29:00 750');
+  assert.equal(on(misakicho, '2027-01-11'), '12:00-14:00 ? | 14:00-18:00 390 | 18:00-29:00 750');
 });
 
 test('行の名前の「平日15時開店」「平日29時閉店」: 平日の時間帯を切る。0 円の欄は "?"', () => {
@@ -105,7 +110,7 @@ test('行の名前の「平日15時開店」「平日29時閉店」: 平日の�
   assert.equal(on(row, '2026-12-24'), '15:00-18:00 ? | 18:00-29:00 700'); // A の昼は 0 円
   assert.equal(on(row, '2026-12-25'), '15:00-18:00 330 | 18:00-29:00 700');
   assert.equal(on(row, '2026-12-26'), '11:00-18:00 330 | 18:00-31:00 700');
-  assert.equal(on(row, '2026-12-30'), '?');
+  assert.equal(on(row, '2026-12-30'), '11:00-15:00 ? | 15:00-18:00 330 | 18:00-29:00 700 | 29:00-31:00 ?');
   assert.deepEqual(weekdaySlotName('昼(平日15時開店)通常'), { name: '昼通常', weekday: { open: 900 } });
   for (const text of ['昼(平日15時開店)', '昼(平日15時閉店)通常', '昼(15時開店)通常', '昼(平日15時開店)フリータイム', '昼(平日15時開店)通常500円']) assert.equal(weekdaySlotName(text), null, text);
   // 「通常」が無ければ、30 分の通常の料金と決められない。時刻が行の時間帯の外なら、行と合わないので読まない
@@ -332,4 +337,145 @@ test('どの読み方も見なかった文字があれば、その文字を返�
   const [a, b] = [{ text: 'A' }, { text: '12/31は別料金' }];
   assert.equal(unreadToken([a, b], new Set([a]), new Set()), '12/31は別料金');
   assert.equal(unreadToken([a, b], new Set([a]), new Set([b])), null);
+});
+
+// 載せないプランの注記に、店全体の時短・別料金が同居した文（どれも、前は 30 分の金額が残った）
+const SHARED = ['※12/31は18時までとなり夜フリータイムは未実施です', '※フリータイム未実施(12/31は18時まで)', '※1/1は朝うたなし、12時から', '※12/31~1/3はフリータイム未実施、600円となります',
+  '※12/31は夜フリータイム未実施で22時まで', '※年末年始は夜フリータイム未実施で翌2時まで', '※1/1は朝うたの実施はなく15時から', '※1/1は12時からとなりますので朝うたは未実施です',
+  '※12/31はフリータイム未実施で18時までです', '※12/31はフリータイム未実施・18時まで', '※12/31は夜フリータイムなし 18時まで', '※まふは未実施、12/31~1/3は600円', '※フリータイム未実施の日は料金が変更となります',
+  '※12/31は朝うた未実施12時から', '※まふは金・土のみ、12/31は18時まで', '※12/31(18時まで)は夜フリータイム未実施', '※年末年始は600円、フリータイムは未実施', '※12/31はフリータイム未実施、ご利用中止', '※12/31はフリータイムも18時まで',
+  '※フリータイム中止の日は早じまいが必要です', '※朝うたは中止し早めに閉めます',
+  // プランの曜日のあとに「、」・空白で別の日の時短・料金が続く
+  '※夜フリータイムは金・土・祝前日、12/31は18時まで', '※まふは金・土、12/31は22時まで', '※朝うたは平日、1/1は12時から', '※ZEROカラは平日、年末年始は料金が変更となります', '※フリータイムは12/30、12/31は18時まで',
+  '※フリータイムは平日、12/31~1/3は600円', '※夜フリータイムは金・土 12/31は18時まで', '※夜フリータイムは金・土のみ12/31は18時まで', '※フリータイムは平日,12/31は18時まで',
+  // 日を料金の区分・別の日の扱いに当てる
+  '※12/31はA、フリータイムは未実施', '※12/31はAパターン、夜フリータイムは未実施', '※12/31~1/3はAの期間、夜フリータイムは未実施', '※年末年始はA、まふは23:00~', '※金・土・祝前日はC、フリータイムは未実施です',
+  '※12/31 D、フリータイム未実施', '※12/31(D)、フリータイム未実施', '※Dは12/31、フリータイム未実施', '※12/31は週末、フリータイムは未実施', '※12/29~1/3はフリータイム未実施、価格が変わります', '※12/29~1/3はフリータイム未実施、別途500円'];
+
+test('載せないプランの注記に、日付の時短・別料金が同居する文: 句の切れ目がどこでも、店ごと読まない（表の下・暦の下）', () => {
+  const below = (text) => (shop) => {
+    const raw = shop.tables[page(shop)];
+    const y = Math.max(...raw.map((token) => token[4])) + 12;
+    raw.push([text, 60, y, 260, y + 8]);
+  };
+  for (const text of SHARED) {
+    for (const name of ['tamano', 'hamura-ekimae']) unread(convert(name, below(text)), /pattern-note/, `${name} ${text}`);
+    unread(convert('aikou-ishida', inCalendar((raw) => `${raw} ${text}`)), /calendar-note/, text);
+  }
+});
+
+test('お知らせの「まふは未実施、12/31~1/3は600円」: 書かれた日の金額を出さない', () => {
+  const news = (text) => (shop) => { shop.news = [{ date: '2026-12-20', text }]; };
+  const base = convert('aikou-ishida', news('朝うたは未実施です'));
+  for (const text of ['まふは未実施、12/31~1/3は600円', '12/31~1/3はフリータイム未実施、600円となります']) {
+    const row = convert('aikou-ishida', news(text));
+    for (const date of ['2026-12-31', '2027-01-01', '2027-01-03']) assert.equal(on(row, date), '?', `${text} ${date}`);
+    assert.equal(on(row, '2026-12-30'), on(base, '2026-12-30'));
+  }
+  for (const text of ['12/31はフリータイム未実施、価格が変わります', '12/31はフリータイム未実施で特別料金となります', '12/31はフリータイム未実施、別途500円', '12/31はフリータイム未実施、ご利用中止', '12/31はD、フリータイム未実施',
+    '12/31はフリータイム未実施。600円となります', '12/31はZEROカラ未実施。室料600円', '12/31はフリータイム未実施! 13歳以上770円']) {
+    const row = convert('aikou-ishida', news(text));
+    assert.equal(on(row, '2026-12-31'), '?', text);
+    assert.equal(on(row, '2026-12-30'), on(base, '2026-12-30'), text);
+  }
+  // 閉まる話が残れば店ごと不明（maneki/closing.mjs）
+  assert.equal(convert('aikou-ishida', news('12/31はフリータイム未実施、早めに閉めます')).reason, 'notice_unclear');
+});
+
+test('お知らせの「○日より、ZEROカラの運用を一部変更」（公式の実文の日付だけを変えたもの）: 載せないプラン・おかしバーだけの話では、その日から先の金額を消さない', () => {
+  const news = (text) => (shop) => { shop.news = [{ date: '2026-12-20', text }]; };
+  const dates = ['2026-12-25', '2026-12-26', '2026-12-31', '2027-01-01', '2027-01-05', '2027-01-11'];
+  const base = convert('aikou-ishida', news('朝うたは未実施です'));
+  for (const text of ['12月26日(土)より、 ZEROカラの運用を一部変更させていただきます。',
+    'いつもご利用いただきありがとうございます。 12月26日(土)より、 ZEROカラの運用を一部変更させていただきます。 平日室料 : 変わらず無料! 土日祝室料: 有料(※料金はスタッフまで) ご理解のほど、よろしくお願いいたします。',
+    '12/26~混雑緩和のため、ZEROカラの保証時間が2時間になります。', '12月26日よりフリータイム実施中', '12月26日より3時間パック始めました!', '12月26日(土)より大学生向けフリータイム「まふ」スタート!', '12/26~1/11 学生限定【まふ】が、\\517(税込)!',
+    '12月26日(土)よりおかしバーが始まりました! 中学生以上(13歳以上)770円、4~12歳(小学生)550円、3歳以下(未就学児)無料! 様々な種類のおかしと、ソフトクリームも食べ放題!', '12/29~1/3はまふは未実施', '12/19~1/11 ZEROカラ・小中学生コースは有料となります']) {
+    const row = convert('aikou-ishida', news(text));
+    for (const date of dates) assert.equal(on(row, date), on(base, date), `${text} ${date}`);
+  }
+});
+
+test('載せないプランだけの注記（公式の実文の形）は、日・時刻・金額がプランに直接かかるので読む', () => {
+  const plan = /ZEROカラ|ZERO|小中学生|中学生|フリータイム|フリー|FT|パック|まふ|朝うた/;
+  const reads = (text) => planNote(text, { readable: () => false, plan });
+  for (const text of ['※金・土のまふは23:00~翌5:00、12月25日~1月3日まで23:00~翌5:00', '(金・土)フリータイムは6時まで、(日)フリータイムは4時まで', '※12/13・12/20は夜フリータイムとまふは18時からのご案内です。',
+    '※12/21~12/24/12月31・1月1日3時間パック料金で昼フリータイム実施してます。', '※12/4,11,18の金曜日はZEROカラ、小中学生コースは室料0円となります。', 'ZEROカラや小中料金は(月~金)に限り12/18までは室料0円となります',
+    '※2時間パック飲み放題(室料込み)3500円', '※G・Fのまふは18時~翌5時まで実施', '※まふB・C・Dの期間は23:00~翌5:00となります。', '※土日と、25日~1月3日までは昼フリータイムではなく3時間パックとなります。',
+    '※土日祝は昼FT実施無し(21日以降は実施無し)', '※昼フリータイム、週末及びDパターンは3時間パック', '※「小中学生」は保護者同伴でご利用時は【家族割】の室料無料が適用されます。', '※フリータイム未実施時は3時間パックでご案内可能です(混雑時組数制限あり)',
+    '※12/31の夜フリータイムは24時までです', '※年末年始はフリータイム料金が変更となります',
+    '※フリータイムは混雑時、未実施の場合がございます', '※まふは混雑時、未実施の場合がございます', '※フリータイムは予告なく中止になる場合がございます', '※まふは12/28~1/3の期間、未実施となります', '※12/29~1/3は昼フリータイム・3時間パックともに未実施です',
+    '※12/31はフリータイムのご利用なし', '※【まふ】は23時からのご案内とさせていただく場合がございます。', '※12/26よりフリータイムは組数制限させて頂く場合がございます。', '※土日祝は混雑時はフリータイム組数を制限する場合がございます。',
+    '※昼フリータイムは12/31、1/1、1/2は未実施', '※週末およびDの期間は、まふ23:00~になります。', '※B・C・Eまふは23:00~翌5:00となります。', '※C、Dのまふは24時からの実施となります。']) assert.ok(reads(text), text);
+  for (const text of SHARED) assert.ok(!reads(text.replace(/\s/g, '')), text);
+});
+
+// ---- 載せないプランのマスの中で折り返した「土日は実施無し」（高崎駅西口1号店の 12/2 の記録） ----
+
+const CELLS = JSON.parse(readFileSync(new URL('./fixtures/v3/maneki/shops-m2-cells-20261202.json', import.meta.url), 'utf8'));
+test('マスの中で折り返した「土日は実／施無し」: 列ごとに読む。金額・時刻・料金の話に変えた写しは読まない', () => {
+  const [[id, shop]] = Object.entries(CELLS.shops);
+  const read = (edit = () => {}) => {
+    const copy = structuredClone(shop);
+    edit(copy.tables[page(copy)]);
+    return convertShop(id, copy, { today: CELLS.today, looks: new Set() });
+  };
+  const change = (from, to) => (raw) => { const token = raw.find((item) => norm(item[0]) === from); assert.ok(token, from); token[0] = to; };
+  const row = read();
+  // 公式の表の「昼通常」「夜通常」の行の A〜F の金額
+  for (const [date, day, night] of [['2026-12-02', 200, 400], ['2026-12-04', 200, 600], ['2026-12-05', 350, 600], ['2026-12-11', 350, 450], ['2026-12-12', 450, 700], ['2026-12-25', 550, 850]]) {
+    assert.equal(on(row, date), `11:00-18:00 ${day} | 18:00-30:00 ${night}`, date);
+  }
+  for (const [from, to] of [['施無し', '18時まで'], ['土日は実', '12/31は別'], ['施無し', '施無し600円増'], ['施無し', '料金変更'], ['土日は実', '12/31は18時まで実']]) unread(read(change(from, to)), /pattern-/, `${from} → ${to}`);
+  // 列をまたいだ「12/31は｜18時まで」
+  unread(read((raw) => { change('土日は実', '12/31は')(raw); change('実施無し', '18時まで')(raw); }), /pattern-/);
+});
+
+// ---- 載せないプランだけの決まった形の注記・プランの名前で店の終わりを言う文（2026-12-24 その 2） ----
+
+const lastLine = (...texts) => (shop) => {
+  const raw = shop.tables[page(shop)];
+  const y = Math.max(...raw.map((token) => token[4])) + 12;
+  texts.forEach((text, i) => raw.push([text, 60 + i * 190, y, 230 + i * 190, y + 8]));
+};
+const lastNews = (text) => (shop) => { shop.news = [{ date: '2026-12-20', text }]; };
+const PLAN_FORM_NOTES = ['※12/29~1/3は小中学生無料コース未実施', '※小中学生の室料無料は12/29~1/3未実施', '※フリータイムはドリンクバー付きです', '※フリータイムはワンドリンク制です'];
+
+test('小中学生の室料無料をしない日・プランに付く飲み物の注記: 店ごと不明にせず、金額は変えない', () => {
+  const [table, calendar] = [on(convert('tamano'), '2026-12-31'), on(convert('aikou-ishida'), '2026-12-31')];
+  for (const text of PLAN_FORM_NOTES) {
+    assert.equal(on(convert('tamano', lastLine(text)), '2026-12-31'), table, text);
+    assert.equal(on(convert('aikou-ishida', inCalendar((raw) => `${raw} ${text}`)), '2026-12-31'), calendar, text);
+    assert.equal(sharedNews(text), false, text);
+  }
+});
+
+test('決まった形の注記に、日付の時短・別料金・区分の当てはめが続けば、店ごと読まない', () => {
+  const more = ['、12/31は18時まで', '、12/31は別料金', '、12/31は600円となります', '、12/31はD', ' 12/31は休み', '。12/31は18時までとなります', '。年末年始は料金が変更となります', 'で18時まで', '(12/31は18時まで)'];
+  for (const text of PLAN_FORM_NOTES) {
+    for (const tail of more) {
+      unread(convert('tamano', lastLine(text + tail)), /pattern-note/, text + tail);
+      unread(convert('aikou-ishida', inCalendar((raw) => `${raw} ${text}${tail}`)), null, text + tail);
+    }
+    unread(convert('tamano', lastLine(text, '12/31は別料金')), /pattern-note/, `${text} の横`);
+    unread(convert('tamano', lastLine('12/31は18時まで', text)), /pattern-note/, `${text} の前`);
+  }
+  for (const text of ['※12/29~1/3は小中学生も有料', '※12/29~1/3は無料コース未実施、通常の2割増', '※12/29~1/3は室料無料未実施', '※12/31はワンドリンク制です', '※12/31は小中学生無料コースのみ実施',
+    '※フリータイムはドリンクバー付きで+300円です', '※30分料金とフリータイムはワンドリンク制です', '※フリータイムは12/31のみワンドリンク制、18時までです']) {
+    unread(convert('tamano', lastLine(text)), null, text);
+  }
+});
+
+test('「12/31は昼フリータイムまで」は店の終わりの話: お知らせならその日を "?"、表・暦の注記なら店ごと読まない', () => {
+  const texts = ['12/31は昼フリータイムまで', '12/31は昼フリータイムまでとなります', '12/31は昼フリータイムの終了時間までとなります', '12/31は3時間パックまでです'];
+  const base = convert('aikou-ishida', lastNews('朝うたは未実施です'));
+  for (const text of texts) {
+    const row = convert('aikou-ishida', lastNews(text));
+    assert.equal(on(row, '2026-12-31'), '?', text);
+    assert.equal(on(row, '2026-12-30'), on(base, '2026-12-30'), text);
+    unread(convert('tamano', lastLine(`※${text}`)), /pattern-note/, text);
+    unread(convert('aikou-ishida', inCalendar((raw) => `${raw} ※${text}`)), /calendar-note/, text);
+  }
+  for (const text of [...texts, '12/31は昼フリータイムまでの営業となります', '12/31は昼フリータイムまで営業いたします', '12/31は「昼フリータイム」までの営業です']) assert.equal(sharedNews(text), true, text);
+  // プランの終わりの時刻を言う文は、店の終わりではない
+  for (const text of ['12/31の昼フリータイムは18時まで', '12/31までフリータイム未実施']) assert.equal(sharedNews(text), false, text);
 });
