@@ -201,7 +201,8 @@ test('CONVC-12: 「X まで」だけの営業時間の変更は、取った日�
   shop.notices = [sentence];
   const row = UH.utahiroRow('uh-1', shop, { today: TODAY });
   assert.deepEqual(row.hours.overrides.map(({ from, to, hours }) => [from, to, hours]), [['2026-11-26', '2026-12-31', '?']]);
-  assert.deepEqual(row.schedule.regular.periods, [], '営業時間の変更は料金の期間ではない');
+  // 何時に閉まるか書かれていないので、その日の金額も出さない（2026-12-25。POLICIES 2.8。前は金額を出していた）
+  assert.deepEqual(row.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), [['2026-11-26', '2026-12-31', '?']]);
   assert.deepEqual(UH.utahiroRow('uh-1', shop, { today: '2026-12-02' }).hours.overrides, row.hours.overrides);
   // X を過ぎても捨てない（変換する日で本体を変えない。CONV2-02。過去の上書きは先の日の営業時間を変えない）
   assert.deepEqual(UH.utahiroRow('uh-1', shop, { today: '2027-01-02' }), row);
@@ -460,6 +461,11 @@ test('歌広場: 見本の店は、v2 で読める店が priced、読めない�
       const unknown = rows[id].tables.flatMap((table) => table.plans.flatMap((plan) => plan.rows
         .filter((row) => row.prices.includes('?')).map((row) => [plan.name, row.label, row.prices])));
       assert.deepEqual(unknown, [['フリータイム 11:00～20:00', '土・日・祝日', ['?', '?']]], id);
+      continue;
+    }
+    // 24 時間営業の日があって帯が OPEN・CLOSE の表も v3 だけが読む（朝の帯は "?"。POLICIES 2.8）
+    if (v2.reason === '24h-open-close') {
+      assert.deepEqual([rows[id].status, rows[id].tables[0].bands[0]], ['priced', { from: '05:00', to: '10:00' }], id);
       continue;
     }
     assert.equal(rows[id].status, v2.reason ? 'unknown' : 'priced', id);
@@ -994,7 +1000,8 @@ test('CONV2-02: 同じ元データで today を 2026-11-30 から 2026-12-31 ま
   const ended = byId(MB.megabigRows(mb, { today: '2026-12-31' })).ended;
   assert.deepEqual(ended.schedule.regular.periods.map((p) => [p.from, p.to]), [['2026-12-04', '2026-12-10']]);
   const uhEnded = byId(UH.utahiroRows(uh, { today: '2026-12-31' }));
-  assert.ok(uhEnded['uh-ended'].schedule.regular.periods.some((p) => p.to === '2026-12-10'));
+  // 料金の告知（〜12/10）と、時刻の無い短縮の告知（〜12/20）を合わせた期間
+  assert.ok(uhEnded['uh-ended'].schedule.regular.periods.some((p) => p.to === '2026-12-20'));
   assert.ok(uhEnded['uh-borrower'].schedule.regular.periods.length > 0, 'ほかの店の告知の期間を当てた店');
   assert.deepEqual(byId(JS.joysoundRows(js, { today: '2026-12-31' }))['js-ended'].schedule.regular.periods.map((p) => [p.from, p.to]),
     [['2026-11-20', '2026-12-10']]);

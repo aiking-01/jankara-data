@@ -22,7 +22,7 @@ import { pathToFileURL } from 'node:url';
 import { convertUtahiro, parseUtahiroHours } from '../web/utahiro.js';
 import { dedupeTables, jstDate, minutesToClock, parseWindow, writeLines } from './lib.mjs';
 import {
-  BORROWED_NOTE, ROOT, analyzeNotices, borrowPeriods, finalizeRow, loadSeen as loadSeenOf, overridesFromEvents, periodsToSchedule,
+  BORROWED_NOTE, ROOT, analyzeNotices, borrowPeriods, finalizeRow, loadSeen as loadSeenOf, mergeDatePeriods, overridesFromEvents, periodsToSchedule,
   registryIds, sightedPeriods as sightedOf, todayJst, unknownRow, withBorrowed,
 } from './megabig.mjs';
 
@@ -91,10 +91,11 @@ function weekOf(week) {
 function hoursOfEvent(event, week) {
   const text = norm(event.text);
   if (/24時間/.test(text)) return [...ALL_DAY];
-  const range = /(\d{1,2}時(?:\d{1,2}分)?)~(翌?\d{1,2}時(?:\d{1,2}分)?)/.exec(text);
+  const range = /(\d{1,2}(?:時(?:\d{1,2}分)?|:\d{2}))~(翌?\d{1,2}(?:時(?:\d{1,2}分)?|:\d{2}))/.exec(text);
   if (range) {
     const window = parseWindow(`${range[1]}~${range[2]}`);
-    if (window && /^\d{2}:/.test(window.from) && /^\d{2}:/.test(window.to)) return [window.from, window.to];
+    // 「0時～24時」は前の夜の続きとも読めるので決めない（24:00 開店にすると、朝に夜の料金が出る）
+    if (window && /^\d{2}:/.test(window.from) && window.from < '24:00' && /^\d{2}:/.test(window.to)) return [window.from, window.to];
     return '?';
   }
   const open = /オープン時間を(\d{1,2})時(?:へ|に)変更/.exec(text);
@@ -138,6 +139,53 @@ function withoutPackLine(shop) {
   return packed ? { ...shop, bands } : shop;
 }
 
+// ---- 24 時間営業の日があり、帯が「OPEN~18:00」「18:00~CLOSE」の店（2026-12-25。POLICIES 2.8） ----
+// 夜の帯がいつ終わって昼の帯が始まるかが公式の文に無い。決まらない朝（5:00 から昼の帯が確かに始まっている時刻まで）は金額を "?" にし、
+// 昼の帯はその時刻から、夜の帯は翌 5:00 まで。昼の帯が確かに始まっている時刻は、ふだんの日の開店と、昼の帯に書いてある
+// フリータイムの始まりのうち、いちばん遅いもの（どちらも無ければ読まない）。夜の帯が翌 5:00 まで続くことも、夜のフリータイムの終わりで確かめる
+const ONE_RANGE = /^(?:午前)?\d{1,2}:\d{2}~翌?\d{1,2}:\d{2}$/; // 1 行目は時刻だけ。「(水：15:00～)」のような例外が付けば読まない
+const MORNING_NOTE = '朝の時間は、昼と夜のどちらの料金か公式に書かれていないため、金額を出していません';
+const ALL_DAY_LINE = /^金・土・祝前日:24時間(?:営業)?$/;
+const DAWN = 300;
+const NEXT_DAWN = 1740;
+function openAllDay(shop) {
+  const [first, ...rest] = lines(shop.hours);
+  const always = first === '24時間営業' && !rest.length;
+  if (!always && !(rest.length === 1 && ALL_DAY_LINE.test(rest[0]))) return null;
+  if (!always && !ONE_RANGE.test(first)) return null;
+  const base = always ? null : parseUtahiroHours(first);
+  if (!always && (!base || base.always)) return null;
+  const priced = (Array.isArray(shop.bands) ? shop.bands : []).filter((band) => Array.isArray(band?.courses) && band.courses.length);
+  if (priced.length !== 2 || norm(priced[1].label) !== '18:00~CLOSE' || norm(priced[0].label) !== 'OPEN~18:00') return null;
+  // 帯の表の見出しにあるフリータイムの時刻 [始まり, 終わり]（分）
+  const freeTimes = (band) => band.courses.flatMap((course) => (course.tables ?? []).flatMap((table) => lines(table.title).slice(1)
+    .flatMap((line) => [...line.matchAll(/(\d{1,2}):(\d{2})~(翌?)(\d{1,2}):(\d{2})/g)]
+      .map(([, h1, m1, next, h2, m2]) => [Number(h1) * 60 + Number(m1), Number(h2) * 60 + Number(m2) + (next ? 1440 : 0)]))));
+  if (!freeTimes(priced[1]).some(([, end]) => end >= NEXT_DAWN)) return null;
+  const starts = freeTimes(priced[0]).map(([start]) => start);
+  const [open, close] = always ? [null, NEXT_DAWN] : base.week['月'];
+  if (open !== null) starts.push(open);
+  if (!starts.length || close < NEXT_DAWN) return null;
+  const from = Math.max(...starts);
+  const earliest = Math.min(...starts);
+  if (earliest <= DAWN || from >= 18 * 60) return null;
+  const clock = (value) => `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`;
+  // 24 時間営業の日の次の日（日・祝）は、朝に開いているかが書かれていないので "?"
+  const week = Object.fromEntries(WEEK_KEYS.map((key) => {
+    if (always || ['fri', 'sat', 'pre_hol'].includes(key)) return [key, [...ALL_DAY]];
+    return [key, ['sun', 'hol'].includes(key) ? '?' : [minutesToClock(open), minutesToClock(close)]];
+  }));
+  return {
+    // v2 の検査（告知のほかの全部）に通すための写し。営業時間だけを v2 が読める形にする。24 時間営業の日と次の日（日・祝）は、
+    // フリータイムのいちばん早い始まりから。ふだんの日は書いてある開店からなので、開店より早いフリータイムがあれば v2 の検査で落ちる
+    shop: { ...shop, hours: always ? `${clock(earliest)}～翌5:00`
+      : `${clock(open)}～翌5:00\n金・土・日・祝日・祝前日：${clock(earliest)}～翌5:00` },
+    morning: { from: '05:00', to: minutesToClock(from) },
+    windows: [{ from: minutesToClock(from), to: '18:00' }, { from: '18:00', to: '29:00' }],
+    week,
+  };
+}
+
 // 1 店の行を作る。shop は source/utahiro_prices.json の 1 店。others はほかの店の料金の告知の期間（sightedPeriods）、
 // lastSeen はこの店を最後に確かめた日時（source/seen.json。epoch 秒）
 export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
@@ -153,6 +201,8 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   // 帯が時刻で書いてあり（「8:00~18:00」「18:00~翌8:00」）、どの曜日も開店から閉店までを覆う店は、書いてある時刻のまま帯にする
   // （2026-11-30 の uh-131）。営業時間の変更の告知がある店は、変わった時間を帯が覆うか分からないので今までどおり読まない
   if (v2.reason === 'band-not-open-close' && !analysis.hours.length) v2 = convertUtahiro(readable, { explicitBands: true });
+  const allDay = v2.reason === '24h-open-close' || v2.reason === 'hours' ? openAllDay(readable) : null;
+  if (allDay) v2 = convertUtahiro(allDay.shop);
   if (v2.reason) return bad(v2.reason === 'missing' ? 'not_collected' : 'unreadable', `v2: ${v2.reason}`);
   if (analysis.reason) return bad(analysis.reason, analysis.detail, { notices: analysis.notices, notes: analysis.notes });
   // ほかの店の告知の期間（megabig.mjs の borrowPeriods。メガビッグと同じ守り）
@@ -162,14 +212,19 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   }
   const allPeriods = withBorrowed(analysis.periods, borrowed);
 
-  const hours = parseUtahiroHours(shop.hours);
-  const week = hours.always ? Object.fromEntries(WEEK_KEYS.map((key) => [key, [...ALL_DAY]])) : weekOf(hours.week);
+  const hours = allDay ? null : parseUtahiroHours(shop.hours);
+  const week = allDay ? allDay.week : hours.always ? Object.fromEntries(WEEK_KEYS.map((key) => [key, [...ALL_DAY]])) : weekOf(hours.week);
   const priced = shop.bands.filter((band) => Array.isArray(band.courses) && band.courses.length);
   const tables = { regular: { customers: ['学生会員', '一般'], bands: [], plans: [] } };
   const solo = { customers: ['学生会員', '一般'], bands: [], plans: [] };
   let soloDiffers = false;
-  for (const [bandIndex, band] of priced.entries()) {
-    const window = parseWindow(norm(band.label));
+  if (allDay) {
+    tables.regular.bands.push(allDay.morning);
+    solo.bands.push(allDay.morning);
+  }
+  for (const [order, band] of priced.entries()) {
+    const bandIndex = allDay ? order + 1 : order;
+    const window = allDay ? allDay.windows[order] : parseWindow(norm(band.label));
     if (!window) return bad('conversion_error', `band: ${band.label}`);
     tables.regular.bands.push(window);
     solo.bands.push(window);
@@ -209,18 +264,32 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
           if (!w) return bad('conversion_error', `free-range: ${range}`);
           Object.assign(plan, { kind: 'free', name: `フリータイム ${range.replace(/~/g, '～')}`, category: 'free', window: w });
         }
+        if (allDay && slot && order === 0) { // 朝は、昼と夜のどちらの金額か決まらない
+          const unknown = regularRows.map((row) => ({ ...row, prices: row.prices.map(() => '?') }));
+          tables.regular.plans.push({ ...plan, band: 0, rows: unknown });
+          solo.plans.push({ ...plan, band: 0, rows: unknown });
+        }
         tables.regular.plans.push({ ...plan, rows: regularRows });
         solo.plans.push({ ...plan, rows: soloRows });
       }
     }
   }
-  const periods = periodsToSchedule(allPeriods);
+  // 営業時間の変更で、帯の「OPEN」がいつか決まらない日は金額を出さない（2026-12-25。変更後の時間が読めない日と、24 時間営業になる日。
+  // 24 時間営業の日に OPEN を 5:00 と読むと、朝に昼の料金が確定で出る。朝を "?" の帯にした店（allDay）は 24 時間営業のままでよい）
+  const overrides = analysis.hours.length ? overridesFromEvents(analysis.hours, (event) => hoursOfEvent(event, week)) : [];
+  const openLabel = !allDay && priced.some((band) => /OPEN|CLOSE/.test(norm(band.label)));
+  const unsure = overrides.filter(({ hours: value }) => value === '?' || (openLabel && value[0] === ALL_DAY[0]))
+    .filter(({ from, to }) => !allPeriods.some((p) => p.from <= from && (p.to === null || p.to >= to))) // 料金の期間の中の日は、もう "?"
+    .map(({ from, to, label }) => ({ from, to, label }));
+  const closedPeriods = unsure.length ? mergeDatePeriods([...allPeriods, ...unsure]) : allPeriods;
+  const periods = periodsToSchedule(closedPeriods);
   const { tables: unique, index } = dedupeTables(soloDiffers ? [tables.regular, solo] : [tables.regular]);
   const schedule = { regular: { base: index[0], periods } };
-  if (soloDiffers && index[1] !== index[0]) schedule.solo = { base: index[1], periods: periodsToSchedule(allPeriods) };
+  if (soloDiffers && index[1] !== index[0]) schedule.solo = { base: index[1], periods: periodsToSchedule(closedPeriods) };
 
   const notes = [...analysis.notes];
   if (borrowed.length) notes.push(BORROWED_NOTE);
+  if (allDay) notes.push(MORNING_NOTE);
   if (priced.some((band) => band.courses.some((course) => course.tables?.some(isPackTable)))) notes.push(PACK_NOTE);
   if (priced.some((band) => band.courses.some((course) => norm(course.name) !== SOFT))) {
     notes.push('アルコール飲み放題コースの料金は含めていません（ソフトドリンク飲み放題の料金です）');
@@ -232,7 +301,7 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   // 載せるのはソフトドリンク飲み放題のコース（SOFT）の料金だけなので、全プランがドリンクバー込みで注文の義務なし（07 §5）
   const row = { id, status: 'priced', tables: unique, schedule, drink_bar: true };
   const hoursField = { text: cut(norm(shop.hours).replace(/\n/g, ' / '), 2000), week };
-  if (analysis.hours.length) hoursField.overrides = overridesFromEvents(analysis.hours, (event) => hoursOfEvent(event, week));
+  if (overrides.length) hoursField.overrides = overrides;
   row.hours = hoursField;
   if (analysis.notices.length) row.notices = analysis.notices;
   if (notes.length) row.notes = [...new Set(notes)];

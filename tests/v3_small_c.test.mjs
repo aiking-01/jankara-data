@@ -33,19 +33,79 @@ test('歌広場: 期間の中で取った表は、読める形になっても金
   assert.equal(row.tables, undefined);
 });
 
-test('歌広場: 24 時間営業の日があって帯が OPEN・CLOSE の店は、朝に昼と夜のどちらの料金か分からないので読まない', () => {
-  // 営業時間を "?" にして帯を出すと、アプリは 5:00 開店として数え、金・土の朝に昼の料金が確定で出る
+test('歌広場: 24 時間営業の日があって帯が OPEN・CLOSE の店は、昼の帯が始まっていると言える時刻より前を "?" にする', () => {
+  // 夜の帯がいつ終わって昼の帯が始まるかが公式の文に無い。営業時間を "?" にするだけだと、アプリは 5:00 開店として数え、朝に昼の料金が確定で出る
   const after = jst('2027-01-14T12:00:00'); // 期間の告知が終わった後に取り直した写し
-  for (const [id, detail] of [['uh-115', 'v2: hours'], ['uh-141', 'v2: hours'], ['uh-130', 'v2: 24h-open-close']]) {
-    assert.deepEqual(UH[id].bands.slice(0, 2).map((band) => band.label.replace(/[～〜]/g, '~')), ['OPEN~18:00', '18:00~CLOSE'], id);
-    for (const row of [
-      quiet(id),
-      quiet(id, (shop) => { shop.checked_at = after; }),
-      utahiroRow(id, { ...copy(UH[id]), checked_at: after }, { today: '2027-01-15' }),
-    ]) {
-      assert.deepEqual([row.status, row.reason, row.detail, row.tables], ['unknown', 'unreadable', detail, undefined], id);
+  for (const [id, open, sunday] of [['uh-115', '11:00', '?'], ['uh-141', '11:00', '?'], ['uh-130', '10:00', ['05:00', '29:00']]]) {
+    for (const row of [quiet(id), quiet(id, (shop) => { shop.checked_at = after; }), utahiroRow(id, { ...copy(UH[id]), checked_at: after }, { today: '2027-01-15' })]) {
+      assert.equal(row.status, 'priced', id);
+      for (const table of row.tables) {
+        assert.deepEqual(table.bands, [{ from: '05:00', to: open }, { from: open, to: '18:00' }, { from: '18:00', to: '29:00' }], id);
+        const slots = table.plans.filter((plan) => plan.category === 'slot');
+        assert.deepEqual(slots.map((plan) => plan.band), [0, 1, 2], id);
+        assert.ok(slots[0].rows.every((r) => r.prices.every((cell) => cell === '?')), id);
+        assert.ok(slots.slice(1).every((plan) => plan.rows.every((r) => r.prices.every(Number.isInteger))), id);
+      }
+      assert.deepEqual([row.hours.week.fri, row.hours.week.sat, row.hours.week.pre_hol], Array(3).fill(['05:00', '29:00']), id);
+      assert.deepEqual([row.hours.week.sun, row.hours.week.hol], [sunday, sunday], id);
+      assert.ok(row.notes.some((note) => note.includes('朝の時間は')), id);
     }
   }
+  assert.deepEqual(quiet('uh-115').hours.week.mon, ['11:00', '30:00']);
+  assert.deepEqual(yen(quiet('uh-115')).filter(Number.isInteger).slice(0, 4), [210, 290, 300, 340]);
+});
+
+test('歌広場: 24 時間営業の日の書き方・帯が決まった形でなければ、今までどおり読まない', () => {
+  const unread = (id, change) => {
+    const row = quiet(id, change);
+    assert.deepEqual([row.status, row.reason, row.tables], ['unknown', 'unreadable', undefined], JSON.stringify([id, String(change)]));
+  };
+  for (const hours of ['11:00～翌6:00\n金・土：24時間営業', '11:00～翌6:00\n金・土・祝前日：24時間営業(一部日を除く)', '11:00～翌4:00\n金・土・祝前日：24時間営業',
+    '11:00～翌6:00\n金・土・祝前日：24時間営業\n日：10:00～翌5:00', '19:00～翌6:00\n金・土・祝前日：24時間営業', '24時間']) {
+    unread('uh-115', (shop) => { shop.hours = hours; });
+  }
+  unread('uh-115', (shop) => { shop.bands[0].label = '10:00~18:00'; });
+  unread('uh-130', (shop) => { shop.bands[1].label = '18:00~翌5:00'; });
+  // 昼の帯の始まりを言えるものが無い（毎日 24 時間営業で、昼のフリータイムも無い）
+  unread('uh-130', (shop) => { for (const course of shop.bands[0].courses) course.tables = course.tables.filter((table) => table.title === 'お一人様30分料金'); });
+  // 1 行目に曜日ごとの例外が付いている（例外を落とすと、閉まっている時刻に金額が出る）
+  for (const extra of ['(水：15:00～翌6:00)', '(日祝：12:00～翌5:00)']) {
+    unread('uh-115', (shop) => { shop.hours = `11:00～翌6:00 ${extra}\n金・土・祝前日：24時間営業`; });
+  }
+  // ふだんの日の開店より早いフリータイム（営業時間と表の食い違い）
+  unread('uh-115', (shop) => { shop.hours = '12:00～翌6:00\n金・土・祝前日：24時間営業'; });
+  unread('uh-115', (shop) => {
+    for (const course of shop.bands[0].courses) for (const table of course.tables) table.title = table.title.replace('11:00~20:00\n土日祝10:00～20:00', '10:00~20:00');
+  });
+  // 夜の帯が翌 5:00 まで続くと言えるものが無い
+  for (const id of ['uh-115', 'uh-130']) {
+    unread(id, (shop) => { for (const course of shop.bands[1].courses) for (const table of course.tables) table.title = table.title.replaceAll('翌5:00', '翌4:00'); });
+    unread(id, (shop) => { for (const course of shop.bands[1].courses) course.tables = course.tables.filter((table) => table.title === 'お一人様30分料金'); });
+  }
+  // 表のほかの所が読めなければ、同じように読まない
+  unread('uh-115', (shop) => { shop.tail = [...shop.tail, '※12/24・25は特別料金']; });
+});
+
+test('歌広場: 営業時間の変更で「OPEN」がいつか決まらない日は、金額を出さない', () => {
+  // 24 時間営業になる日の OPEN を 5:00 と読むと、朝に昼の料金が確定で出る
+  const all = '2027年1月18日(月)～1月20日(水)の期間中は営業時間を24時間へ変更いたします。';
+  const late = '2027年1月18日(月)～1月20日(水)の期間中はオープン時間を12時へ変更いたします。';
+  const periodsOf = (id, notice) => {
+    const shop = copy(UH[id]);
+    if (id === 'uh-133') shop.hours = '11:00～翌5:00';
+    const row = utahiroRow(id, { ...shop, notices: [notice], checked_at: jst('2027-01-14T12:00:00') }, { today: '2027-01-15' });
+    assert.equal(row.status, 'priced', id);
+    return [row.schedule.regular.periods.map((p) => [p.from, p.to, p.table]), row.hours.overrides[0].hours];
+  };
+  const closed = [['2027-01-18', '2027-01-20', '?']];
+  assert.deepEqual(periodsOf('uh-133', all), [closed, ['05:00', '29:00']]);
+  assert.deepEqual(periodsOf('uh-133', late), [[], ['12:00', '29:00']]); // 決まる変更はそのまま
+  const range = (text) => `2027年1月18日(月)～1月20日(水)の期間中は営業時間を${text}へ変更いたします。`;
+  for (const text of ['12時～翌4時', '12:00～翌4:00']) assert.deepEqual(periodsOf('uh-133', range(text)), [[], ['12:00', '28:00']], text);
+  for (const text of ['0時～24時', '0:00～24:00']) assert.deepEqual(periodsOf('uh-133', range(text)), [closed, '?'], text);
+  // 朝を "?" の帯にした店は、24 時間営業のままでよい。開店の変更は、曜日で時間が違うので決まらない
+  assert.deepEqual(periodsOf('uh-115', all), [[], ['05:00', '29:00']]);
+  assert.deepEqual(periodsOf('uh-115', late), [closed, '?']);
 });
 
 test('歌広場: v2 は 3 時間パックの表を今までどおり読まない', () => {

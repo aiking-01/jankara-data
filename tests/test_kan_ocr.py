@@ -1055,7 +1055,19 @@ class PageReadTests(unittest.TestCase):
             self.assertIn("文字があります", str(caught.exception))
         with self.assertRaises(plan.PageShape) as caught:
             self.read(page_html(9, panes=[self.GOOD[0].replace('<div class="mt-3">', '<div class="mt-3">あ' + "い" * 100), self.GOOD[1], self.GOOD[2]]))
-        self.assertLessEqual(len(str(caught.exception)), 80)  # 文の先頭 60 字まで
+        # 文は記録の上限（200 字）に収まる長さまで残し、タブが見せている画像の番号を付ける
+        self.assertLessEqual(len(str(caught.exception)), plan.PAGE_ERROR_LIMIT)
+        self.assertIn("い" * 100, str(caught.exception))
+        self.assertTrue(str(caught.exception).endswith(" / 画像 1"), str(caught.exception))
+        # 別の店の画像・形の違う番号は「?」。長ければ切ったと分かるように「…」
+        for source, shown in (("77/5", "?"), ("9/012", "?"), ("9/123456789", "123456789")):
+            pane = self.GOOD[0].replace('<div class="mt-3">', '<div class="mt-3">あ').replace("image/9/1", f"image/{source}")
+            with self.subTest(source=source), self.assertRaises(plan.PageShape) as caught:
+                self.read(page_html(9, panes=[pane + "", self.GOOD[1], self.GOOD[2]]))
+            self.assertTrue(str(caught.exception).endswith(f" / 画像 {shown}"), str(caught.exception))
+        with self.assertRaises(plan.PageShape) as caught:
+            self.read(page_html(9, panes=[self.GOOD[0].replace('<div class="mt-3">', '<div class="mt-3">あ' + "い" * 1000), self.GOOD[1], self.GOOD[2]]))
+        self.assertLessEqual(len(str(caught.exception)), plan.PAGE_ERROR_LIMIT)
         # ほかのタブの文字は読まない
         other = self.GOOD[1].replace('<div class="mt-3">', '<div class="mt-3">フリータイムは 3 時間')
         self.assertEqual(self.read(page_html(9, panes=[self.GOOD[0], other, self.GOOD[2]])), [1, 4, 7])

@@ -368,7 +368,14 @@ def read_kan_page(text: str, number: str) -> list[int]:
         raise PageShape(f"30 分料金のタブに画像の見せ方が想定と違う部品があります（{forbidden.group(0)[:20]}）")
     letters = _plain(first)
     if letters:
-        raise PageShape(f"30 分料金のタブに文字があります: {letters[:60]}")
+        # 文の全部（記録の上限まで）と、タブの画像の番号を残す。どう読むかは、記録を見てから変換の側で決める（POLICIES 2.5）
+        shown = []
+        for tag in PAGE_IMG.finditer(first):
+            found = [PAGE_IMAGE_SRC.fullmatch(value) for src in ATTR_SRC.finditer(tag.group(1)) for value in src.groups() if value is not None]
+            shown.append(found[0].group(2) if len(found) == 1 and found[0] and found[0].group(1) == number else "?")
+        names = ",".join(shown) or "なし"
+        names = names if len(names) <= 12 else f"{names[:11]}…"
+        raise PageShape(f"30 分料金のタブに文字があります: {letters[:PAGE_ERROR_LIMIT - 40]} / 画像 {names}")
     images = list(PAGE_IMAGE.finditer(text))
     if len(images) != count:
         raise PageShape(f"料金の画像の URL が {count} 個ではありません（{len(images)} 個）")
