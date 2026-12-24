@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { validateRow } from '../scripts/v3/lib.mjs';
 import { convertManekiV3, convertShop, storeHoursOf } from '../scripts/v3/maneki.mjs';
-import { doubtTable, narrowHours, newsHours, pageHours } from '../scripts/v3/maneki/open-hours.mjs';
+import { doubtTable, narrowHours, newsHours, pageHours, weekHours } from '../scripts/v3/maneki/open-hours.mjs';
 
 const { shops, hours, today } = JSON.parse(readFileSync(new URL('./fixtures/v3/maneki/shops-oh-20261224.json', import.meta.url), 'utf8'));
 const idOf = (name) => `mn-${name}-store`;
@@ -378,4 +378,35 @@ test('期限の長い期間・いつまでと書いていない表は、先の�
     assert.deepEqual(out.tables[0].bands, want);
     assert.equal(out.schedule.regular.periods.length, regular.periods.length);
   }
+});
+
+// ---- 曜日ごとの欄 ----
+
+const week = (weekday, friday, saturday, sunday, monday = weekday) => `月 ${monday} 火 ${weekday} 水 ${weekday} 木 ${weekday} 金 ${friday} 土 ${saturday} 日 ${sunday}`;
+
+test('店のページの曜日ごとの営業時間を、日をまたぐ続きまで読む', () => {
+  const h = (text) => weekHours(text)?.week?.map(({ open, close }) => `${open / 60}-${close / 60}`).join(' ') ?? weekHours(text);
+  assert.equal(h(week('09:00～翌03:00', '09:00～翌05:00', '09:00～翌05:00', '09:00～翌03:00')), '9-27 9-27 9-27 9-27 9-27 9-29 9-29');
+  // 金曜の 24 時から日曜の終わりまで続き、月曜の朝 5 時に閉まる
+  assert.equal(h(week('09:00～翌05:00', '09:00～翌00:00', '24時間営業', '24時間営業', '00:00～05:00, 09:00～翌05:00')), '0-29 9-29 9-29 9-29 9-29 9-77 0-53');
+  // 日の途中で閉まる・曜日が重なる
+  assert.deepEqual(weekHours(week('09:00～12:00, 14:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00')), { unclear: true });
+  assert.deepEqual(weekHours(week('09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00').replace('日 ', '土 ')), { unclear: true });
+  // 決まった形でない欄（曜日が欠ける・休みの曜日・祝日の行・ほかの文）
+  for (const text of ['', '09:00～翌05:00', '24時間営業', '月 09:00～翌05:00', week('定休日', '09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00'), `${week('09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00')} 祝 10:00～翌05:00`]) assert.equal(weekHours(text), null, text);
+});
+
+test('曜日ごとの欄がある店は、その曜日の営業時間の外の金額だけを不明にする', () => {
+  const plain = (storeHours) => gifu([], { storeHours });
+  // 2027-01-05 火・01-08 金・01-09 土・01-10 日
+  days(plain(week('09:00～翌03:00', '09:00～翌05:00', '13:00～翌05:00', '09:00～翌02:00')), { '2027-01-05': '11:00-27:00', '2027-01-08': '11:00-29:00', '2027-01-09': '13:00-29:00', '2027-01-10': '11:00-26:00' });
+  days(plain(week('09:00～翌05:00', '09:00～翌00:00', '24時間営業', '24時間営業', '00:00～05:00, 09:00～翌05:00')), { '2027-01-05': '11:00-29:00', '2027-01-08': '11:00-31:00', '2027-01-09': '11:00-31:00', '2027-01-10': '11:00-29:00' });
+  // 決まった形でない曜日の欄は、店の金額を出さない
+  for (const text of [week('定休日', '09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00'), week('09:00～12:00, 14:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00', '09:00～翌05:00')]) assert.equal(plain(text).status, 'unknown', text);
+});
+
+test('巡回で店の記録に残した営業時間の欄（hours）を、店の一覧の値より先に使う', () => {
+  const edit = (hoursText) => (shop) => { shop.news = []; shop.hours = hoursText; };
+  days(convert('gifu-kitakata', { edit: edit('09:00～翌03:00'), storeHours: '09:00～翌05:00' }), { '2027-01-05': '11:00-27:00' });
+  days(convert('gifu-kitakata', { edit: edit(''), storeHours: '09:00～翌03:00' }), { '2027-01-05': '11:00-27:00' });
 });

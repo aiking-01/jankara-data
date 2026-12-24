@@ -55,6 +55,7 @@ import crawl_plan
 import net
 import seen
 import site_stop
+import update as shop_list
 import update_chains
 
 try:
@@ -513,7 +514,8 @@ def fetch_shop(fetcher: PageFetcher, reader: PdfReader, url: str, old: dict, *, 
     check = old.get("pdf_check")
     checked = check.get("checked_at", 0) if isinstance(check, dict) else 0
     # 前回 PDF を取れなかった店は、ページが変わっていなくても PDF を取り直す
-    full = (refresh or not old.get("modified") or old.get("status") == "pdf-unfetched"
+    # 営業時間の欄（hours）を残す前の記録も、1 回だけページを最後まで読む
+    full = (refresh or not old.get("modified") or (current and "hours" not in old) or old.get("status") == "pdf-unfetched"
             or (current and now - checked >= PDF_RECHECK))
     page = fetcher.read_page(url, None if full else old.get("modified"))
     if page.status in GONE:
@@ -523,6 +525,7 @@ def fetch_shop(fetcher: PageFetcher, reader: PdfReader, url: str, old: dict, *, 
         return {**old, "checked_at": now}, page.size
     links = pdf_links(page.html)
     record = {"modified": page.modified, "checked_at": now, "pdfs": len(links), "news": store_notices(page.html),
+              "hours": shop_list.maneki_hours(page.html),
               "pdf_check": {"checked_at": now}}
     if len(links) != 1:
         # 料金表の PDF が 2 つ以上あれば、どれが通常の料金か分からない（期間限定の PDF を通常料金として読まない）

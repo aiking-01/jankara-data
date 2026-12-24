@@ -3346,6 +3346,9 @@ export function storeHoursOf(doc) {
   return Object.fromEntries(shops.map((shop) => [shop.id, shop.hours]));
 }
 
+// 巡回のたびに店の記録に残す営業時間の欄（hours）。無い・空なら店の一覧（chains.json）の値を使う
+const storeHoursIn = (shop) => (typeof shop?.hours === 'string' && shop.hours.trim() ? shop.hours : null);
+
 // 1 店を v3 の行にする。readDate は店を読んだ日（"YYYY-MM-DD"。readDateOf）、省略すれば店の checked_at、無ければ today（変換する日）。
 // looks は looksAsRead の結果。seasonal が false なら、季節の時期に差し替わった表を短い期間にする前の行（表の読み取りの試験用）
 export function convertShop(id, record, { today, readDate = readDateOf(record, { today }), looks, cautions = loadCautions(), seasonal = true, storeHours = null }) {
@@ -3361,7 +3364,7 @@ export function convertShop(id, record, { today, readDate = readDateOf(record, {
   const read = withNews(found, shop);
   const row = seasonal ? boundSeasonal(read, shop, readDate, cautions) : read;
   if (row.undatable) return unknown(id, 'period_undatable', row.undatable);
-  const open = narrowHours(row, shop, storeHours); // 公式の別の記録で営業していない時間は "?"
+  const open = narrowHours(row, shop, storeHoursIn(shop) ?? storeHours); // 公式の別の記録で営業していない時間は "?"
   return open.undatable ? unknown(id, 'notice_unclear', open.undatable) : open;
 }
 

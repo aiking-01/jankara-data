@@ -546,6 +546,8 @@ def _maneki_extra(item, key, issues):
         issues.append(f"{key}: まねきねこの記録の状態が不正")
     if "pdfs" in item and (type(item["pdfs"]) is not int or not 0 <= item["pdfs"] <= 50):
         issues.append(f"{key}: PDF の数が不正")
+    if "hours" in item and (not isinstance(item["hours"], str) or len(item["hours"]) > 500):
+        issues.append(f"{key}: 営業時間の欄が不正")
     if "extract" in item and type(item["extract"]) is not int:
         issues.append(f"{key}: 取り出しの版が不正")
     # 取得は、PDF を読んだ店（状態の無い extract 2 の記録）に、店のページのお知らせ（news）・PDF の告知（notices）・

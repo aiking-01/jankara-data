@@ -291,7 +291,7 @@ class ParsingTests(unittest.TestCase):
                 self.assertEqual(module.maneki_hours(cell.format(text)), text if expected is None else expected)
         # 欄の終わりのタグが無くても、次の欄までにする。ほかの要素の形（見出しの次の要素）も、その要素の終わりまで
         self.assertEqual(module.maneki_hours("<dt>営業時間<dt>営業時間</dt><dd>9:00～翌5:00<br>金 24時間営業<dt>電話</dt><dd>0120-00-0000"), "9:00～翌5:00 金 24時間営業")
-        self.assertEqual(module.maneki_hours("<div>営業時間</div></div><div><div>11:00～</div><div>翌5:00</div></div><div>12:00</div>"), "11:00～翌5:00")
+        self.assertEqual(module.maneki_hours("<div>営業時間</div></div><div><div>11:00～</div><div>翌5:00</div></div><p>電話</p>"), "11:00～翌5:00")
         self.assertEqual(module.maneki_hours("<table><tr><th>営業時間</th><td>9:00～翌5:00<br>日 9:00～24:00</td></tr></table>"), "9:00～翌5:00 日 9:00～24:00")
         inner = "<table><tr><th>平日</th><td>9:00～翌5:00</td></tr><tr><th>日</th><td>9:00～24:00</td></tr></table>※12/31は18:00まで"
         for nested in (inner, "<dl><dt>平日</dt><dd>9:00～翌5:00</dd><dt>日</dt><dd>9:00～24:00</dd></dl>※12/31は18:00まで"):
@@ -318,6 +318,92 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(module.maneki_hours(cell.format("あ" * (limit - 9))), module.HOURS_TOO_LONG)
         self.assertRegex(module.HOURS_TOO_LONG, r"\d")
         self.assertNotRegex(module.HOURS_TOO_LONG, r"\d\s*[:：時]")
+
+    def test_maneki_hours_never_drop_later_rows(self):
+        """rowspan の表・<div> の並び・終わりのタグの無い欄: 後ろの行も読むか、読めない欄だと分かる文にする。"""
+        both = "平日 9:00～翌5:00 日 9:00～24:00"
+        phone = "<tr><th>電話</th><td>03-1234-5678</td></tr></table>"
+        for markup in (
+            f'<table><tr><th rowspan="2">営業時間</th><td>平日 9:00～翌5:00</td></tr><tr><td>日 9:00～24:00</td></tr>{phone}',
+            f"<table><tr><th rowspan=2>営業時間</th><td>平日</td><td>9:00～翌5:00<tr><th>日</th><td>9:00～24:00{phone}",
+            '<table><tr><td rowspan="2">営業時間</td><td>平日 9:00～翌5:00</td></tr><tr><td>日 9:00～24:00</td></tr><tr><td>定休日</td><td>12/31</td></tr></table>',
+            f"<table><tr><th>営業時間</th><td>平日 9:00～翌5:00</td></tr><tr><th>&nbsp;</th><td>日 9:00～24:00</td></tr>{phone}",
+            f"<table><tr><th>営業時間</th><td>平日 9:00～翌5:00</td></tr><tr><td>日 9:00～24:00</td></tr>{phone}",
+            "<div>営業時間</div><div>平日 9:00～翌5:00</div>\n<div><b>日</b> 9:00～24:00</div><div>定休日</div><div>1/1</div>",
+            "<span>営業時間</span><span>平日 9:00～翌5:00</span><br><span>日 9:00～24:00</span><span>電話</span>",
+            "<h3>営業時間</h3><p>平日 9:00～翌5:00</p><div>日 9:00～24:00</div><p>電話</p>",
+            "<h3>営業時間</h3><p>平日 9:00～翌5:00</p><hr><p>日 9:00～24:00</p><p>電話</p>",
+            "<h3>営業時間</h3><p>平日 9:00～翌5:00</p><img src='x.png'><h4>日 9:00～24:00</h4><p>電話</p>",
+            "<h3>営業時間</h3><p>平日 9:00～翌5:00</p><p>日 9:00～24:00</p><p>平日フリータイム 10:00～18:00</p>",
+            "<dl><dt>営業時間</dt><dd>平日 9:00～翌5:00</dd><dd>日 9:00～24:00</dd><dt>通常料金</dt><dd>10:00～18:00</dd></dl>",
+        ):
+            with self.subTest(markup=markup):
+                self.assertEqual(module.maneki_hours(markup), both)
+        # 次の見出しの行は混ぜない
+        for row in ("<th>定休日</th><td>12/31</td>", "<td>定休日</td><td>12/31</td>"):
+            head = row[1:3]
+            self.assertEqual(module.maneki_hours(f"<table><tr><{head}>営業時間</{head}><td>9:00～翌5:00</td></tr><tr>{row}</tr></table>"), "9:00～翌5:00")
+        # どこまで欄か決まらない
+        for markup in (
+            "<dl><dt>営業時間</dt><dd>9:00～翌5:00<br>※12/31は18:00まで",
+            "<dl><dt>営業時間</dt><dd><div>9:00～翌5:00</div><div>※12/31は18:00まで</div>",
+            "<div>営業時間</div><div>9:00～翌5:00<br>※12/31は18:00まで",
+            "<div>営業時間</div><div>9:00～翌5:00</div><div>※12/31は18:00まで",
+        ):
+            with self.subTest(markup=markup):
+                self.assertEqual(module.maneki_hours(markup), module.HOURS_UNREAD)
+        self.assertRegex(module.HOURS_UNREAD, r"\d")
+        self.assertNotRegex(module.HOURS_UNREAD, r"\d\s*[:：時]")
+
+    def test_maneki_hours_read_day_rows_and_stop_at_other_items(self):
+        """曜日だけの要素・空の見出し・「営業時間」だけの行の下も読み、別の項目の時刻は混ぜない。決まらなければ読めない欄の文。"""
+        both = "平日 9:00～翌5:00 日曜日 9:00～24:00"
+        first, last = "<tr><th>営業時間</th><td>平日 9:00～翌5:00</td></tr>", "<tr><th>電話</th><td>10:00～18:00</td></tr></table>"
+        for markup, expected in (
+            ("<div>営業時間</div><div>平日</div><div>9:00～翌5:00</div><div></div><div>日曜日</div><div>9:00～24:00</div><div>電話</div>", both),
+            ("<div><div>営業時間</div><div>平日 9:00～翌5:00</div></div><div><div>日曜日</div><div>9:00～24:00</div></div>", both),
+            ("<p><b>営業時間</b><br>平日 9:00～翌5:00<br>日曜日 9:00～24:00</p><p>電話</p>", both),
+            (f'<table><tr><th colspan="2">営業時間</th></tr><tr><th>平日</th><td>9:00～翌5:00</td></tr><tr><th>日曜日</th><td>9:00～24:00</td></tr>{last}', both),
+            (f"<table><tr><th>営業時間</th><th>平日</th><td>9:00～翌5:00</td></tr><tr><th></th><th>日曜日</th><td>9:00～24:00</td></tr>{last}", both),
+            ("<table><tr><td>営業時間</td><td>平日 9:00～翌5:00</td></tr><tr><td></td><td>日曜日 9:00～24:00</td></tr><tr><td>受付</td><td>10:00</td></tr></table>", both),
+            (f"<table>{first}<tr><th>&emsp;</th><td>日曜日 9:00～24:00</td></tr>{last}", both),
+            (f"<table>{first}<tr><th><br></th><td>日曜日 9:00～24:00</td></tr>{last}", both),
+            (f"<table>{first}<tr><th>日曜日</th><td>9:00～24:00</td></tr>{last}", both),
+            ("<dl><dt>営業時間</dt><dd>平日 9:00～翌5:00</dd><dt>日曜日</dt><dd>9:00～24:00</dd><dt>フリータイム</dt><dd>10:00～18:00</dd></dl>", both),
+            # rowspan="0" は表の終わりまで。欄の中の別の表では、行を数えない
+            (f'<table>{first.replace("<th>", "<th rowspan=0>")}<tr><td>レギュラー</td><td>9:00～24:00</td></tr></table>', "平日 9:00～翌5:00 レギュラー 9:00～24:00"),
+            (f'<table>{first.replace("<th>", "<th rowspan=2>").replace("9:00～翌5:00", "<table><tr><td>9:00～翌5:00</td></tr><tr><td>-</td></tr></table>")}<tr><td>日曜日 9:00～24:00</td></tr>{last}', "平日 9:00～翌5:00 - 日曜日 9:00～24:00"),
+            (f"<table>{first}<tr><td></td><td>レギュラー 9:00～24:00</td></tr>{last}", "平日 9:00～翌5:00 レギュラー 9:00～24:00"),
+            # 別の項目の時刻は営業時間ではない
+            ("<div>営業時間</div><div>平日 9:00～翌5:00</div><div>電話受付 10:00～18:00</div>", "平日 9:00～翌5:00"),
+            ("<div>営業時間</div><div>平日 9:00～翌5:00</div><div>フリータイム</div><div>10:00～18:00</div>", "平日 9:00～翌5:00"),
+            # 続きか別の話か決まらない
+            ("<div>営業時間</div><div>平日 9:00～翌5:00</div><div>レギュラー営業 9:00～24:00</div>", module.HOURS_UNREAD),
+            ("<div>営業時間</div><div>平日 9:00～翌5:00</div><div>レギュラー 9:00～24:00</div>", module.HOURS_UNREAD),
+            ("<div>営業時間</div><div>平日 9:00～翌5:00</div><div>レギュラー</div><div>日 9:00～24:00</div>", module.HOURS_UNREAD),
+            (f'<table><tr><th colspan="2">営業時間</th></tr><tr><th>レギュラー</th><td>9:00～翌5:00</td></tr>{last}', module.HOURS_UNREAD),
+            ("<table><tr><th>営業時間</th><th>受付</th></tr><tr><td>9:00～翌5:00</td><td>10:00～18:00</td></tr></table>", module.HOURS_UNREAD),
+            (f'<table>{first.replace("<th>", "<th rowspan=2>").replace("</td>", "</td><th>電話</th>")}<tr><td>日 9:00～24:00</td></tr></table>', module.HOURS_UNREAD),
+            ("<div>営業時間</div><div>9:00～翌5:00</div>" + "<div>※" + "あ" * 3000 + "</div>" + ("<div>※" + "い" * 3000 + "</div>") * 8, module.HOURS_UNREAD),
+        ):
+            with self.subTest(markup=markup[:200]):
+                self.assertEqual(module.maneki_hours(markup), expected)
+
+    def test_maneki_hours_prefer_the_cell_with_times(self):
+        """「営業時間」の欄がいくつもあるときは、休みの話の欄のために時刻の欄を落とさない。"""
+        for closed, expected in (("店休日はこちら", "10:00～24:00"), ("本日休業", "本日休業 10:00～24:00"), ("営業停止中", "営業停止中 10:00～24:00")):
+            with self.subTest(closed=closed):
+                self.assertEqual(module.maneki_hours(f"<dl><dt>営業時間</dt><dd>{closed}</dd><dt>営業時間</dt><dd>10:00～24:00</dd></dl>"), expected)
+
+    def test_maneki_hours_keep_closure_without_digits(self):
+        """数字が無くても、休み・閉店の話は消さない。年中無休は休みではない。"""
+        cell = "<dl><dt>営業時間</dt><dd>{}</dd><dt>電話</dt><dd>03-1234-5678</dd></dl>"
+        for text, expected in (("当面の間休業", "当面の間休業"), ("当面の間<br>休業いたします", "当面の間 休業いたします"), ("閉店いたしました", "閉店いたしました"),
+                               ("営業停止中", "営業停止中"), ("営業中止", "営業中止"), ("クローズしました", "クローズしました"), ("CLOSE", "CLOSE"),
+                               ("年中無休", ""), ("定休日なし", ""), ("準備中", ""), ("日によって異なります", "")):
+            with self.subTest(text=text):
+                self.assertEqual(module.maneki_hours(cell.format(text)), expected)
+        self.assertEqual(module.maneki_hours("<div>営業時間</div><div>9:00～翌5:00</div><div>年末年始は休業</div><div>電話</div>"), "9:00～翌5:00 年末年始は休業")
 
     def test_banban_page(self):
         url = "https://karaoke-shin.jp/shop-list/00123.html"

@@ -449,50 +449,188 @@ def parse_kan(url, markup):
 HOURS_LIMIT = 500  # schema/v3/chains.schema.json の hours の上限。超えた店は v3 の一覧から外れるので、原文の代わりに下の文を置く
 HOURS_TOO_LONG = "営業時間の欄が長いため（500字を超える）、公式のページで確かめてください"  # 数字があり時刻が無いので、変換は「読めない欄」として扱う
 
+HOURS_UNREAD = "営業時間の欄の終わりが分からず1行目だけでは決まらないため、公式のページで確かめてください"  # 上と同じく「読めない欄」
+HOURS_LOOK = 30000  # 見出しの後ろを見る長さ
+HOURS_TIME = r"\d\s*[:時]|正午|[一二三四五六七八九十]時"
+HOURS_CLOSED = r"休|閉|停止|中止|クローズ|(?i:close)"  # 数字が無くても残す、営業していない話
+# 続く行・要素が営業時間の続きだと分かる始まり（曜日・時刻・日付・時期・断り）と、別の項目だと分かる始まり
+HOURS_DAY = (r"(?:平日|休日|週末|全日|毎日|通常|年末|年始|大晦日|元[日旦]|お盆|連休|特定日|当面|本日|祝|祭|[月火水木金土日](?=$|[\s曜~・、,:(\-/はの月火水木金土日祝祭※]))")
+HOURS_START = rf"[\s・、,(【\[「★☆■●◆*]*(?:{HOURS_DAY}|※|\d{{1,4}}\s*[:時/年月日]|正午|(?:翌朝?|朝|深夜|夜|午前|午後|[ap]m)\s*\d|open|close|オープン(?!日)|クローズ|開店(?!日)|閉店|営業|臨時)"
+HOURS_OTHER = (r"[\s・(【\[「★☆■●◆※*]*(?:電話|TEL|FAX|受付|最終受付|ご?予約|お?問い?合|お?料金|価格|フリータイム|パック|住所|所在地|〒|アクセス|最寄|交通|定休|店休|駐車|駐輪|設備|部屋|ルーム|座席|席数|お?支払|決済|"
+               r"サービス|備考|メニュー|キャンペーン|地図|MAP|開業|営業(?:担当|所)|オープン日|開店日|ランチ|コース|会員|機種|お知らせ|詳細|営業時間\s*[:※*]*$)")
+
+# 「平日フリータイム 10:00～18:00」「通常料金」: 曜日・時期の語の後が別の項目
+HOURS_OTHER = rf"(?:[\s・(【\[「★☆■●◆※*]*(?:平日|休日|週末|全日|毎日|通常|年末年始|祝前日|祝日|祝|[月火水木金土日](?:曜日?)?)[\s・、~のは]*)*{HOURS_OTHER}"
+
+
+def hours_text(cell):
+    """欄の HTML の文字だけ（全角の数字・記号は半角にする）。続きの欄かどうかを見るため。"""
+    return unicodedata.normalize("NFKC", normalize(html_lib.unescape(re.sub(r"<[^>]*>", " ", cell)))).strip().replace("〜", "~")
+
+
+def hours_day_only(text):
+    """「平日」「日・祝」「(金土)」のように、時刻の無い曜日・日付だけの文字か。"""
+    return bool(re.match(HOURS_START, text, re.I)) and not re.search(HOURS_TIME, text) and not re.sub(rf"{HOURS_DAY}|[\d曜前日年月始末・、,:/~()【】\[\]「」\-\s]", "", text)
+
+
+def hours_open(rest):
+    """終わりのタグが無い欄。後ろの行がどこまで欄かは決まらないので、時刻か休みの話があれば読めない欄の文にする。"""
+    if "<" not in rest:
+        return rest
+    return HOURS_UNREAD if re.search(rf"\d|{HOURS_CLOSED}", hours_text(rest)[:80]) else ""
+
+
+def hours_cells(rest, tag):
+    """開いた tag の後ろを、表・一覧（dl）の終わりまで行ごとの欄に分ける。(行の番号, タグ, 中身, 終わりが分かるか) の列。欄の中の別の表は分けない。"""
+    cells, depth, row = [], 1, 0
+    opened = None if tag == "tr" else (row, tag, 0)
+    for found in re.finditer(r"<(/?)(dl|table|dd|dt|td|th|tr)\b[^>]*>", rest, re.I):
+        name = found.group(2).lower()
+        if name in ("dl", "table"):
+            depth += -1 if found.group(1) else 1
+            if depth:
+                continue
+        elif depth > 1:
+            continue
+        if opened:  # 終わりのタグは省けるので、次の欄の始まりも終わりとみなす
+            cells.append((opened[0], opened[1], rest[opened[2]:found.start()], True))
+            opened = None
+        if not depth:
+            return cells
+        if not found.group(1):
+            row += name in ("tr", "dt")
+            opened = None if name == "tr" else (row, name, found.end())
+    return cells + [(opened[0], opened[1], rest[opened[2]:], False)] if opened else cells
+
+
+def hours_rows(before, rest, tag):
+    """表・一覧の「営業時間」の見出しに続く欄。見出しの rowspan の行と、見出しが無い・空・曜日の行までを返す。"""
+    head = re.search(r"(?is).*<(t[hd]|dt)\b([^>]*)>", before)
+    span = re.search(r"(?i)\browspan\s*=\s*[\"']?\s*(\d+)", head.group(2)) if head else None
+    left = (int(span.group(1)) or 1000) - 1 if span else 0  # rowspan="0" は表の終わりまで
+    rows = {}
+    for row, name, cell, ended in hours_cells(rest, tag):
+        rows.setdefault(row, []).append((name, cell, ended, hours_text(cell)))
+    kept = []
+    for row, cells in rows.items():
+        name, text = cells[0][0], next((cell[3] for cell in cells if cell[3]), "")
+        own = row + (tag == "tr") <= left
+        same = row == 0 and tag != "tr"  # 「営業時間」と同じ行
+        if not own and text:
+            blank = not cells[0][3]
+            if re.match(HOURS_OTHER, text, re.I):
+                break
+            if not (blank or re.match(HOURS_START, text, re.I)):
+                if tag == "tr" and re.search(HOURS_TIME, " ".join(cell[3] for cell in cells)):
+                    return HOURS_UNREAD  # 「営業時間」だけの行の下の、知らない見出し
+                if name in ("th", "dt") or len(cells) > 1 or not re.search(rf"\d|{HOURS_CLOSED}", text):
+                    break
+        for at, (name, cell, ended, text) in enumerate(cells):
+            other = text and not re.match(HOURS_START, text, re.I)
+            if same and at == 0 and other and name in ("th", "dt"):  # 見出しが横に並ぶ表。下の行のどの欄が営業時間か決まらない
+                return HOURS_UNREAD if name == "th" and re.search(HOURS_TIME, hours_text(rest)) else ""
+            if at and (same or not own) and (re.match(HOURS_OTHER, text, re.I) or (same and other and name in ("th", "dt"))):
+                return HOURS_UNREAD if left else " ".join(kept)  # 同じ行に別の見出しがあり、下の行もあると、どの欄が続きか決まらない
+            if not ended:
+                cell = hours_open(cell)
+                if cell == HOURS_UNREAD:
+                    return cell
+            kept.append(cell)
+    return " ".join(kept)
+
+
+def hours_element(rest, tag):
+    """開いた要素の中身の終わりと、終わりのタグの後ろの位置。閉じていなければ None。"""
+    depth = 1
+    for found in re.finditer(rf"<(/?){tag}\b[^>]*>", rest, re.I):
+        depth += -1 if found.group(1) else 1
+        if not depth:
+            return found.start(), found.end()
+    return None
+
+
+def hours_next(rest, at):
+    """at の後ろの次の要素か、タグの外の文字。(中身, 後ろの位置, 終わりが分かるか, 親の要素をまたいだか)。無ければ None。"""
+    gap = re.compile(r"(?:\s|&nbsp;|&emsp;|&#160;|<(?:br|hr|img|wbr)\b[^>]*>|</[a-z][^>]*>)*", re.I).match(rest, at)
+    more = re.compile(r"<(p|div|span|small|ul|ol|li|b|strong|em|font|section|dl|table|h[1-6])\b[^>]*>", re.I).match(rest, gap.end())
+    crossed = "</" in gap.group(0)
+    if not more:
+        text = re.compile(r"[^<]+").match(rest, gap.end())
+        return (text.group(0), text.end(), True, crossed) if text else None
+    end = hours_element(rest[more.end():], more.group(1))
+    if not end:
+        return rest[more.end():more.end() + 200], len(rest), False, crossed
+    return rest[more.end():more.end() + end[0]], more.end() + end[1], True, crossed
+
+
+def hours_siblings(rest, tag):
+    """見出しの次の要素と、続けて並ぶ要素（<div>・<p>・<span> など）・文字のうち、曜日・時刻・日付・断り・休みのあるもの。
+
+    曜日だけ・空の要素は続きとみなす。知らない語で始まる時刻は、営業時間か別の話か決まらないので、読めない欄の文にする。
+    """
+    if tag in ("br", "img", "hr", "input", "wbr"):
+        cell, at = "", 0
+    else:
+        end = hours_element(rest, tag)
+        if not end:
+            return hours_open(rest)
+        cell, at = rest[:end[0]], end[1]
+    while more := hours_next(rest, at):
+        inner, at, ended, crossed = more
+        text = hours_text(inner)
+        if not text:
+            continue
+        starts = re.match(HOURS_START, text, re.I)
+        timed = re.search(HOURS_TIME, text)
+        if re.match(HOURS_OTHER, text, re.I) or (crossed and not (starts and (timed or hours_day_only(text)))):
+            break
+        if not (starts and (timed or hours_day_only(text))) and not re.search(rf"\d\s*/|※|営業|{HOURS_CLOSED}", text):
+            after = hours_next(rest, at)
+            later = hours_text(after[0]) if after and not after[3] else ""
+            if timed or (re.match(HOURS_START, later, re.I) and re.search(HOURS_TIME, later)):
+                return HOURS_UNREAD
+            break
+        if not ended or len(cell) > 40 * HOURS_LIMIT or (timed and not starts):
+            return HOURS_UNREAD
+        cell = f"{cell} {inner}"
+    return cell
+
 
 def maneki_hours(markup):
     """店のページの「営業時間」の欄（<dt>営業時間</dt><dd>…</dd>）の文字を、<br> やタグをまたいで全部返す。
 
     長さでは切らない（後ろの行の「年末年始は 18:00 まで」が黙って消えると、閉店後の金額が出る）。書き方を知らない欄も、数字があれば
     原文のまま残す。読めるかどうかは v3 の変換（maneki/open-hours.mjs の pageHours）が決める。
-    数字の無い文だけの欄（「準備中」「日によって異なります」）と、欄の無いページは空。電話番号の数字は数えない。
-    1 つの見出しに欄が続くとき（<dd>…</dd><dd>12/31は…</dd>、見出しの後の <p> の並び）は、つないで返す。
+    数字の無い文だけの欄（「準備中」「日によって異なります」）と、欄の無いページは空。ただし休み・閉店・停止・中止の話（「当面の間休業」「営業停止中」）は
+    原文を残す。電話番号の数字は数えない。「営業時間」の欄がいくつもあれば、時刻のある欄を先に選び、休業・閉店の欄があればその前につなぐ。
+    1 つの見出しに欄が続くとき（<dd>…</dd><dd>12/31は…</dd>、見出しの後の <p>・<div> の並び、rowspan の 2 行目以降、見出しが空・曜日だけの行、
+    「営業時間」だけの行の下）は、つないで返す。別の項目（電話・受付・料金・フリータイム・住所・定休日など）で始まる行・要素からは続きにしない。
+    どこまで欄か決まらないとき（終わりのタグが無い・知らない語で始まる時刻が続く）は、読めない欄だと分かる文（HOURS_UNREAD）を返す。
     """
     markup = re.sub(r"(?is)<!--.*?-->|<(script|style)\b.*?</\1\s*>", " ", markup)
     cells, others = [], []
     for label in re.finditer(r"営業時間[※＊*:：\s]*(?:(?:</[^>]+>|<(small|span|sup)\b[^>]*>[^<\d]{0,20}</\1>)\s*)+<([a-z][a-z0-9]*)\b[^>]*>", markup, re.I):
-        tag, rest = label.group(2).lower(), markup[label.end():]
-        depth = 1
-        if tag in ("dd", "td"):  # 終わりのタグは省けるので、次の欄の始まりも終わりとみなす。欄の中の別の表・一覧（dl・table）は飛ばす
-            for found in re.finditer(r"<(/?)(dl|table|dd|dt|td|th|tr)\b[^>]*>", rest, re.I):
-                if found.group(2).lower() in ("dl", "table"):
-                    depth += -1 if found.group(1) else 1
-                closed = found.group(1) and found.group(2).lower() == tag
-                if depth == 1 and (re.match(rf"\s*<{tag}\b", rest[found.end():], re.I) if closed else found.group(2).lower() == tag):
-                    continue  # 同じ見出しの次の欄
-                if not depth or (depth == 1 and found.group(2).lower() not in ("dl", "table")):
-                    cells.append(rest[:found.start()])
-                    break
-            else:
-                cells.append(rest.split("<", 1)[0])
-            continue
-        for found in re.finditer(rf"<(/?){tag}\b[^>]*>", rest, re.I):
-            depth += -1 if found.group(1) else 1
-            if not depth:
-                more = ""
-                if tag == "p":  # 時刻・日付・断り（※）のある段落が続くあいだ
-                    more = re.match(r"(?:</p>\s*<p\b[^>]*>(?:(?!</?p\b).)*?(?:\d\s*[:：時/／]\s*\d?|※|営業)(?:(?!</?p\b).)*)*", rest[found.start():], re.I | re.S).group(0)
-                others.append(rest[:found.start()] + more)
-                break
+        tag, rest = label.group(2).lower(), markup[label.end():label.end() + HOURS_LOOK]
+        if tag in ("td", "th", "tr", "dd", "dt"):
+            cells.append(hours_rows(markup[max(0, label.start() - 1000):label.start()], rest, tag))
         else:
-            others.append(rest.split("<", 1)[0])
+            others.append(hours_siblings(rest, tag))
+    timed, closed = [], []
     for cell in cells + others:
         text = normalize(html_lib.unescape(re.sub(r"<[^>]*>", " ", cell)))
         plain = re.sub(r"0\d{1,4}[-(]\d{1,4}[-)]\d{3,4}", "", unicodedata.normalize("NFKC", text))
+        text = re.sub(r"\s*([～〜~])\s*", r"\1", text)
         if re.search(r"\d|正午|[一二三四五六七八九十]時", plain):
-            text = re.sub(r"\s*([～〜~])\s*", r"\1", text)
-            return text if len(text) <= HOURS_LIMIT else HOURS_TOO_LONG
-    return ""
+            timed.append(text)
+        elif re.search(HOURS_CLOSED, re.sub(r"無休|定休日\s*:?\s*(?:なし|無し)", "", plain)):
+            closed.append(text)
+    if not timed:
+        text = closed[0] if closed else ""
+    else:
+        text = next((text for text in timed if text == HOURS_UNREAD or re.search(HOURS_TIME, unicodedata.normalize("NFKC", text))), timed[0])
+        if text != HOURS_UNREAD:
+            text = " ".join([*dict.fromkeys(note for note in closed if re.search(r"休業|休館|臨時休|閉店|閉館|停止|中止|クローズ|(?i:close)", note)), text])
+    return text if len(text) <= HOURS_LIMIT else HOURS_TOO_LONG
 
 
 def parse_maneki(url, markup):

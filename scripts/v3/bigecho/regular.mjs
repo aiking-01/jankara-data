@@ -31,10 +31,57 @@ const CLASS_TALK = [
   // 会員でない学生・シニアの金額が、学割・シニアの行と別に書いてある
   [new RegExp(S`^(?:${DAYS}の?一般学生(?:・シニア)?は\d+円)+(?:夜料金にシニア料金はございません)?$`), ['学生', 'シニア']],
 ];
+// 区分を、飲み物の条件の一方に限る断り（「一般のお客様はドリンクバー付のみのご案内となります」）。もう一方の金額では入れないので、その区分の列を "?" にする
+const CLASS_WORD = S`(?:学生会員|非会員|会員|一般|学生|学割|シニア)(?:様|の?お客様|の方)?`;
+const COURSE_WORD = S`(?:(?:ソフト)?ドリンクバー|DB|(?:1|ワン)(?:ドリンク|オーダー)|(?:アルコール|ソフトドリンク)?飲み?放題)`;
+const ONE_COURSE = new RegExp(S`^((?:${CLASS_WORD}[・、]?)+)は、?${COURSE_WORD}[^、。]{0,6}?(?:のみ|だけ)(?:の?(?:ご案内|ご利用))?(?:です|(?:と|に)なります|(?:と|に)なっております)?$`);
+function classesLimited(z) {
+  const said = ONE_COURSE.exec(z)?.[1].match(/学生会員|非会員|会員|一般|学生|学割|シニア/g);
+  if (!said || said.includes('非会員') || (said.includes('会員') && said.includes('一般'))) return null;
+  return [...new Set(said.flatMap((who) => ({ 会員: ['会員', '学生会員'], 学生: STUDENTS, 学割: STUDENTS })[who] ?? [who]))];
+}
+// 区分・年齢の語と飲み物の条件（ドリンクバー付・1 ドリンク・飲み放題）が一緒に出る文は、下の形（どの区分がどの列を使えるかを変えない）でなければ読まない。
+// 「高校生は…のみ」「一般のお客様は…が必須」「…付でのご案内」のように言い方が多く、危ない語を足していくと、知らない言い方のたびに使えない列の金額が残る
+const WHO = /学生|学割|生徒|高校生|中高生|シニア|エルダー|会員|一般|ビジター|社会人|未成年|成人|大人(?!気|数)|高齢|\d+[歳才代]/;
+const NO_CLASS = /小中?学生|会員様、一般様とも/g; // 子どもの室料と、区分で変わらないと言う語。区分の断りではない
+const COURSE = new RegExp(S`${COURSE_WORD}|ドリンク(?:付|込|制|代|の?ご?注文)|コース`);
+// 1 ドリンク・ドリンクバーのどちらかに限る言い方。区分の語が無くても（「ドリンクバー付が必須となります」）、使えない列が決まらない
+const ONLY = /のみ|(?<!た)だけ|限定|に限|必須|必要|付き?(?:のプラン)?での?(?:ご案内|ご?利用)|いただけません|頂けません|できません|出来ません|不可|お断り|対象外|除|注文|承って|付けて|つけて|バー付き?(?:です|と|に)|(?:バー|放題|ドリンク|オーダー)制/;
+const YOUTH = S`(?:(?:会員)?(?:学生会員|学生|学割|シニア|エルダー)(?:様|の?お客様|の方)?(?:一般)?(?:料金)?[・、/と]?)+`;
+const BAR = S`(?:会員)?(?:(?:ソフト)?ドリンクバー|DB|ソフトドリンク飲み?放題)`;
+const BE = S`(?:です|(?:と|に)?なります|となっております|(?:と|に)なっています)?`;
+// 学生・シニアの料金に飲み物が付くと言う文（v2 の student_drink・senior_drink が、その区分に付ける）。1 ドリンクの列と並ぶ表では、どちらの列の話か決まらない
+const BUNDLED = [
+  S`(?:なお、)?(?:(?:${DAYS}|[昼夜・])+[のは])?${YOUTH}(?:に?は|も|のみ)?、?(?:会員学生料金で)?(?:\d+円で)?${BAR}(?:付き?|込み?|無料)(?:の?(?:料金(?:表記)?|利用|コース))?(?:なので学生のお客様もリーズナブルにお楽しみいただけます|での料金表記となります|${BE})`,
+  S`${YOUTH}に?は${BAR}が(?:含まれて|付いて|ついて)(?:おり|い)ます`, S`${YOUTH}は、?${BAR}付き?での料金表記となります`,
+  S`会員登録が(?:無い|ない)(?:場合は|学生様は)学生一般料金\(DB込み?\)(?:に|と)なります`, S`別途1ドリンクオーダー制学生・シニアソフトドリンクバー込み?`, S`学生の方にはもれなく無料でドリンクバー飲み放題&ソフトクリーム食べ放題もついてくる`, S`すべて会員\(税込\)料金、ドリンクバー付です`,
+].map((source) => new RegExp(S`^\(?${source}\)?$`));
+// どちらの列の金額も使えると分かる、公式のページにあった文
+const EITHER = [
+  S`学生(?:様|料金)以外は(?:1|ワン)ドリンクオーダー制です`, S`学生料金以外は1ドリンク\(有料\)のご注文をお願いしております`, S`会員・一般様は室料\+\d+円で時間無制限ドリンクバー飲み放題となります`, S`会員様料金でドリンクバーは30分毎に\+\d+円でご利用頂けます`,
+  S`学生様以外は1ドリンクオーダー制:室料\d+%OFF、ドリンクバー・飲み放題:総額\d+%OFFでお得`,
+  S`学生に嬉しい学得パックはドリンクバー付きで大変お得です`, S`ドリンクバー付き\d時間1人\d+円のモーニングパックや1人\d+円~の学割\d時間パックなどお得なプラン実施中`, S`学生料金はドリンクバー付きのプランからあります`,
+  S`アルコール飲み放題付きプランは\d+歳未満の方はご利用になれません`,
+  S`なお、ドリンクバー\(料金\d+円\)またはワンドリンクのご注文が必須となります`,
+].map((source) => new RegExp(S`^${source}$`));
+const BAR_EXTRA = new RegExp(S`^ドリンクバーは、?(?:別途|室料|に?プラス|\+)*\d+円${TAX}で?ご利用(?:いただけます|頂けます|できます)$|^別途、?(?:1|ワン)ドリンクの?ご?(?:注文|オーダー)が必要(?:です|となります)$`);
+export function limitsClass(text, { twoDrinks = false } = {}) {
+  const z = plain(text).replace(/(?:平日|週末|土日祝?|全日|期間|数量|時間|季節|朝)限定/g, '').replace(NO_CLASS, '');
+  if (!COURSE.test(z) || classesLimited(z) || CLASS_TALK.some(([pattern]) => pattern.test(z)) || EITHER.some((pattern) => pattern.test(z))) return false;
+  if (BUNDLED.some((pattern) => pattern.test(z))) return twoDrinks;
+  return WHO.test(z) || (twoDrinks && ONLY.test(z) && !BAR_EXTRA.test(z));
+}
+// パック・フリータイムの表の注記: 「(区分)は…(飲み物の条件)…のみ」と、その逆の形だけ（「会員限定、ドリンクバー付」は、その表の話）
+export function limitsInPlan(text) {
+  const z = plain(text).replace(NO_CLASS, '');
+  const [who, course, only] = [WHO, COURSE, /のみ|(?<!た)だけ|に限|必須|付き?での?(?:ご案内|ご?利用)|(?:利用|案内|選択)[^、。]{0,4}ません|不可/].map((pattern) => pattern.source);
+  return !/パック|フリータイム|グループ/.test(z) && new RegExp(S`(?:${who})[^、。]*は[^。]*(?:${course})[^。]*(?:${only})|(?:${course})[^、。]*は[^。]*(?:${who})[^。]*(?:${only}|限定)`).test(z) && limitsClass(text);
+}
+
 // 文 1 つが金額を変える区分の配列か null
 export function classesIn(text) {
   const z = plain(text);
-  return CLASS_TALK.find(([pattern]) => pattern.test(z))?.[1] ?? null;
+  return CLASS_TALK.find(([pattern]) => pattern.test(z))?.[1] ?? classesLimited(z);
 }
 // 表の h3・時間帯・題・列見出しを、文の確認（watchSentences）が見る 1 つ分に分けたもの
 export const labelParts = (section) => [section.heading, section.time, section.title, ...(section.header ?? []).slice(1)].flatMap((label) => String(label ?? '').split(/[※【】＊]/));

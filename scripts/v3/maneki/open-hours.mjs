@@ -311,6 +311,40 @@ export function pageHours(raw) {
   return /\d/.test(text) ? { unclear: true } : null;
 }
 
+// 曜日ごとの欄（「月 00:00～05:00, 09:00～翌05:00 … 金 09:00～翌00:00 土 24時間営業 日 24時間営業」）→ 日〜土の { open, close }（分。営業日の始まりの日の 0 時から）。
+// 7 つの曜日が 1 回ずつ、決まった形で書いてあるときだけ。ほか（休みの曜日・祝日の行・日の途中で閉まる曜日）は null か { unclear: true }。
+// 金曜の 24 時までと土曜の 0 時からのように、日をまたいで続く時間はつなぐ。閉店が次の営業日（翌 5 時から先）へ続く日は close が 29 時を超える
+const WEEK_SPAN = S`\d{1,2}:\d{2}~翌?\d{1,2}:\d{2}`;
+const WEEK_ROW = new RegExp(S`([月火水木金土日])(24時間営業|${WEEK_SPAN}(?:[、,]?${WEEK_SPAN})*)`, 'g');
+export function weekHours(raw) {
+  const text = flat(raw);
+  if (!new RegExp(`^(?:${WEEK_ROW.source}){7}$`).test(text)) return null;
+  const spans = [];
+  const seen = new Set();
+  for (const [, day, value] of text.matchAll(WEEK_ROW)) {
+    const at = '日月火水木金土'.indexOf(day);
+    seen.add(at);
+    const list = value.startsWith('24時間') ? [[0, DAY]] : value.match(new RegExp(WEEK_SPAN, 'g')).map((span) => {
+      const [, open, openMinute, next, close, closeMinute] = /^(\d+):(\d+)~(翌?)(\d+):(\d+)$/.exec(span);
+      const [from, to] = [Number(open) * 60 + Number(openMinute), Number(close) * 60 + Number(closeMinute)];
+      return [from, to + (next || to < from ? DAY : 0)];
+    });
+    if (list.some(([from, to]) => from >= DAY || to <= from || to > from + DAY)) return { unclear: true };
+    for (const week of [-1, 0, 1]) for (const [from, to] of list) spans.push([from + (week * 7 + at) * DAY, to + (week * 7 + at) * DAY]);
+  }
+  if (seen.size !== 7) return { unclear: true };
+  const joined = [];
+  for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
+    if (joined.length && from <= joined.at(-1)[1]) joined.at(-1)[1] = Math.max(joined.at(-1)[1], to);
+    else joined.push([from, to]);
+  }
+  const week = [...seen].sort().map((at) => {
+    const open = joined.filter(([from, to]) => from < at * DAY + MORNING && to > at * DAY + 300);
+    return open.length === 1 ? { open: Math.max(0, open[0][0] - at * DAY), close: open[0][1] - at * DAY } : null;
+  });
+  return week.includes(null) ? { unclear: true } : { week }; // 日の途中で閉まる曜日があれば、どの時間が閉まっているかを決めない
+}
+
 // ---- 3. PDF の注記の開店 ----
 
 const STAR_OPEN = /★[^。※]*?(\d{1,2})時開店、それ以外は(\d{1,2})時開店[^。※]*/;
@@ -472,7 +506,8 @@ export function narrowHours(row, shop, storeHours) {
   const readDay = Number.isInteger(shop.checked_at) ? new Date((shop.checked_at + 32400) * 1000).toISOString().slice(0, 10) : null;
   const words = news.map((notice) => tidy(notice.text));
   const written = typeof storeHours === 'string' ? tidy(storeHours) : '';
-  const unread = words.map((text) => unreadClosing(text)).find(Boolean) ?? unreadClosing(written, { field: true }) ?? skipsDays(words.join('。'))
+  const daily = weekHours(storeHours);
+  const unread = words.map((text) => unreadClosing(text)).find(Boolean) ?? (daily ? (daily.week ? null : `営業時間の欄 ${written.slice(0, 40)}`) : unreadClosing(written, { field: true })) ?? skipsDays(words.join('。'))
     ?? news.map((notice) => opensLater(tidy(notice.text), [notice.date, readDay].filter((date) => isDate(date ?? '')).sort().at(-1))).find(Boolean);
   if (unread) return { undatable: `closing-unread ${unread}` };
   if (row.last_entry === undefined && (words.some((text) => saysLastEntry(text)) || saysLastEntry(written, { field: true }))) {
@@ -495,8 +530,8 @@ export function narrowHours(row, shop, storeHours) {
     if (dates.size) datedHours.push({ dates, open: 0, close: closeOf(clock), text: notice.text });
   }
   const renewed = own ? [] : news.map(renewedOf).filter(Boolean);
-  const field = pageHours(storeHours);
-  const page = field?.unclear || field?.allDay ? null : field;
+  const field = daily ?? pageHours(storeHours);
+  const page = field?.unclear || field?.allDay || field?.week ? null : field;
   const star = own ? null : notesOf(shop).map((text) => STAR_OPEN.exec(flat(text))).find(Boolean);
   const starOpen = star ? Math.max(Number(star[1]), Number(star[2])) * 60 : 0;
   const pdfTexts = own ? [] : [...notesOf(shop), ...(shop.tables ?? []).flatMap((raw) => (raw ?? []).map((token) => token[0]))];
@@ -506,7 +541,7 @@ export function narrowHours(row, shop, storeHours) {
     .flatMap((notice) => limits(notice.text, nearest(isDate(notice.date ?? '') ? dayNumber(notice.date) : null, 0, NEWS_NEAR)).map((limit) => ({ ...limit, text: notice.text, date: isDate(notice.date ?? '') ? notice.date : null })));
   // 店のページの欄が 24 時間営業なら、年末年始などの日付だけの「24時間営業」は食い違わないので使わない
   const allLimits = [...pdfLimits, ...newsLimits, ...(field?.unclear ? [UNSURE] : [])].filter((limit) => !(field?.allDay && limit.dated));
-  if (!records.length && !datedHours.length && !page && !star && !allLimits.length) return row;
+  if (!records.length && !datedHours.length && !page && !field?.week && !star && !allLimits.length) return row;
 
   // 「金・土は翌5時まで営業」だけで、月〜木の閉店がどの記録にも無い
   const weekendOnly = (record) => record.items.some((item) => item.close < Infinity && item.close > DAY)
@@ -529,6 +564,12 @@ export function narrowHours(row, shop, storeHours) {
     const why = [];
     if (!allDay) {
       if (page) { open = Math.max(open, page.open); close = Math.min(close, page.close); told = page.close < Infinity; }
+      if (field?.week) {
+        const today = field.week[new Date(`${date}T00:00:00Z`).getUTCDay()];
+        open = Math.max(open, today.open);
+        if (today.close <= MORNING) close = Math.min(close, today.close); // 次の営業日へ続く日は、この日の閉店が無い
+        told = true;
+      }
       for (const item of datedHours) if (item.dates.has(date)) {
         why.push(item.text);
         open = Math.max(open, item.open);

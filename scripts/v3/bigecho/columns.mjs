@@ -94,6 +94,9 @@ const twoDrinks = (section) => {
   return labels.length === 2 && ROOM_COLUMN.test(labels[0]) && BAR_COLUMN.test(labels[1]);
 };
 
+// 飲み物の条件の列が 2 つ並ぶ 30 分表がある店か（分けられなければ、表には 1 ドリンクの列だけが残る）
+export const hasTwoDrinks = (shop) => slotsOf(shop).some(twoDrinks);
+
 // 飲み物の条件の列を 1 列ずつの表に分けた sections。店の 30 分表のどれかで決まらなければ null（一部の曜日・時間帯だけ分けない）
 function splitDrinks(sections) {
   const slots = sections.filter(B.isSlotSection);
@@ -253,10 +256,19 @@ export function noticesByBlock(shop, notices, { resolveRange, isoOf }) {
 const CHILD = /^(?:保護者様?同伴(?:で|の|にて|での)*)?(?:小学生|未就学)[^。]*(?:半額|無料|料金)/;
 const SHORTER = /^閉店時間は予告なく予定時間を短縮する場合がございます(?=[。 ]|$)/;
 const balanced = (text) => (text.match(/[(（【「]/g) ?? []).length === (text.match(/[)）】」]/g) ?? []).length;
+// 表を指す文（「上記期間以外は店舗までお問い合わせください」）は、注記だけを見る人には指す先が無いので、そこから後ろを載せない。
+// 後ろに子どもの条件が続くか、子どもの文そのものが表を指すなら、文ごと載せない（条件を落とさない）
+const POINTER = /上記|下記|左記|右記|(?:上|下)の(?:表|料金)/;
+function withoutPointers(item) {
+  const sentences = item.split(/(?<=。)/);
+  const at = sentences.findIndex((one) => POINTER.test(one));
+  if (at < 0) return item;
+  return at === 0 || /小学生|未就学|保護者|同伴|[()（）]/.test(sentences.slice(at).join('')) ? '' : sentences.slice(0, at).join('').trim().replace(/。$/, '');
+}
 // 30 分表の注記にある、金額を変えない公式の文の原文。長い文・日付のある文・多すぎる店は載せない
 export function plainNotes(shop, room = 32) {
   const texts = new Set();
-  const itemsOf = (section) => String(section.note ?? '').split(/[※◆◇■□●○◎☆★\n]/).map((raw) => raw.replace(/\s+/g, ' ').trim().replace(/。$/, ''));
+  const itemsOf = (section) => String(section.note ?? '').split(/[※◆◇■□●○◎☆★\n]/).map((raw) => withoutPointers(raw.replace(/\s+/g, ' ').trim().replace(/。$/, '')));
   const all = (shop.sections ?? []).flatMap(itemsOf);
   for (const section of (shop.sections ?? []).filter((one) => /30分/.test(B.norm(`${one.heading} ${one.time} ${one.title}`)))) {
     for (const short of itemsOf(section)) {

@@ -120,7 +120,7 @@ def current(**extra):
     """告知を残すようにした後の記録"""
     return {"modified": MODIFIED, "pdf": PDF, "etag": 'W/"a"', "length": 10, "extract": maneki.EXTRACT,
             "pdf_check": {"checked_at": int(time.time())}, "pdfs": 1, "news": [], "tables": [["keep"]],
-            "notices": [], "pages": [], "checked_at": 1, **extra}
+            "notices": [], "pages": [], "hours": "09:00～翌05:00", "checked_at": 1, **extra}
 
 
 class FetchShopTest(Base):
@@ -147,6 +147,20 @@ class FetchShopTest(Base):
         self.assertEqual(shop["tables"], [["keep"]])
         self.assertGreater(shop["pdf_check"]["checked_at"], old["pdf_check"]["checked_at"])
         self.assertEqual(shop["news"], [{"date": "2026-11-20", "text": "12/29~1/3は 年末年始特別料金です"}])
+
+    def test_store_hours_are_recorded_and_old_records_read_the_whole_page_once(self):
+        week = "".join(f'<div><span>{day}</span> <span>09:00～翌03:00</span></div>' for day in "月火水木金土日")
+        page = page_html().replace(b"</body>", f"<dl><dt>営業時間</dt><dd>{week}</dd></dl></body>".encode())
+        old = current()
+        del old["hours"]
+        site = FakeSite(page=page, pdf=FakeResponse(status=304))
+        shop, _ = self.fetch(site, old)
+        self.assertEqual(shop["hours"], " ".join(f"{day} 09:00～翌03:00" for day in "月火水木金土日"))
+        self.assertEqual(shop["tables"], [["keep"]])
+        # 残した後は、ページが変わらなければ先頭だけ
+        shop, size = self.fetch(FakeSite(page=page), shop)
+        self.assertLessEqual(size, maneki.CHUNK)
+        self.assertIn("月 09:00", shop["hours"])
 
     def test_changed_page_with_same_pdf_uses_etag(self):
         site = FakeSite(pdf=FakeResponse(status=304))

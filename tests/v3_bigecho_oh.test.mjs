@@ -573,3 +573,136 @@ test('列見出しの曜日は、区切りが「、」「/」でも全部に当�
   // 列の境目が違う列は、境目の間だけ。名指しに無い祝日・祝前日も
   assert.deepEqual(edgeList(columned('土日(16:00～)'), 'gap'), [[['土', '日', '祝', '祝前'].sort().join(''), [960, 1020]]]);
 });
+
+// ---- 営業の語が無い開店・閉店の行と、営業時間の欄の残り ----
+
+// 金額が数字の 30 分の帯。priced でなければ理由
+const paidBands = (row) => (row.status !== 'priced' ? row.detail : [...new Set(row.tables.flatMap((table) => table.plans
+  .filter((plan) => plan.kind === 'unit' && plan.rows.some((one) => one.prices.some(Number.isInteger)))
+  .map((plan) => `${table.bands[plan.band].from}-${table.bands[plan.band].to}`)))].join(' '));
+const COLUMNS = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/columns_20261224.json', import.meta.url), 'utf8')).shops;
+// 通常の表を全部の曜日に使う店（月〜木・日祝 10:00～4:00、金・土・祝前 10:00～5:00）
+const withText = (text, field = 'notice') => {
+  const shop = structuredClone(COLUMNS['be-0411']);
+  if (field === 'notice') shop.notice = text;
+  else if (field === 'price_notes') shop.price_notes = [text];
+  else shop.sections.push({ heading: 'パック料金', time: '3時間パック', title: '', note: `※${text}`, header: ['', '全日'], rows: [] }); // 30 分表でない表の注記
+  return paidBands(convert(shop));
+};
+const ALL_DAY = 'OPEN-18:00 18:00-CLOSE';
+
+test('お知らせの「CLOSE 2:00」「平日 OPEN 12:00」「日曜日は10:00～24:00」「12:00～」は、営業時間の欄より短い時間を不明にする', () => {
+  assert.equal(withText(''), ALL_DAY);
+  const cases = {
+    'CLOSE 2:00': 'OPEN-18:00 18:00-26:00',
+    'OPEN～24:00': 'OPEN-18:00 18:00-24:00',
+    '～24:00': 'OPEN-18:00 18:00-24:00',
+    '日曜日は10:00～24:00': 'OPEN-18:00 18:00-24:00',
+    '10:00-24:00': 'OPEN-18:00 18:00-24:00',
+    'OPEN 12:00': '12:00-18:00 18:00-CLOSE',
+    '平日 OPEN 12:00': '12:00-18:00 18:00-CLOSE',
+    平日オープン12時: '12:00-18:00 18:00-CLOSE',
+    '12:00～': '12:00-18:00 18:00-CLOSE',
+    平日は12時から: '12:00-18:00 18:00-CLOSE',
+    '12:00～CLOSE': '12:00-18:00 18:00-CLOSE',
+    '朝12時\nOPEN!': '12:00-18:00 18:00-CLOSE',
+    'CLOSE\n２４：００': 'OPEN-18:00 18:00-24:00',
+    'OPEN 12:00～CLOSE 24:00': '12:00-18:00 18:00-24:00',
+  };
+  for (const [text, bands] of Object.entries(cases)) assert.equal(withText(text), bands, text);
+  for (const text of ['CLOSE 2:00', '平日 OPEN 12:00', '日曜日は10:00～24:00']) assert.equal(withText(text, 'price_notes'), cases[text], text);
+  assert.equal(withText('CLOSE 2:00', 'plan'), cases['CLOSE 2:00']);
+  // どの日の時刻か決まらなければ、店の帯を使わない
+  assert.equal(withText('12:00～29:00(平日)'), 'band-edge');
+});
+
+test('営業時間の欄と合う時刻・プランの時刻・前の行の続きでは、帯を変えない', () => {
+  for (const text of ['CLOSE 5:00', '朝10時\nOPEN!', '日曜日は10:00～4:00', '10:00～', '5時まで']) assert.equal(withText(text), ALL_DAY, text);
+  assert.equal(withText('18:00~CLOSE', 'price_notes'), ALL_DAY); // 表の無い見出しの、時間帯の名前
+  for (const text of ['金・土・祝前日は20:00までです', '平日 12:00～19:00']) assert.equal(withText(text, 'plan'), ALL_DAY, text);
+});
+
+test('日付つきの表の店では、名指しの曜日だけを分ける', () => {
+  const shop = structuredClone(SHOPS['be-0963']);
+  const before = convert(shop);
+  shop.notice += '\n日曜日は12:00～24:00';
+  const row = convert(shop);
+  assert.match(bandsOn(row, '2026-12-27'), /^OPEN-12:00 .*24:00-CLOSE$/);
+  assert.equal(bandsOn(row, '2026-12-28'), bandsOn(before, '2026-12-28'));
+  const table = tableOn(row, '2026-12-27');
+  for (const at of [0, table.bands.length - 1]) assert.ok(pricesIn(table, at).every((price) => price === '?'));
+});
+
+test('営業時間の欄の、決まった形のほかの文字: 括弧の時刻はその曜日の端、ほかは店の帯を使わない', () => {
+  const cell = (change) => {
+    const shop = structuredClone(COLUMNS['be-0411']);
+    const before = shop.hours;
+    shop.hours = change(before);
+    assert.notEqual(shop.hours, before);
+    return paidBands(convert(shop));
+  };
+  assert.equal(cell((text) => `${text}（当面の間24:00閉店）`), 'OPEN-18:00 18:00-24:00');
+  assert.equal(cell((text) => text.replace(' 火曜日', '(12:00～) 火曜日')), '12:00-18:00 18:00-CLOSE');
+  assert.equal(cell((text) => `${text}(4:00閉店)`), ALL_DAY);
+  for (const rest of ['※年末年始は変動します', '（短縮営業中）', ' 24:00閉店']) assert.equal(cell((text) => text + rest), 'band-edge', rest);
+  assert.equal(cell((text) => `当面の間短縮 ${text}`), 'band-edge');
+});
+
+// ---- 時刻の行: 書き方をそろえて読むか、店の営業時間の話でないと決まった形で言えなければ、店の帯を使わない ----
+
+test('時刻の書き方（横棒・矢印・AM/PM・LAST・CLOSED・L.O.・漢数字）をそろえて読み、時間外の金額を残さない', () => {
+  const [late, early, both, open] = ['12:00-18:00 18:00-CLOSE', 'OPEN-18:00 18:00-24:00', '12:00-18:00 18:00-24:00', '13:00-18:00 18:00-CLOSE'];
+  const cases = {
+    'OPEN PM1:00': open, 'CLOSE PM11:00': 'OPEN-18:00 18:00-23:00', '11pm close': 'OPEN-18:00 18:00-23:00', 'OPEN 11:30AM': '11:30-18:00 18:00-CLOSE', 'AM10:00～PM11:00': 'OPEN-18:00 18:00-23:00',
+    '10AM-11PM': 'OPEN-18:00 18:00-23:00', '12:00～LAST': late, 'OPEN 12:00 LAST 24:00': both, 'CLOSED 24:00': early, 'CLOSE 24': early, 'OPEN 12': late, '12-24': both, '12:00～24:00 (L.O.23:30)': both, 'OPEN 12:00 CLOSE 24:00': both,
+  };
+  for (const mark of ['→', '⇒', '➡', '-', '\u2010', '\u2013', '\u2014', '\u2015', '\u2212']) cases[`12:00${mark}24:00`] = both;
+  for (const [text, bands] of Object.entries(cases)) assert.equal(withText(text), bands, text);
+  // 「営業時間」と書いた時刻と、開店・閉店の語のある時刻は、ほかの表の注記でも店の時刻
+  for (const text of ['営業時間 14:00～23:00', '営業時間:14時→23時', '営業時間\n14:00～23:00']) assert.equal(withText(text, 'plan'), '14:00-18:00 18:00-23:00', text);
+  assert.equal(withText('OPEN PM1:00', 'plan'), open);
+  assert.equal(withText('23:00クローズ', 'plan'), 'OPEN-18:00 18:00-23:00');
+});
+
+test('店の時刻と読み切れない時刻の行は、店の帯を使わない', () => {
+  // 開店か閉店か・どの日か・朝か夜かが決まらない／知らない言い方
+  for (const text of ['平日 12:00', '朝10時', '18時まで', '平日10:00～ 23:00', 'CLOSE 11:00', 'OPEN 1:00', '12:00～24:00 水曜', '23時で閉めます', '24時終了', '12:00スタート', '本日12:00～24:00', '夜11時まで営業']) assert.notEqual(withText(text), ALL_DAY, text);
+  for (const text of ['平日 12:00', '朝10時', '18時まで', '12:00～ 日曜日10:00～', 'OPEN CLOSE 24:00', 'CLOSE 11:00', 'OPEN 1:00', '23時で閉めます', '24時終了', '12:00スタート', '23時で営業終了です']) assert.equal(withText(text), 'band-edge', text);
+  for (const text of ['23時で営業終了です', '営業時間は23時までです', 'お店は23時に閉まります', '24:00完全閉店']) assert.equal(withText(text, 'plan'), 'band-edge', text);
+  // 時期・催しの見出しの下の時刻は、全部の日の時刻にしない
+  for (const text of ['年末年始の営業について\nCLOSE 24:00', 'お得なキャンペーン実施中\n12:00～24:00']) assert.equal(withText(text), 'band-edge', text);
+});
+
+test('前の行がプラン・最終開始時間・日付のときは、その下の時刻を店の全部の日の時刻にしない', () => {
+  for (const text of ['ランチタイム\n11:00～15:00', 'パーティーコースの最終開始時間を\n18時まで', '3時間パック【最終受付17時】', 'フードメニューの提供は12:00からとさせていただきます']) assert.equal(withText(text), ALL_DAY, text);
+  // 日付の行がその日を止めるなら、続く時刻もその日だけ。ほかの日は変えない
+  const shop = structuredClone(SHOPS['be-0963']);
+  const before = convert(shop);
+  shop.notice += '\n12/31～1/3は短縮営業\nCLOSE 24:00';
+  const row = convert(shop);
+  assert.equal(bandsOn(row, '2026-12-27'), bandsOn(before, '2026-12-27'));
+  const table = tableOn(row, '2026-12-31');
+  assert.ok(!table || table.bands.every((_, at) => pricesIn(table, at).every((price) => price === '?')));
+});
+
+test('休みの日付の行の下の時刻と、日付の行の下の曜日・全日の付いた時刻は、ふだんの時刻として読む', () => {
+  const cases = { '1/1は店休日です\n23時閉店': 'OPEN-18:00 18:00-23:00', '1/1は休業いたします\n平日14時OPEN': '14:00-18:00 18:00-CLOSE', '12/31は短縮営業\n平日14時OPEN': '14:00-18:00 18:00-CLOSE' };
+  for (const [text, bands] of Object.entries(cases)) {
+    const shop = structuredClone(SHOPS['be-0963']);
+    shop.notice += `\n${text}`;
+    const row = convert(shop);
+    if (row.status !== 'priced') { assert.match(row.detail, /band-edge/, text); continue; }
+    const [from, to] = [/^(\d+:\d+)/.exec(bands)?.[1], /-(\d+:\d+)$/.exec(bands)?.[1]];
+    const day = '2027-01-05'; // 平日。営業していない時間の帯に金額が無い
+    const table = tableOn(row, day);
+    if (!table) continue;
+    for (const [at, band] of table.bands.entries()) {
+      if ((from && band.to !== 'CLOSE' && band.to <= from) || (to && band.from >= to && band.from !== 'OPEN')) assert.ok(pricesIn(table, at).every((price) => price === '?'), `${text} ${band.from}`);
+    }
+    assert.ok(table.bands.some((band) => band.from === from || band.to === to), text);
+  }
+});
+
+test('「OPEN⇒PM1:00」は閉店 13:00 と読まない', () => {
+  assert.notEqual(withText('OPEN⇒PM1:00'), 'OPEN-13:00');
+});

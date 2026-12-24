@@ -6,6 +6,7 @@
 // 見出しと営業時間の欄のどちらが正しいかは決めない。食い違わない店の行は変わらない。
 import * as B from '../../web/bigecho.js';
 import { clockToMinutes, labelToDays, minutesToClock } from '../lib.mjs';
+import { evenClocks, headingKind, kanjiClocks, notShopHours, planHeading, spanName, vagueClose, vagueOpen } from './clocks.mjs';
 import { namedDays, unitsOf } from './sentences.mjs';
 
 const DAY = 1440;
@@ -208,7 +209,7 @@ function noteEdges(sentence, range, week) {
 const DAY_OF_MONTH = /\d{1,2}日(?:\([^)]*\))?/g; // 「11/26日、27日18時OPEN」の「27日」は日曜ではない
 const LABEL = `(?:(?:平日|全日|毎日|毎朝|週末|${DAY_WORD})[~・、/]?)+`;
 const TO_LABEL = '(?:は|も|の|、)*';
-const OPENS = '(?:営業|オープン|OPEN|開店)';
+const OPENS = '(?:営業(?!を?(?:終|停止|中止|休)|時間外|(?:いた)?しません|して(?:おり|い)ません|でき)|オープン|OPEN|開店)'; // 「23時で営業終了」は始まりではない
 const SAID = [
   // 「平日11:00~翌5:00まで営業」「全日10:00オープン」「土日祝のOPEN時間が10:00」
   new RegExp(`(${LABEL})?${TO_LABEL}(?:朝|午前|AM)?(\\d{1,2}):(\\d{2})~(翌朝?|朝|深夜|AM)?(\\d{1,2}):(\\d{2})(?:まで|迄)?の?営業`, 'gi'),
@@ -236,6 +237,108 @@ function hoursSaid(text, week) {
   }
   for (const pattern of SAID_CLOSE) for (const [, label, , h, m] of z.matchAll(pattern)) edges.push(closeAt(saidDays(label), h, m));
   return edges.filter((edge) => !agrees(edge, week));
+}
+
+// 営業の語が無い、開店・閉店だけの行（「平日 OPEN 12:00」「CLOSE 24:00」「日曜日は10:00～24:00」「12:00～」）。行の全部が下の語のときだけ読む
+const CLOCK_WORD = [
+  ['L', new RegExp(LABEL, 'y')], ['T', /(翌朝?|朝|深夜|午前|AM)?(\d{1,2}):(\d{2})/iy], ['O', /OPEN|オープン|開店/iy], ['C', /CLOSE|閉店/iy],
+  ['R', /~|-|から|より/y], ['M', /まで|迄/y], ['', /(?:営業)?時間|営業|のみ|です|となります|[はのがに、,・/:()【】\[\]「」♪!★☆\s]/y],
+];
+// 並びの形: 始まりと終わり／始まり～CLOSE／OPEN～終わり／開店／閉店／始まりだけ／終わりだけ／時刻だけ
+const CLOCK_FORM = /(L)?(?:(O?TRC?TM?C?)|(TRC)|(ORTM?C?)|(OTR?|TR?O)|(CTM?|TM?C)|(TR)|(RTM?|TM)|(T))/g;
+// 端の配列（営業時間の欄より短いもの）。営業時間の行でなければ undefined、時刻が残れば null（どの日のどちらの端か決まらない）。
+// place: notice（お知らせ・「営業時間」と書いた注記）・heading（料金欄の見出し。「18:00~CLOSE」は表の時間帯の名前）・plan（ほかの表の注記。開店・閉店の語のある時刻だけ。ほかはプランの時間）
+function hoursLine(z, week, place = 'notice') {
+  const items = [];
+  for (let at = 0; at < z.length;) {
+    const hit = CLOCK_WORD.map(([kind, pattern]) => { pattern.lastIndex = at; return [kind, pattern.exec(z)]; }).find(([, found]) => found?.[0]);
+    if (!hit) return undefined;
+    if (hit[0]) items.push({ kind: hit[0], found: hit[1] });
+    at += hit[1][0].length;
+  }
+  const line = items.map(({ kind }) => kind).join('');
+  if (!line.includes('T') || (place === 'plan' && !/^[LOTC]*[OC][LOTC]*$/.test(line)) || (place === 'heading' && /RC(?!T)|OR/.test(line))) return undefined;
+  const edges = [];
+  let label = null;
+  let failed = false;
+  const left = line.replace(CLOCK_FORM, (part, own, span, from, to, open, close, start, end, bare, offset) => {
+    if (own) label = items[offset].found[0];
+    const times = items.slice(offset, offset + part.length).filter(({ kind }) => kind === 'T').map(({ found }) => [Number(found[2]), Number(found[3])]);
+    const days = label === null ? new Set(['全日']) : saidDays(label);
+    // 「18時まで」だけの行は、営業時間の欄と合わなければ、店の閉店か前の行の続きか決まらない。「朝10時」「平日 12:00」だけの行は、開店か閉店か決まらない
+    if (end?.startsWith('T') && label === null && agrees(closeAt(days, ...times[0]), week)) return '';
+    failed ||= Boolean(bare) || (label === null && (line.includes('L') || Boolean(end?.startsWith('T'))));
+    const next = items.slice(offset, offset + part.length).filter(({ kind }) => kind === 'T').at(-1).found[1];
+    failed ||= Boolean(span || from || open || start) && vagueOpen(times[0][0]);
+    failed ||= Boolean(span || to || close || end) && vagueClose(next, times.at(-1)[0], latestOf(week));
+    if (span || from || open || start) edges.push({ days, open: times[0][0] * 60 + times[0][1], start: 0 });
+    if (span || to || close || end) edges.push(closeAt(days, ...times.at(-1)));
+    return '';
+  });
+  return failed || left ? null : edges.filter((edge) => !agrees(edge, week));
+}
+const latestOf = (week) => (week ? Math.max(...Object.values(week).filter(Boolean).map(([, close]) => close)) : Infinity);
+// 文の中の「…営業」「…オープン」「…閉店」（hoursSaid と同じ形）を全部外した残りに時刻が無く、朝夜も決まるか（{ edges, whole }）
+function saidWhole(z, week) {
+  let left = z.replace(DAY_OF_MONTH, '\u0000');
+  let vague = false;
+  for (const pattern of [...SAID, ...SAID_CLOSE]) {
+    left = left.replace(pattern, (...found) => {
+      if (pattern === SAID[0]) vague ||= vagueClose(found[4], found[5], latestOf(week));
+      if (SAID_CLOSE.includes(pattern)) vague ||= vagueClose(found[2], found[3], latestOf(week));
+      else vague ||= vagueOpen(found[2]);
+      return '\u0001';
+    });
+  }
+  return { edges: hoursSaid(z, week), whole: !vague && !CLOCK.test(left) };
+}
+const wideClocks = (text) => evenClocks(clocks(kanjiClocks(text)));
+// 帯の時刻を変えないと決まる文（noteEdges と同じ形）
+const minorClock = (z) => !CLOCK.test(z.replace(EARLY, '')) || MINOR.test(z) || AGE_CHECK.test(z) || ENTRY.test(z);
+const HOURS_TITLE = /営業時間(?:変更)?(?:の(?:お知らせ|ご?案内))?[はが:】]*$/;
+const TO_CLOSING = /\d{1,2}:\d{2}(?:~|から|の)?閉店時?(?:まで)?|(?:~|から)閉店時?(?:まで)?/g; // 「23時~閉店まで」はプランの終わり
+// 表の外の時刻の行 1 つの、店の開店・閉店の端。店の時刻でなければ []、どちらとも言えなければ null（帯を使わない）。
+// before: 前の行（近い順）。names: 表の時間帯（料金欄の見出しが、その名前かを見る）
+function shopTimes(z, week, place, { before, after, names, read }) {
+  const about = place !== 'plan' || /営業時間/.test(z) || HOURS_TITLE.test(before[0] ?? '');
+  const said = saidWhole(z, week);
+  if (about && (minorClock(z) || notShopHours(z, before, after))) return [];
+  if (place === 'heading' && (planHeading(z) || (bareSpan(z) && names.has(spanName(z))))) return [];
+  const line = hoursLine(z, week, about && place === 'plan' ? 'notice' : place);
+  if (line === null) return null;
+  if (line) return line;
+  if (said.whole || read) return said.edges;
+  return about || (/営業|閉店|開店|閉ま|店じまい|退店|(?:当|お)店は/.test(z.replace(TO_CLOSING, '')) && !minorClock(z) && !PLAN_TIME.test(z)) ? null : said.edges;
+}
+const SHOP_WORD = /営業|閉店|開店|オープン|OPEN(?!~)|(?<!~)CLOSE/i; // 「OPEN~18:00」はプランの時間にも使う
+const PLAN_TIME = /受付|プラン|パック|フリータイム|コース|上記料金|ご?入[室店]/;
+const bareSpan = (z) => z.replace(/[【】翌朝\s]/g, '') === spanName(z);
+
+// 「朝10時」と「OPEN!」の 2 行に分かれた開店・閉店を 1 行にする
+const OPEN_LINE = String.raw`(?:OPEN|オープン|開店|CLOSED?|閉店|クローズ|LAST|ラスト)`;
+const CLOCK_LINE = String.raw`(?:朝|翌朝?|深夜|夜|午前|午後|[AP]\.?M\.?)?[ ]*\d{1,2}(?:時(?!間)|:\d{2})(?:[AP]M)?`;
+const joinClockLines = (text) => String(text ?? '').normalize('NFKC')
+  .replace(new RegExp(String.raw`^([^\S\n]*${CLOCK_LINE})[^\S\n]*\n(?=[^\S\n]*${OPEN_LINE}[^\S\n]*[!♪。]*[^\S\n]*$)`, 'gim'), '$1 ')
+  .replace(new RegExp(String.raw`^([^\S\n]*${OPEN_LINE})[^\S\n]*[!♪。]*[^\S\n]*\n(?=[^\S\n]*${CLOCK_LINE}[^\S\n]*[!♪。]*[^\S\n]*$)`, 'gim'), '$1 ');
+
+// 営業時間の欄を決まった形（web/bigecho.js の parseWeekHours と同じ）で読んだ後に残る文字。その曜日の括弧書きの時刻（「日曜・祝祭日 10:00～4:00（当面の間24:00閉店）」）は、
+// その曜日の端として読む。ほかの文字が残れば null（その曜日の開店・閉店を決められない）
+const CELL_DAY = /(月|火|水|木|金|土|祝前|日曜・祝祭)(?:曜)?日?\d{1,2}:\d{2}[～〜~]\d{1,2}:\d{2}/g;
+function cellEdges(hours, week) {
+  if (!week) return [];
+  const edges = [];
+  const z = B.norm(hours);
+  const days = [...z.matchAll(CELL_DAY)];
+  if (z.slice(0, days[0]?.index)) return null;
+  for (const [i, day] of days.entries()) {
+    const rest = z.slice(day.index + day[0].length, days[i + 1]?.index).replace(/^[、,/]$/, '');
+    if (!rest) continue;
+    const said = /^\(([^()]*)\)$/.exec(rest)?.[1];
+    const found = said && hoursLine(`${day[1] === '日曜・祝祭' ? '日・祝' : day[1]}は${wideClocks(said).replace(/^(?:当面の間|しばらくの間|現在)は?、?/, '')}`, week);
+    if (!found) return null;
+    edges.push(...found);
+  }
+  return edges;
 }
 
 // 日付のある文にまざった、日付の外にも効く時刻。日付の話は日付の文の読み方（watchSentences）が見る。曜日つきの時刻（「12/21～12/31は年末料金となります 金・土は
@@ -300,21 +403,38 @@ function bandTalk(units, text) {
 // 店の 30 分表の見出し（時間帯・題・h3・列見出し）と注記から、昼・夜の帯の端を集める。
 // 読めない時刻が 1 つでも残れば null（どの帯の端か決められないので、その店の帯は使えない）
 // unitsFor: 文の分け方（変換では watchSentences と同じ関数）
-export function bandEdges(shop, unitsFor = plainUnits) {
+// stopsDays: 日付のある文が、その日を全部止める文か（「12/31~1/3は短縮営業」。bigecho.mjs の stopsOwnDays）
+export function bandEdges(shop, unitsFor = plainUnits, stopsDays = () => false) {
   const edges = [];
   const week = B.parseWeekHours(shop.hours);
   const add = (found) => {
     if (found) edges.push(...found);
     return Boolean(found);
   };
-  // お知らせ・料金欄の見出し・ほかの表の注記: 昼・夜・室料の時刻を言う文と、店の開店・閉店を言う文
-  const outside = (text) => {
-    const units = unitsFor(text);
+  if (!add(cellEdges(shop.hours, week))) return null;
+  const names = new Set((shop.sections ?? []).flatMap((section) => [section.time, section.title, section.heading]).map((label) => spanName(wideClocks(label))).filter(Boolean));
+  // お知らせ・料金欄の見出し・ほかの表の注記: 昼・夜・室料の時刻を言う文と、店の開店・閉店を言う文。
+  // 前の行が日付・時期・催し・プランの見出しなら、その下の時刻は店の全部の日の時刻にしない（heading）
+  const outside = (text, place) => {
+    const units = unitsFor(place === 'plan' ? text : joinClockLines(text));
     const talk = new Set(bandTalk(units, text));
-    const found = units.map((unit) => {
-      if (HAS_DATE.test(B.norm(unit))) return datedEdges(unit, null, week, false);
+    let heading = null;
+    const found = units.map((unit, at) => {
+      if (HAS_DATE.test(B.norm(unit))) {
+        heading = !stopsDays(unit, text) ? 'season' : /休/.test(B.norm(unit)) ? 'closed' : 'day';
+        return datedEdges(unit, null, week, false);
+      }
       const own = talk.has(unit) ? noteEdges(unit, null, week) : [];
-      return own && !MONTH.test(B.norm(unit)) ? [...own, ...hoursSaid(clocks(unit), week)] : own;
+      const z = wideClocks(unit);
+      if (!own || MONTH.test(z) || !CLOCK.test(z)) {
+        heading = headingKind(z);
+        return own;
+      }
+      const times = shopTimes(z, week, place, { before: units.slice(0, at).reverse().map(B.norm), after: B.norm(units[at + 1]), names, read: talk.has(unit) });
+      if (!times?.length) return times && own;
+      // 「12/31~1/3は短縮営業」の下の「CLOSE 24:00」: その日はもう止まっている。休みの日の下の時刻（「1/1は店休日です」の下の「23時閉店」）と、曜日・全日の付いた時刻は店のふだんの時刻
+      if (heading === 'day' && !WEEKDAY.test(z) && !/全日|毎日|平日|週末/.test(z)) return own;
+      return heading === 'season' || (heading === 'plan' && !SHOP_WORD.test(z)) ? null : [...own, ...times];
     });
     return found.includes(null) ? null : found.flat();
   };
@@ -335,7 +455,7 @@ export function bandEdges(shop, unitsFor = plainUnits) {
       for (const cell of section.header ?? []) if (!add(headerEdges(cell, range))) return null;
     }
     if (!slot) {
-      if (!add(outside(section.note))) return null;
+      if (!add(outside(section.note, 'plan'))) return null;
       continue;
     }
     // 日付のある文は、日付の文の読み方（bigecho.mjs の watchSentences）が日を止めるか時刻を切る。日付の外にも効く時刻だけをここで読む
@@ -343,7 +463,7 @@ export function bandEdges(shop, unitsFor = plainUnits) {
       if (!add(HAS_DATE.test(B.norm(sentence)) ? datedEdges(sentence, range, week, true) : noteEdges(sentence, range, week))) return null;
     }
   }
-  for (const text of [shop.notice, ...(shop.price_notes ?? [])]) if (!add(outside(text))) return null;
+  for (const [i, text] of [shop.notice, ...(shop.price_notes ?? [])].entries()) if (!add(outside(text, i ? 'heading' : 'notice'))) return null;
   return edges;
 }
 

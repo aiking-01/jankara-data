@@ -8,6 +8,7 @@ import * as L from '../scripts/v3/lib.mjs';
 import * as V from '../scripts/v3/bigecho.mjs';
 import * as B from '../scripts/web/bigecho.js';
 import { plainNotes, readWithColumns, soloForClasses, withFullColumns } from '../scripts/v3/bigecho/columns.mjs';
+import { limitsClass } from '../scripts/v3/bigecho/regular.mjs';
 
 const SHOPS = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/columns_20261224.json', import.meta.url), 'utf8')).shops;
 const shopOf = (id) => structuredClone(SHOPS[id]);
@@ -353,4 +354,73 @@ test('注記の数・長さの上限を超えて載せない。日付のある�
   assert.deepEqual(only('小学生は半額です(保護者'), []);
   assert.deepEqual(only(...Array.from({ length: 9 }, (_, i) => `小学生は半額です${i}`)), []);
   assert.deepEqual(plainNotes(shop, 0), []);
+});
+
+test('注記だけでは指す先の分からない文（「上記期間以外は…」）は載せない。子どもの条件が後ろに続くなら、文ごと載せない', () => {
+  const shop = shopOf('be-0945');
+  const notes = (note, other) => plainNotes({ ...shop, sections: [{ ...shop.sections[0], note }, ...(other ? [{ ...shop.sections[0], heading: 'パック料金', time: '3時間パック', title: '', note: other }] : [])] });
+  const child = '小学生は室料半額、未就学児は無料です';
+  for (const tail of ['上記期間以外は店舗までお問い合わせください。', '上記以外の料金は、店舗までお問い合わせください。']) {
+    assert.deepEqual(notes(`※${child}。 ${tail}`), [child]);
+    // パックの注記の「実施が無い場合がございます」を、子どもの文につながない
+    assert.deepEqual(notes(`※${child}。 ${tail}`, `※${child}。 ${tail} 予約状況に応じて実施が無い場合がございます。`), [child]);
+  }
+  assert.deepEqual(notes(`※${child}。 上記は保護者同伴時のみです。`), []);
+  assert.deepEqual(notes('※小学生は上記料金の半額です。'), []);
+});
+
+// ---- 区分を一方の列に限る断り ----
+
+test('「一般のお客様はドリンクバー付のみのご案内となります」の区分は、どの列の金額も出さない', () => {
+  const day = (shop) => slotAt(shop, 'OPEN');
+  const paid = (row) => new Set(row.tables.flatMap((table) => table.plans.flatMap((plan) => plan.rows.flatMap((line) => (plan.customers ?? table.customers).filter((_, at) => Number.isInteger(line.prices[at]))))));
+  assert.deepEqual([...paid(convert(shopOf('be-1471')))].sort(), [...ALL].sort());
+  const cases = {
+    一般のお客様はドリンクバー付のみのご案内となります: ['一般'],
+    会員様はドリンクバー付のみのご案内となります: ['会員', '学生会員'],
+    '学生・シニアのお客様はドリンクバー付だけのご利用となります': ['学生会員', '学生', 'シニア'],
+    一般の方は1ドリンクオーダー制のみとなります: ['一般'],
+  };
+  for (const [text, gone] of Object.entries(cases)) {
+    for (const change of [(shop) => { day(shop).note += ` ※${text}。`; }, (shop) => { shop.notice += `\n※${text}。`; }]) {
+      const left = paid(expectStatus('be-1471', text, change, 'priced'));
+      assert.deepEqual([...left].sort(), ALL.filter((who) => !gone.includes(who)).sort(), text);
+    }
+  }
+  // 誰がどの列を使えるか決まらない断りは、店を使わない
+  for (const text of ['ドリンクバー付は学生様だけのご案内です', '1ドリンクオーダー制は会員様のみのご案内となります', '一般のお客様は1ドリンク制をご利用いただけません', '会員・一般のお客様はドリンクバー付のみのご案内となります']) {
+    expectStatus('be-1471', text, (shop) => { day(shop).note += ` ※${text}。`; }, 'unknown');
+  }
+  // 区分に飲み物が付くと言うだけの文・子どもの文は、今までどおり
+  for (const text of ['(金曜日夜・祝前日夜・土曜・日曜は学生様のみドリンクバー付きになります)', '学生様はドリンクバー付きの料金なので学生のお客様もリーズナブルにお楽しみいただけます', '小学生のみでご利用は学割料金となります']) assert.equal(limitsClass(text), false, text);
+});
+
+test('区分・年齢の語と飲み物の条件が一緒に出る文は、読んでよい形でなければ店を使わない', () => {
+  const day = (shop) => slotAt(shop, 'OPEN');
+  for (const text of ['高校生はドリンクバー付のみとなります', '60歳以上のお客様はドリンクバー付のみとなります', '一般のお客様はドリンクバー付でのご案内となります', '一般のお客様はドリンクバー付が必須となります',
+    '非会員の方はドリンクバー付のみとなります', '非会員・一般のお客様はドリンクバー付のみのご案内となります', '大学生・専門学生は飲み放題付となります', 'ビジターの方はドリンクバーをお付けください', '平日限定で一般のお客様はドリンクバー付となります',
+    'ドリンクバー付が必須となります', 'ドリンクバー付のみのご案内となります', '学生様はドリンクバー付き料金です']) { // 後ろの 3 つは、1 ドリンクの列と並ぶ店ではどちらの金額か決まらない
+    expectStatus('be-1471', text, (shop) => { day(shop).note += ` ※${text}。`; }, 'unknown');
+  }
+  // 非会員だけに限る断りは、"?" にする区分が表に無い
+  assert.equal(limitsClass('非会員のお客様はドリンクバー付のみのご案内となります'), true);
+  // 30 分表でない表の注記に書いてあっても同じ。その表だけの断りと、子どもの文は止めない
+  const plan = (text) => (shop) => { shop.sections.push({ heading: 'フリータイム料金', time: '昼フリータイム', title: '', note: `※${text}`, header: ['', '全日'], rows: [] }); };
+  for (const text of ['一般のお客様はドリンクバー付きのみご利用いただけます', '高校生はドリンクバー付でのご案内となります', 'ドリンクバー付は会員様に限ります']) expectStatus('be-1471', text, plan(text), 'unknown');
+  for (const text of ['会員限定、ドリンクバー付', '一般のお客様はワンドリンクオーダー制となります', '学生料金のみドリンクバー付料金となります', '小学生は保護者同伴時に限りドリンクバー料金のみでご利用いただけます']) expectStatus('be-1471', text, plan(text), 'priced');
+  // 区分で使える列が変わらないと分かる文・時期の「限定」だけの文
+  for (const text of ['学生様以外は1ドリンクオーダー制です', '小中学生は18時まで(1時間ドリンクバー飲み放題付)', 'アルコール飲み放題付きプランは20歳未満の方はご利用になれません']) assert.equal(limitsClass(text), false, text);
+  assert.equal(limitsClass('平日限定ドリンクバー付', { twoDrinks: true }), false);
+});
+
+test('1 ドリンクとドリンクバーの 2 列の店では、一方に限る言い方・注文を求める言い方を、どこに書いてあっても読まずに通さない', () => {
+  const day = (shop) => slotAt(shop, 'OPEN');
+  for (const text of ['ドリンクバー付が必須となります', '1ドリンクでのご利用は承っておりません', '当店はドリンクバー制です', 'お客様全員ドリンクバーのご注文をお願いいたします', 'お一人様でのご利用はドリンクバー付となります']) {
+    assert.equal(limitsClass(text, { twoDrinks: true }), true, text);
+    expectStatus('be-1471', text, (shop) => { day(shop).note += ` ※${text}。`; }, 'unknown');
+    expectStatus('be-1471', text, (shop) => { shop.notice += `\n※${text}。`; }, 'unknown');
+  }
+  // 学生に飲み物が付くと言う文は、お知らせにあっても、2 列のどちらの金額か決まらない
+  assert.equal(limitsClass('学生様はドリンクバー付き料金です', { twoDrinks: true }), true);
+  assert.equal(limitsClass('学生様はドリンクバー付き料金です'), false);
 });

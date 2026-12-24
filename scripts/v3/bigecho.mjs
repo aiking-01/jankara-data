@@ -55,9 +55,9 @@ import {
 } from './lib.mjs';
 import { buildCommonRows, loadCautions, loadPolicies, nationalHolidays } from './common.mjs';
 import { absenceWithTables, absenceWithoutTables, closedDay } from './bigecho/absence.mjs';
-import { noticesByBlock, plainNotes, readWithColumns } from './bigecho/columns.mjs';
+import { hasTwoDrinks, noticesByBlock, plainNotes, readWithColumns } from './bigecho/columns.mjs';
 import { agreeMinimum, bandEdges, baseMinimums, cutEdges, orderMinimums, readsBandTime, splitEdges, weeklyCut, withMinimum } from './bigecho/edges.mjs';
-import { classesIn, classesSaid, labelParts, readsRegular, readsRegularLabel } from './bigecho/regular.mjs';
+import { classesIn, classesSaid, labelParts, limitsClass, limitsInPlan, readsRegular, readsRegularLabel } from './bigecho/regular.mjs';
 import { askedOutside, gapsBetween, normalSections, normalTables, notedAt, omitsFixed, openAsClose, readsNormal, withoutBareHeadings, withoutOddWindows } from './bigecho/rest.mjs';
 import { aboutBirthday, aboutBooking, aboutCollabRoom, noticePeriod, opensEarlier, restatesHours, sameAsWeekday, tidySection, withoutLongPlanSpans } from './bigecho/labels.mjs';
 import { readsLabel, readsUndated } from './bigecho/reading.mjs';
@@ -1836,6 +1836,14 @@ const weeklyClosed = (unit) => {
 // 文の分け方。帯の端の読み方（bandEdges）にも同じものを渡す
 const sentenceUnits = (text) => unitsOf(namedDays(text), { joinLines: joinDateLines, isDateOnly: (part) => DATE_ONLY.test(dateLists(tidyDates(part)).rest.replace(/[\s【】「」『』<>〈〉]/g, '')) });
 
+// 日付のある文が、その日を休み・読めない営業時間として全部止める文か（下の dated の blocks.push(days) と同じ読み方）。bandEdges が、すぐ下の時刻の行をその日だけの話とみなすのに使う
+function stopsOwnDays(unit, text) {
+  const { lists, rest, until } = dateLists(tidyDates(yearSlashDates(unit)));
+  if (!lists.length || until || aboutBirthday(unit) || aboutBooking(unit, text) || opensEarlier(unit) || !possibleDays([unit], 0)) return false;
+  const time = hoursSentence(rest);
+  return Boolean(time && (time.closed || time.unread) && !time.until);
+}
+
 function watchSentences(shop, refDay, spans, { wide = false, undated = true, skip = () => false, week = null, handled = () => false, onlyDated = false } = {}) {
   const blocks = [];
   const hours = new Map();
@@ -1843,6 +1851,7 @@ function watchSentences(shop, refDay, spans, { wide = false, undated = true, ski
   const rooms = [];
   const restOf = (text) => dateLists(tidyDates(text));
   const units = sentenceUnits;
+  const twoDrinks = hasTwoDrinks(shop);
   // 日付のある文 1 つ。読んでよい文なら true、日を止めたら true、日も決められなければ false
   const dated = (unit, inSlot) => {
     const { lists, rest, until } = restOf(unit);
@@ -1973,6 +1982,11 @@ function watchSentences(shop, refDay, spans, { wide = false, undated = true, ski
     if ((skip(unit) && !onward(unit)) || pastChange(unit, refDay) || aboutBirthday(unit) || aboutBooking(unit, text) || opensEarlier(unit)) return true;
     if (onlyDated && saysNormalPrice(unit)) return false;
     if (classesIn(unit)) return true; // その区分の列を "?" にする（unknownClassesOf）
+    if (limitsClass(unit, { twoDrinks }) && !(!undated && readsRegular(unit, text, section))) { // 誰がどの列を使えるか決まらない断り。日付があればその日を、無ければ店ごと使わない
+      const days = possibleDays([unit], refDay);
+      if (days) blocks.push(Object.assign((day) => days(day), { text: unit }));
+      return Boolean(days);
+    }
     if (!undated && readsRegular(unit, text, section)) return true; // 通常期のページの文の足し分（bigecho/regular.mjs）
     const from = blocks.length;
     const ok = restOf(unit).lists.length || hasDateText(unit) ? dated(unit, inSlot)
@@ -1987,6 +2001,10 @@ function watchSentences(shop, refDay, spans, { wide = false, undated = true, ski
   for (const section of shop.sections ?? []) {
     const slot = /30分/.test(B.norm(`${section.heading} ${section.time} ${section.title}`));
     for (const unit of units(section.note)) {
+      if (!slot && limitsInPlan(unit)) { // パック・フリータイムの表の注記に書いた、30 分の列の断り
+        if (!watch(unit, true, section.note, false, section)) return { fail: 'sentence', text: unit };
+        continue;
+      }
       if (!slot && (!ROOM_IN_OTHER.test(unit) || dateSentence(unit, refDay)?.kind === 'own')) continue;
       if (slot && readsBandTime(unit, section, week)) continue; // 帯の端は bandEdges が使う
       if (slot && undated && (restatesHours(unit, section, week) || sameAsWeekday(unit, section, shop.sections))) continue;
@@ -2374,7 +2392,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   if (dated && !baseUsable && ![...dated.days.keys()].some((day) => day >= refDay - 1)) dated = null;
   if (!baseUsable && !dated) return withoutBase();
   // 見出しの曜日つきの端（「17:00～CLOSE(金・土・祝前は翌8：00）」）が営業時間の欄と食い違う時間は "?"（bigecho/edges.mjs）
-  const edges = bandEdges(shop, sentenceUnits);
+  const edges = bandEdges(shop, sentenceUnits, stopsOwnDays);
   if (!edges) return unknownRow(id, 'unreadable', 'band-edge', extra);
   if (dated) dated = splitEdges(dated, edges, week, { hoursOnDay, isHoliday });
   const baseCut = weeklyCut(edges, week, baseUsable ? base.regular : []);
