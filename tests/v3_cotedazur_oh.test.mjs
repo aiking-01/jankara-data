@@ -1,7 +1,7 @@
 // scripts/v3/cotedazur/hours.mjs の試験（開店・閉店の時刻が公式から言えない時間に、確定の金額を出さない）。通信しない。
 // 実行: node --test tests/v3_cotedazur_oh.test.mjs
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,8 @@ import { closingOf, guardHours, guardTable, hourEvidence } from '../scripts/v3/c
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const REAL = () => JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'cotedazur', 'hours_items_20261224.json'), 'utf8')).shops;
-const SOURCE = JSON.parse(readFileSync(join(ROOT, 'source', 'cotedazur_prices.json'), 'utf8'));
+const WHOLE = () => JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'cotedazur', 'hours_shops_20261224.json'), 'utf8')).shops;
+const SOURCE = join(ROOT, 'source', 'cotedazur_prices.json'); // 公開の関門は実データの無い写しで流すので、無ければ飛ばす
 const TODAY = '2026-12-24';
 
 const rowOf = (id, shop) => {
@@ -167,9 +168,9 @@ test('時間帯の区切りが昼の始まりより前にある表・提供な�
     ['D', '18:00', 'CLOSE', undefined, 100]]);
 });
 
-test('実データの全店: 朝 7:00 より前に昼の金額が無い。7:00（9:00）～いちばん早い閉店の金額は、直す前と同じ', () => {
+test('実データの全店: 朝 7:00 より前に昼の金額が無い。7:00（9:00）～いちばん早い閉店の金額は、直す前と同じ', { skip: !existsSync(SOURCE) }, () => {
   let checked = 0;
-  for (const [id, shop] of Object.entries(SOURCE.shops)) {
+  for (const [id, shop] of Object.entries(JSON.parse(readFileSync(SOURCE, 'utf8')).shops)) {
     if (!shop.price_plan) continue;
     const ref = new Date((shop.checked_at + 9 * 3600) * 1000).toISOString().slice(0, 10);
     const before = convertShop(id, shop, { today: TODAY, ref }).row;
@@ -202,7 +203,7 @@ test('実データの全店: 朝 7:00 より前に昼の金額が無い。7:00�
       }
     }
   }
-  if (SOURCE.updated_at === undefined || checked === 0) assert.fail('実データの店が無い');
+  assert.ok(checked > 0, '実データの店が無い');
 });
 
 test('出力は変換する日に依らない', () => {
@@ -213,7 +214,7 @@ test('出力は変換する日に依らない', () => {
 
 test('日付つきの項目が公式から消え、end_date_time の無い「以降」の項目だけが残っても、閉店の分からない夜の金額を翌5:00 まで出さない', () => {
   let shops = 0;
-  for (const [id, shop] of Object.entries(SOURCE.shops)) {
+  for (const [id, shop] of Object.entries(WHOLE())) {
     const left = shop.price_plan?.filter((plan) => /以降/.test(plan.label_name) && !plan.end_date_time);
     if (!left?.length) continue;
     shops += 1;
@@ -287,7 +288,7 @@ test('「翌」の無い翌朝の終わり（23:00～8:00・23:00～32:00）も�
 
 test('昼と言える時刻が遅く、朝カラの最終受付・3 時間が入らなくなっても、店ごと落とさない（朝カラだけ全部 "?"）', () => {
   for (const end of ['10:30', '11:00', '11:30']) {
-    const shop = structuredClone(SOURCE.shops['cd-10101']);
+    const shop = WHOLE()['cd-10101'];
     shop.price_plan.at(-1).end_date_time = `${shop.price_plan.at(-1).end_date_time.slice(0, 10)} ${end}`;
     if (!closingOf(shop.price_plan.at(-1).end_date_time)) shop.price_plan[0].end_date_time = `${shop.price_plan[0].end_date_time.slice(0, 10)} ${end}`;
     const row = rowOf('cd-10101', shop);
