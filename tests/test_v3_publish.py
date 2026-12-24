@@ -939,8 +939,9 @@ class CollapseTest(PublishTestCase):
         report, _ = self.run_day(4)
         self.assertEqual(report.alerts, [])
         self.assertFalse(any(m.startswith("v3/jankara: 金額のある店がありません") for m in report.warnings), report.warnings)
-        self.assertEqual(self.watch_state()["jankara"], {"good": {"day": "2026-12-04", "priced": 1,
-                                                                   "unknown": {"unreadable": 1}}})
+        self.assertEqual(self.watch_state()["jankara"], {
+            "good": {"day": "2026-12-04", "priced": 1, "unknown": {"unreadable": 1}, "broken_ids": [9999]},
+            "peak": {"day": "2026-11-30", "priced": 1, "broken_ids": [9999]}})
 
     def test_first_publish_without_prices_in_a_required_name_is_not_published(self):
         # (5) 最初の公開（前回の v3 が無い）で、必須の jankara に金額のある店が 0: 検査が止め、v3 を公開しない

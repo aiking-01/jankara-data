@@ -216,13 +216,18 @@ def _check_before(heading) -> None:
     raise ValueError("料金表の前に店舗情報の表がありません")
 
 
+# 注記の後ろに残っていてよい文字。閉じ損ねたタグの「>」だけ（金額・日付・条件を表せない。2026-12-17 の名駅笹島南店）。
+# ほかの文字が 1 つでも付けば、今までどおり取り込まない
+STRAY_AFTER = frozenset({">"})
+
+
 def _check_after(note) -> None:
     """注記の後ろは地図（iframe）だけ。4 つ目の表や「※上記料金は税抜です」などが足されたら ValueError"""
     for node in note.next_siblings:
         if isinstance(node, Comment):
             continue
         if isinstance(node, NavigableString):
-            if normalize(str(node)):
+            if normalize(str(node)) and normalize(str(node)) not in STRAY_AFTER:
                 raise ValueError(f"料金表の後ろに知らない文があります: {normalize(str(node))[:60]!r}")
             continue
         if node.name != "iframe" or normalize(node.get_text(" ", strip=True)):

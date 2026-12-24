@@ -333,7 +333,7 @@ jobs:
           if [[ "${GATE_RESULT:-}" == "failure" ]]; then
             lock_note='巡回の錠を取れませんでした（gate の失敗）。この回は公式サイトを巡回していません。gate のログの ::error:: と README「巡回は 6 時間に 1 回まで」を見てください'
           elif [[ "$PLAN_RESULT" == "failure" ]]; then
-            lock_note='plan が失敗しました。plan の最初の段「Confirm the crawl lock」で止まっていれば、錠がこの実行のものではありません（やり直すときは実行全体をやり直してください）'
+            lock_note='plan が失敗しました。plan の最初の段「Confirm the crawl lock」で止まっていれば、錠を取ってから 15 分を過ぎて始まった（次の定期実行を待ってください）か、錠がこの実行のものではありません（やり直すときは実行全体をやり直してください）'
           fi
 
           title='[Data CI] OCR or delivery freshness requires attention'

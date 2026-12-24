@@ -109,6 +109,35 @@ function hoursOfEvent(event, week) {
   return '?';
 }
 
+// ---- 土日祝の昼が 3 時間パックの表（2026-12-24。POLICIES 2.8） ----
+const PACK_LINE = norm('土・日・祝日は3時間パック');
+const PACK_NOTE = '土・日・祝日の昼は3時間パックのため、その日の昼のフリータイムの料金は出していません';
+
+// フリータイムの見出しが「時間」の次の行で土日祝の列を 3 時間パックと言っている表
+function isPackTable(table) {
+  const title = lines(table?.title);
+  return title.length === 3 && title[0] === norm(FREE_TITLE) && title[2] === PACK_LINE
+    && lines(table.header?.[2])[0] === norm('土・日・祝日');
+}
+
+// v2 の検査に通すための写し（パックの行だけを外す）。パックの表が無い店はそのまま返す
+function withoutPackLine(shop) {
+  if (!Array.isArray(shop.bands)) return shop;
+  let packed = false;
+  const bands = shop.bands.map((band) => (!Array.isArray(band?.courses) ? band : {
+    ...band,
+    courses: band.courses.map((course) => ({
+      ...course,
+      tables: (course.tables ?? []).map((table) => {
+        if (!isPackTable(table)) return table;
+        packed = true;
+        return { ...table, title: lines(table.title).slice(0, 2).join('\n') };
+      }),
+    })),
+  }));
+  return packed ? { ...shop, bands } : shop;
+}
+
 // 1 店の行を作る。shop は source/utahiro_prices.json の 1 店。others はほかの店の料金の告知の期間（sightedPeriods）、
 // lastSeen はこの店を最後に確かめた日時（source/seen.json。epoch 秒）
 export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
@@ -119,10 +148,11 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
   if (!Array.isArray(shop.notices) || shop.notices.some((text) => typeof text !== 'string')) return bad('not_collected', 'fields-missing notices');
   const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
   const analysis = analyzeNotices(shop.notices, { today, captured, strict: true });
-  let v2 = convertUtahiro(shop);
+  const readable = withoutPackLine(shop);
+  let v2 = convertUtahiro(readable);
   // 帯が時刻で書いてあり（「8:00~18:00」「18:00~翌8:00」）、どの曜日も開店から閉店までを覆う店は、書いてある時刻のまま帯にする
   // （2026-11-30 の uh-131）。営業時間の変更の告知がある店は、変わった時間を帯が覆うか分からないので今までどおり読まない
-  if (v2.reason === 'band-not-open-close' && !analysis.hours.length) v2 = convertUtahiro(shop, { explicitBands: true });
+  if (v2.reason === 'band-not-open-close' && !analysis.hours.length) v2 = convertUtahiro(readable, { explicitBands: true });
   if (v2.reason) return bad(v2.reason === 'missing' ? 'not_collected' : 'unreadable', `v2: ${v2.reason}`);
   if (analysis.reason) return bad(analysis.reason, analysis.detail, { notices: analysis.notices, notes: analysis.notes });
   // ほかの店の告知の期間（megabig.mjs の borrowPeriods。メガビッグと同じ守り）
@@ -151,7 +181,8 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
       const slot = title === SLOT_TITLE;
       const rows = (table.rows ?? []).map((row) => ({ customer: CUSTOMER.get(norm(row[0])), cells: row.slice(1).map(priceOf) }));
       const customers = ['学生会員', '一般'].filter((customer) => rows.some((row) => row.customer === customer));
-      const ranges = slot ? null : freeRanges(table.title, columns);
+      const pack = !slot && isPackTable(table); // 土日祝の列（1）は金額を "?" にする
+      const ranges = slot ? null : pack ? columns.map(() => lines(table.title)[1]) : freeRanges(table.title, columns);
       if (!slot && !ranges) return bad('conversion_error', 'free-title');
       const variants = slot ? [null] : [...new Set(ranges)];
       for (const range of variants) {
@@ -161,6 +192,7 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
             if (!inRange) return null; // この曜日にこの時間のプランはない
             const cell = rows.find((row) => row.customer === customer).cells[index];
             if (cell !== null && forSolo && column.groupOnly) return null; // 2 名様より受付 → 1 名様は受付なし
+            if (cell !== null && pack && index === 1) return '?'; // 3 時間パックの料金はフリータイムの料金ではない
             return cell;
           });
           return { label: column.label, days: column.days, prices };
@@ -189,6 +221,7 @@ export function utahiroRow(id, shop, { today, others = [], lastSeen = 0 }) {
 
   const notes = [...analysis.notes];
   if (borrowed.length) notes.push(BORROWED_NOTE);
+  if (priced.some((band) => band.courses.some((course) => course.tables?.some(isPackTable)))) notes.push(PACK_NOTE);
   if (priced.some((band) => band.courses.some((course) => norm(course.name) !== SOFT))) {
     notes.push('アルコール飲み放題コースの料金は含めていません（ソフトドリンク飲み放題の料金です）');
   }

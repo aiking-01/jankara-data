@@ -60,6 +60,10 @@ SHOP_PATH = re.compile(r"^/shop/(\d{3,6})/?$")
 MAP_COORDINATES = re.compile(r"!2d(-?\d+(?:\.\d+)?)!3d(-?\d+(?:\.\d+)?)")
 CLOSED = re.compile(r"【(\d{4})/(\d{1,2})/(\d{1,2})閉店】")
 PRICE_CELL = re.compile(r"[¥]?(\d{1,3}(?:,\d{3})+|\d+)円?")
+# page_text（30 分の表の無いページの控え）に残す文字の長さの上限と、画像の URL の読み方
+PAGE_TEXT_MAX = 20000
+SRCSET_SPLIT = re.compile(r",\s+|(?<=\d[xw]),")
+IMAGE_PATH = re.compile(r"\.(?:png|jpe?g|gif|webp|svg|avif)(?:[?#]|$)", re.I)
 DASHES = {"-", "‐", "‑", "‒", "–", "—", "―", "−", "ー"}
 # 表の外の文として読む要素（入れ子は外側だけ）
 JST = timezone(timedelta(hours=9))
@@ -202,7 +206,7 @@ def price_record(soup: BeautifulSoup, url: str, hours: str, now: int) -> dict:
         comment.extract()
     sections, skipped = parse_sections(root)
     if not any("30分" in unicodedata.normalize("NFKC", section["title"]) for section in sections):
-        return missing_record(url, hours, now, "no-slot-table")
+        return {**missing_record(url, hours, now, "no-slot-table"), "page_text": page_text(root, url, sections, skipped)}
     links = []
     for anchor in root.select("a[href]"):
         link = urljoin(url, anchor.get("href", ""))
@@ -224,6 +228,57 @@ def price_record(soup: BeautifulSoup, url: str, hours: str, now: int) -> dict:
     if extra:
         record["unread_tables"] = len(extra)
     return record
+
+
+def absolute_url(url: str, value: str) -> str:
+    """絶対の URL。URL として読めない値はそのまま返す（控えを残すだけの所で、店ごと読めなくしない）。"""
+    try:
+        return urljoin(url, value)
+    except ValueError:
+        return value
+
+
+def image_urls(root, url: str) -> list[str]:
+    """画像の URL。遅延読み込みの画像は、src が仮の画像で、本当の URL は data-src などにある。data: の中身は残さない。"""
+    found = []
+    for image in root.select("img,source"):
+        for name, value in image.attrs.items():
+            if not isinstance(value, str):
+                continue
+            if name.endswith("srcset"):
+                values = [part.split()[0] for part in SRCSET_SPLIT.split(value) if part.strip()]
+            elif name == "src" or (name.startswith("data-") and ("src" in name or IMAGE_PATH.search(value))):
+                values = [value.strip()]
+            else:
+                continue
+            for item in values:
+                link = absolute_url(url, item)
+                if item and not item.lower().startswith("data:") and link not in found:
+                    found.append(link)
+    return found
+
+
+def page_text(root, url: str, sections: list, skipped: list) -> dict:
+    """30 分の表の無いページの #price に何が書いてあったか。今の変換は読まない。
+    告知・リンク・ほかの表を残しておかないと、公式に数字が無いのか、読めていないだけかを元データから確かめられない。
+    text は #price の全部の文字（1 行に 1 つ）。notices は .tbl-wrap を除き、skipped はセルを持たないので、捨てた表の中身はここにだけ残る。
+    PAGE_TEXT_MAX で切る。切ったかどうかは text_length（切る前の長さ）で分かる。"""
+    links = []
+    for anchor in root.select("a[href]"):
+        link = absolute_url(url, anchor.get("href", ""))
+        if link not in links:
+            links.append(link)
+    text = "\n".join(filter(None, (clean(part) for part in root.stripped_strings)))
+    return {
+        "text": text[:PAGE_TEXT_MAX],
+        "text_length": len(text),
+        "notices": notices_of(root),
+        "links": links,
+        "images": image_urls(root, url),
+        "sections": sections,
+        "skipped": skipped,
+        "tables": len(root.find_all("table")),
+    }
 
 
 def missing_record(url: str, hours: str, now: int, reason: str) -> dict:

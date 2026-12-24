@@ -682,11 +682,43 @@ function dayLabelsOfSection(section) {
   return mapped ? mapped.labels : null;
 }
 
+// ---- 閉店した店（POLICIES 2.7） ----
+
+// update_megabig.py の CLOSED と同じ形。取得は、この日付を過ぎた店を読まず、料金の記録を消す。
+// Python の \d は全角の数字にも当たるので、数字だけを半角にしてから当てる（全角の「／」はどちらも読まない）
+const CLOSED_NAME = /【(\d{4})\/(\d{1,2})\/(\d{1,2})閉店】/;
+const halfDigits = (text) => text.replace(/[０-９]/g, (digit) => digit.normalize('NFKC'));
+
+// 店の一覧（chains.json の中身）の店名に閉店の日があり、その日が一覧の更新日より前の店 → { id: 'YYYY-MM-DD' }。
+// 変換する日は使わない（元データだけで決まる）。更新日が無い一覧・暦に無い日付は数えない
+export function closedShops(registry, chain) {
+  const out = {};
+  if (!Number.isInteger(registry?.updated_at) || registry.updated_at <= 0) return out;
+  const asOf = jstDate(registry.updated_at);
+  const shops = Array.isArray(registry.shops) ? registry.shops : Object.values(registry.shops ?? {});
+  for (const shop of shops) {
+    const found = shop?.chain === chain ? CLOSED_NAME.exec(halfDigits(String(shop.name ?? ''))) : null;
+    if (!found) continue;
+    const date = `${found[1]}-${found[2].padStart(2, '0')}-${found[3].padStart(2, '0')}`;
+    // lib の dayNumber は暦に無い日付で例外になるので、先に確かめる
+    const day = new Date(`${date}T00:00:00Z`);
+    if (!Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === date && date < asOf) out[shop.id] = date;
+  }
+  return out;
+}
+
+// 料金の記録の無い店の行。閉店した店は closed
+function noRecordRow(id, closedDate) {
+  return closedDate
+    ? unknownRow(id, 'closed', { detail: `店の一覧の店名: ${closedDate} で閉店` })
+    : unknownRow(id, 'not_collected', { detail: 'source にありません' });
+}
+
 // ---- 全店 ----
 
 // records: source/megabig_prices.json の shops。ids: chains.json のメガビッグの店の id（元データに無い店は not_collected）。
-// seen: 店ごとの最後に確かめた日時（loadSeen）
-export function megabigRows(records, { today, ids = [], seen = {} } = {}) {
+// seen: 店ごとの最後に確かめた日時（loadSeen）。closed: 閉店した店（closedShops）
+export function megabigRows(records, { today, ids = [], seen = {}, closed = {} } = {}) {
   const rows = [];
   const all = new Set([...Object.keys(records ?? {}), ...ids]);
   const others = sightedPeriods(records, { today, blocksOf: noticeBlocks });
@@ -695,7 +727,7 @@ export function megabigRows(records, { today, ids = [], seen = {} } = {}) {
     try {
       row = records?.[id]
         ? megabigRow(id, records[id], { today, others, lastSeen: seen?.[id] })
-        : unknownRow(id, 'not_collected', { detail: 'source にありません' });
+        : noRecordRow(id, closed[id]);
     } catch (error) {
       row = unknownRow(id, 'conversion_error', { detail: `例外: ${error?.message ?? error}` });
     }
@@ -720,7 +752,9 @@ export function todayJst(env = process.env, now = Date.now()) {
 export function run({ root = ROOT, today = todayJst(), out = join(root, 'build', 'v3', `${NAME}.jsonl`) } = {}) {
   const source = JSON.parse(readFileSync(join(root, 'source', 'megabig_prices.json'), 'utf8'));
   const ids = existsSync(join(root, 'chains.json')) ? registryIds('メガビッグ', root) : [];
-  const rows = megabigRows(source.shops, { today, ids, seen: loadSeen('source/megabig_prices.json', root) });
+  const closed = existsSync(join(root, 'chains.json'))
+    ? closedShops(JSON.parse(readFileSync(join(root, 'chains.json'), 'utf8')), 'メガビッグ') : {};
+  const rows = megabigRows(source.shops, { today, ids, seen: loadSeen('source/megabig_prices.json', root), closed });
   const written = writeLines(out, NAME, rows);
   return { rows, today, ...written };
 }

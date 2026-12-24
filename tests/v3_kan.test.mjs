@@ -759,7 +759,7 @@ test('告知の画像: OCR が書き出すマスコットの絵は、許す形�
   // 変換の行も告知になる（期間の中なら contact_only）。読めない別の画像の detail には外した絵が混ざらない
   const inside = convertAt(tabShop([real(mascot), real(other)]), '2026-12-22');
   assert.deepEqual([inside.row.reason, inside.reason], ['contact_only', 'notice']);
-  const wrong = convertAt(tabShop(both(real(mascot).replace('2027年1月11日', '2026年1月11日'))), '2026-12-22');
+  const wrong = convertAt(tabShop(both(real(mascot).replace('2027年1月11日', '2026年10月11日'))), '2026-12-22');
   assert.equal(wrong.reason, 'tab-unread');
   assert.ok(!wrong.row.detail.includes('〔画像'), wrong.row.detail);
 });

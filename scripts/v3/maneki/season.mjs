@@ -15,8 +15,6 @@ const LEAD_DAYS = 7; // 季節の始まりより前に差し替わる日数
 const TAIL_DAYS = 14; // 季節の後に、季節の表を出し続けることのある日数
 // 年末年始の日（schema/v3 の seasons の nenmatsu と同じ）。この間に差し替わったと分かる表のほかは使わない
 const NENMATSU = ['12-29', '01-03'];
-// PDF の名前が期間の料金表だと言っているもの（「2026年末年始料金」）
-const SPECIAL_NAME = /年末|年始|特別料金|期間料金|ゴールデンウ[イィ]ーク|お盆/;
 const LABEL = '季節の時期の、日付の無い料金表（確かめた日の前後だけ）';
 
 const yearsAround = (date) => [-1, 0, 1].map((n) => Number(date.slice(0, 4)) + n);
@@ -31,15 +29,6 @@ function seasonsAround(date, cautions) {
     else out.push([from, to]);
   }
   return out;
-}
-
-function nameOf(shop) {
-  const last = String(shop.pdf ?? '').split('/').pop();
-  try {
-    return decodeURIComponent(last).normalize('NFKC');
-  } catch {
-    return last;
-  }
 }
 
 // days（日の番号）のうち、まだ期間の無い日を、表 table の期間にして足す
@@ -72,17 +61,19 @@ export function boundSeasonal(row, shop, readDate, cautions) {
   if (row.status !== 'priced' || !parts.length || !isDate(readDate ?? '')) return row;
   const read = dayNumber(readDate);
   const seasons = seasonsAround(readDate, cautions);
-  const season = seasons.find(([from, to]) => from - LEAD_DAYS <= read && read <= to + TAIL_DAYS);
-  const special = SPECIAL_NAME.test(nameOf(shop));
-  if (special && !(season && read <= season[1])) return { undatable: `pdf-name ${nameOf(shop)}` };
   // 差し替わった日。無い・確かめた日より後なら分からないとし、季節の間なら季節の間に差し替わったものとみなす
   const time = Date.parse(shop.last_modified ?? '');
   const written = Number.isFinite(time) ? dayNumber(jstDate(Math.floor(time / 1000))) : null;
   const known = written !== null && written <= read;
   const changed = known ? written : read;
-  const seasonal = Boolean(season) && (special || (changed >= season[0] - LEAD_DAYS && changed <= season[1]));
+  // 確かめた日に当たる季節。春の後の 14 日と GW の前の 7 日は重なるので、差し替わった日の入る季節を先に選ぶ
+  const near = seasons.filter(([from, to]) => from - LEAD_DAYS <= read && read <= to + TAIL_DAYS);
+  const during = near.find(([from, to]) => from - LEAD_DAYS <= changed && changed <= to);
+  const season = during ?? near.at(-1);
+  // 差し替わった日が分からない表は、季節の後の 14 日も季節の表とみなす
+  const seasonal = Boolean(during ?? (known ? null : season));
   const closed = yearsAround(readDate).map((year) => span(year, ...NENMATSU)).filter((range) => !(known && inside(changed)(range)));
-  const from = special ? Math.max(changed, season[0]) : seasonal ? changed : read;
+  const from = seasonal ? changed : read;
   // 季節の間に確かめた表を、季節の終わりの先へ延ばさない
   const last = season && read <= season[1] ? Math.min(read + KEEP_DAYS, season[1]) : read + KEEP_DAYS;
   const days = Array.from({ length: Math.max(0, last - from + 1) }, (_, i) => from + i)

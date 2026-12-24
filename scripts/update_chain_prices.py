@@ -149,6 +149,40 @@ def dd_after(soup: BeautifulSoup, word: str):
     return label.find_next_sibling("dd") if label else None
 
 
+# 表の文字のほかに料金があるかもしれない所（変換は中身を料金として読まない。「何も無い」と言えるかだけに使う）
+EXTRA_LIMIT = 40
+EXTRA_EMBEDS = "iframe,object,embed,video,canvas,svg"
+
+
+def price_extra(*roots) -> list[dict]:
+    """料金欄とお知らせにある、1 列だけの表・画像・リンク・埋め込み。[{"kind", "text", "url"}]。何も無ければ []。
+
+    1 列だけの表は sections に入らず、画像とリンク先は文字に残らないので、見出しだけが残った店で「料金が無い」のか
+    「取れていない」のかを区別できなかった。通信は増やさない（リンク先は開かない）
+    """
+    found = []
+
+    def add(kind, text, url=""):
+        found.append({"kind": kind, "text": clean(text)[:300], "url": clean(url)[:500]})
+
+    for root in roots:
+        if root is None:
+            continue
+        for node in root.select(f"table,img,a[href],[style],{EXTRA_EMBEDS}"):
+            if node.name == "table":
+                if all(len(tr.select("th,td")) < 2 for tr in node.select("tr")):
+                    add("table", node.get_text(" "))
+            elif node.name == "img":
+                add("image", node.get("alt") or "", node.get("src") or node.get("data-src") or "")
+            elif node.name == "a":
+                add("link", node.get_text(" "), node["href"])
+            elif node.name in EXTRA_EMBEDS.split(","):
+                add("embed", node.get("title") or "", node.get("src") or node.get("data") or "")
+            elif "url(" in node.get("style", "").lower():
+                add("image", "", node["style"])
+    return found[:EXTRA_LIMIT]
+
+
 def parse_soup(soup: BeautifulSoup) -> dict:
     """料金欄の表、表のない見出し、店舗からのお知らせ、営業時間、JSON-LD の店の URL を取り出す"""
     root = soup.select_one("#price")
@@ -192,6 +226,7 @@ def parse_soup(soup: BeautifulSoup) -> dict:
     notice = dd_after(soup, "店舗からのお知らせ")
     return {"hours": clean(hours.get_text()) if hours else "", "sections": sections,
             "notice": lines_of(notice) if notice else "", "price_notes": notes,
+            "price_extra": price_extra(root, notice),
             "shop_url": shop_url(soup), "price_area": root is not None}
 
 
@@ -401,6 +436,65 @@ def _maybe_dated(section) -> bool:
     return any(isinstance(value, str) and DATED_HINT.search(unicodedata.normalize("NFKC", value)) for value in texts)
 
 
+def noted_key(section: dict) -> str:
+    """日付が注記（note）にしか無い表の鍵。section_key と注記の sha256 の先頭 16 文字（bigecho/rest.mjs の notedKey と同じ値）"""
+    note = section.get("note") if isinstance(section.get("note"), str) else None
+    raw = json.dumps([section_key(section), note], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+MONTH_DAY = re.compile(r"(\d{1,2})\s*[/月.]\s*(\d{1,2})日?(?:\([^)]{1,6}\))?")
+MORE_DAY = re.compile(r"\s*[~〜・,、\-]\s*(\d{1,2})日?(?:\([^)]{1,6}\))?(?!\s*[\d/月.:時円名%])")
+
+
+def month_days(text) -> set:
+    """文字にある日付の {(月, 日)}。「12/25~30」「12月25日・26日」の月の無い続きも同じ月で読む"""
+    text = unicodedata.normalize("NFKC", text) if isinstance(text, str) else ""
+    found = set()
+    for match in MONTH_DAY.finditer(text):
+        month = int(match.group(1))
+        found.add((month, int(match.group(2))))
+        more = MORE_DAY.match(text, match.end())
+        while more:
+            found.add((month, int(more.group(1))))
+            more = MORE_DAY.match(text, more.end())
+    return found
+
+
+def noted_since(record: dict, previous: dict | None, now: int) -> dict:
+    """日付が注記にしか無い表（「12/12~12/22は上記料金となります」）を最初に見た日時。{noted_key: 日時}。
+
+    新しいかどうかは、表の中身ではなく注記の日付で決める。前回の記録に表があり、注記の日付のある文のどれにも、前回のどの表にも無かった
+    日付があるときだけ今回の時刻を書く。見出し・金額・日付の無い文だけが変わった表、日付の書き方だけが変わった注記は、いつ書かれた日付か
+    分からない（1 年残った注記かもしれない）ので新しいと数えない。前回同じ日付の注記に付いていた値だけを引き継ぐ
+    """
+    def rows(item):
+        return [section for section in item.get("sections") or [] if isinstance(section, dict)] if isinstance(item, dict) else []
+
+    def texts(section):
+        header = section.get("header") if isinstance(section.get("header"), list) else []
+        return [section.get("heading"), section.get("time"), section.get("title"), section.get("note"), *header]
+
+    before = rows(previous)
+    seen = previous.get("noted_since") if before and isinstance(previous.get("noted_since"), dict) else {}
+    known = {day for section in before for text in texts(section) for day in month_days(text)}
+    found = {}
+    for section in rows(record) if before else []:
+        note = section.get("note")
+        if not isinstance(note, str) or _maybe_dated(section) or not DATED_HINT.search(unicodedata.normalize("NFKC", note)):
+            continue
+        dated = [days for days in map(month_days, re.split(r"[※。●○◎◆◇■□☆★♪\n]", note)) if days]
+        if dated and all(days - known for days in dated):
+            value = now
+        else:
+            # 同じ日付の注記が前回いくつもあれば、いちばん古い値。値の無いものが 1 つでもあれば書かない
+            same = [_clock(seen.get(noted_key(old))) for old in before if month_days(old.get("note")) == month_days(note)]
+            value = min(same) if dated and same and None not in same else None
+        if value is not None and value <= now:
+            found[noted_key(section)] = value
+    return dict(sorted(found.items()))
+
+
 def with_content_at(record: dict, previous: dict | None) -> dict:
     """新しく取った記録に content_at（料金の表が最後に変わった日時。UNIX 秒）と dated_since（日付の書いてありそうな表ごとの、
     その見出しと日付を最初に見た日時）を付ける。
@@ -436,6 +530,10 @@ def with_content_at(record: dict, previous: dict | None) -> dict:
     out.pop("dated_since", None)
     if dated:
         out["dated_since"] = dict(sorted(dated.items()))
+    out.pop("noted_since", None)
+    noted = noted_since(record, previous, now)
+    if noted:
+        out["noted_since"] = noted
     return out
 
 

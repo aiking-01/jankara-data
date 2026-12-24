@@ -64,6 +64,20 @@ test('差し替わった日が無い・確かめた日より後なら、季節�
   for (const modified of [null, '2027-03-01']) assert.deepEqual(boundSeasonal(row(), shop(modified), '2026-12-30', cautions), { undatable: 'season-table' }, String(modified));
 });
 
+test('春の後と GW の前が重なる時期: 差し替わった日の入る季節で決める', () => {
+  for (const [modified, read_] of [['2027-04-18', '2027-04-18'], ['2027-04-22', '2027-04-24'], ['2027-04-22', '2027-04-25'], ['2027-04-08', '2027-04-24']]) {
+    const out = boundSeasonal(row(), shop(modified), read_, cautions);
+    assert.equal(out.schedule.regular.base, '?', `${modified} ${read_}`);
+    assert.equal(tableOn(out, read_), 0);
+    assert.equal(tableOn(out, '2027-05-12'), '?');
+  }
+});
+
+test('差し替わった日の無い表は、季節の後の 14 日も短い期間のまま', () => {
+  assert.equal(boundSeasonal(row(), shop(null), '2027-01-20', cautions).schedule.regular.base, '?');
+  assert.equal(boundSeasonal(row(), shop(null), '2027-01-27', cautions).schedule.regular.base, 0);
+});
+
 test('もう期間のある日は上書きしない。使える日が残らなければ、変換の誤りでなく「いつの料金か決まらない」にする', () => {
   const taken = [{ from: '2026-12-25', to: '2026-12-25', table: '?', label: '告知', reason: 'period_unknown' }];
   assert.deepEqual(spans(boundSeasonal(row(taken), shop('2026-12-20'), '2026-12-24', cautions)), [['2026-12-20', '2026-12-24', 0], ['2026-12-25', '2026-12-25', '?'], ['2026-12-26', '2026-12-26', 0]]);
@@ -78,13 +92,6 @@ test('もう期間のある日は上書きしない。使える日が残らな�
   assert.equal(tableOn(out, '2026-12-24', 'solo'), 0);
 });
 
-test('PDF の名前が期間の料金表だと言う、日付の無い表: 季節の間だけ使い、前と後は読まない', () => {
-  const named = (modified) => shop(modified, `https://example.com/${encodeURIComponent('2026年末年始料金.pdf')}`);
-  assert.deepEqual(spans(boundSeasonal(row(), named('2026-11-12'), '2026-12-24', cautions)), [['2026-11-20', '2026-12-26', 0]]);
-  assert.deepEqual(boundSeasonal(row(), named('2026-11-12'), '2026-11-14', cautions), { undatable: 'season-table' });
-  assert.deepEqual(boundSeasonal(row(), named('2026-12-20'), '2027-01-14', cautions), { undatable: 'pdf-name 2026年末年始料金.pdf' });
-});
-
 test('実データの店（12/17 に差し替わったライオン通り店）は、2 月に金額を出さない', () => {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/v3/maneki/shops-20261224.json', import.meta.url), 'utf8'));
   const [id, record] = Object.entries(fixture.shops).find(([key]) => key.includes('takamatsu-lion-dori'));
@@ -95,7 +102,7 @@ test('実データの店（12/17 に差し替わったライオン通り店）�
     assert.equal(part.base, '?');
     assert.ok(part.periods.every((period) => period.to !== null && period.to < '2026-12-29'));
   }
-  // PDF の名前が期間の料金表なら、季節の後は店ごと読まない
+  // PDF の名前が期間の料金表なら、店ごと読まない（v3_maneki_au.test.mjs）
   const late = { ...record, pdf: 'https://example.com/2026%E5%B9%B4%E6%9C%AB%E5%B9%B4%E5%A7%8B%E6%96%99%E9%87%91.pdf', checked_at: Date.UTC(2027, 0, 14, 3) / 1000 };
   assert.deepEqual([convertShop(id, late, { today: '2027-01-14', looks: new Set() })].map((r) => [r.status, r.reason]), [['unknown', 'period_undatable']]);
 });

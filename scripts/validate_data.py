@@ -62,7 +62,7 @@ PREFIX = {
 }
 # verified_at はカラオケ館の画像を確かめた日時（料金の中身ではない）
 # content_at: ビッグエコーの「料金の内容が最後に変わった日」。内容が変われば、ほかの欄も変わるので、これだけの違いは変更に数えない
-CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since"}  # page.checked_at（店ページを確かめた時刻）も含む
+CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since", "noted_since"}  # page.checked_at（店ページを確かめた時刻）も含む
 JAPANESE_REGION = re.compile(r"^(?:北海道|東京都|大阪府|京都府|.{2,3}県)")
 NO_HTML = re.compile(r"<(?:html|body|title|script|div|h[1-6]|!doctype)\b|(?:502 Bad Gateway|Access Denied|404 Not Found)", re.I)
 PRICE_TEXT = re.compile(r"^(?:[¥￥]?\s*)?(\d{1,3}(?:,\d{3})*|\d+)(?:\s*円)?$")
@@ -496,6 +496,11 @@ def _bigecho_raw(item, old, key, issues):
         issues.append(f"{key}: 店舗からのお知らせの形が不正")
     if item.get("price_notes") is None:
         issues.append(f"{key}: 料金欄の見出しがありません")
+    # 1 列だけの表・画像・リンクの記録（update_chain_prices.py の price_extra）。変換は [] を「ほかに料金が無い」と読むので、形の崩れを止める
+    extra = item.get("price_extra", [])
+    if not isinstance(extra, list) or any(not isinstance(row, dict) or any(not isinstance(row.get(name), str) for name in ("kind", "text", "url"))
+                                          for row in extra):
+        issues.append(f"{key}: 料金欄のほかの要素の形が不正")
     short = item.get("short")
     if short is not None and (not isinstance(short, str) or not re.fullmatch(r"https://big-echo\.jp/\?p=\d+", short)):
         issues.append(f"{key}: 店舗の短縮 URL が異常")
@@ -1721,6 +1726,9 @@ V3_PERIOD_UNKNOWN = frozenset({"period_undatable", "notice_unclear", "period_no_
 # 崩れの主な理由を数えるときだけ、期間・告知に入れる理由。contact_only は、まねきねこ・カラオケ館・ビッグエコーでは「期間の料金は
 # 店舗に問い合わせ」の告知で付き、期間の始まりに金額のある店がまとめてこれに変わる。壊れと数えると、告知のたびに ::error:: になる
 V3_PERIOD_CAUSE = V3_PERIOD_UNKNOWN | {"contact_only"}
+# 崩れが続く間・終わる回に、最後に正常だった公開では壊れの理由でなかった店が、この数（max(店数, 行の数 × 割合)）以上
+# 壊れの理由になっていれば、::warning:: に下げず、閉じない（崩れの内訳は期間・告知の店が多数のままで、壊れが埋もれるため）
+V3_NEW_BROKEN = (3, 0.05)
 # 端末が店の金額を古い（stale）とみなす日数（SPEC 6.1 の stale_days の初期値）。前回の項目を残すときの知らせに書く
 V3_STALE_DAYS = 14
 # 規則・祝日の一覧の根拠の期限がこの日数以内なら知らせる
@@ -2007,6 +2015,9 @@ def _v3_watch_peak(entry, today: date) -> dict | None:
     day = _v3_watch_day(peak.get("day"))
     if day is None or not 0 <= (today - day).days <= V3_WATCH_PEAK_DAYS:
         return None
+    ids = peak.get("broken_ids")  # 金額のある店が少ない名前だけ（_v3_small_drop）
+    if isinstance(ids, list) and all(isinstance(i, (int, str)) for i in ids):
+        return {"day": peak["day"], "priced": peak["priced"], "broken_ids": ids}
     return {"day": peak["day"], "priced": peak["priced"]}
 
 
@@ -2038,8 +2049,65 @@ def _v3_broken_excess(rows: list, good: dict | None) -> int:
 
 def _v3_broken_phrase(excess: int, held: int, good: dict | None) -> str:
     """「壊れのまま」の知らせの文の中身（数は excess と、壊れと決めた回の数 held）"""
-    where = f"最後に正常だった公開（{good['day']}）より {excess} 店多いままです" if good else f"{excess} 店残っています"
+    where = f"最後に正常だった公開（{good['day']}）のあとに {excess} 店増えたままです" if good else f"{excess} 店残っています"
     return f"壊れの理由の店が{where}。壊れと決めた回は {held} 店"
+
+
+def _v3_broken_ids(rows: list) -> list:
+    return [row.get("id") for row in rows if row.get("status") != "priced" and _v3_broken_reason(row.get("reason"))]
+
+
+def _v3_with_broken_ids(good: dict | None, rows: list, before: list | None) -> dict | None:
+    """good に、その時点で壊れの理由だった店の id（broken_ids）を足す。店数の差し引きでは、前から unreadable の店が告知の理由へ
+    移った分だけ新しい壊れが隠れるので、店ごとに見分ける。id の無い古い状態は、前回の公開で壊れの理由だった店で埋める
+    （前回が正常な回なら同じもの。崩れの途中なら一部で、足りない数は _v3_new_broken が見る）。"""
+    if good is None:
+        return None
+    ids = good.get("broken_ids")
+    if not (isinstance(ids, list) and all(isinstance(i, (int, str)) for i in ids)):
+        ids = _v3_broken_ids(before if before is not None else rows)
+    return {**good, "broken_ids": ids}
+
+
+def _v3_new_broken(rows: list, before: list | None, good: dict | None, priced: int) -> int:
+    """最後に正常だった公開（good）では壊れの理由でなかったのに、今は壊れの理由で金額の無い店の数。
+    good の broken_ids が店数（unknown の合計）に足りない古い状態では、残りの店がどれか分からない。告知が終わると金額のある店と
+    一緒に戻るはずなので、足りない数のうち、いま金額のある店の数までだけを差し引く。good が無ければ前回の公開と比べる。"""
+    ids = _v3_broken_ids(rows)
+    if good is None:
+        return len(set(ids) - set(_v3_broken_ids(before))) if before is not None else 0
+    known = set(good["broken_ids"])
+    base = sum(_v3_int(count) for reason, count in good["unknown"].items() if _v3_broken_reason(reason))
+    fresh = sum(1 for ident in ids if ident not in known)
+    return max(_v3_broken_excess(rows, good), fresh - min(max(0, base - len(known)), priced))
+
+
+def _v3_many_broken(rows: list, count: int) -> bool:
+    return count >= max(V3_NEW_BROKEN[0], int(len(rows) * V3_NEW_BROKEN[1]))
+
+
+def _v3_small_drop(name: str, rows: list, priced: int, good: dict | None, peak: dict | None) -> list[str]:
+    """金額のある店が V3_WATCH_LEAST 未満の名前の崩れ。最後に正常だった公開か高水位（何回かに分けて減った場合）の半分以下で、
+    減った数の半分以上を、その回のあとに壊れの理由になった店が占めるとき（割合だけでは 1 店の閉店でも鳴る。告知・閉店で
+    減った回は知らせない）。0 店は _v3_price_alerts が知らせる。"""
+    for label, was in (("最後に正常だった公開", good), (f"直近 {V3_WATCH_PEAK_DAYS} 日でいちばん多かった公開", peak)):
+        if was is None or "broken_ids" not in was or not 0 < was["priced"] < V3_WATCH_LEAST:
+            continue
+        lost = was["priced"] - priced
+        fresh = sum(1 for ident in _v3_broken_ids(rows) if ident not in was["broken_ids"])
+        if lost * 2 >= was["priced"] and fresh * 2 >= lost:
+            return [f"v3/{name}: 金額のある店が、{label}（{was['day']}）から壊れで大きく減っています（{was['priced']} → {priced}）"]
+    return []
+
+
+def _v3_returning(old, today: date) -> dict | None:
+    """崩れが閉じた回に、崩れの前より少ない店しか戻っていなかった名前の、閉じた日（day）と崩れの前の good。V3_WATCH_PEAK_DAYS 日まで。
+    この間、崩れの前の店数までの増えは期間の終わりの続きとして ::warning:: にし、残りの店がまとめて壊れたら崩れを開き直す。"""
+    entry = old.get("returning") if isinstance(old, dict) else None
+    good, day = _v3_watch_good(entry), _v3_watch_day(entry.get("day")) if isinstance(entry, dict) else None
+    if good is None or day is None or not 0 <= (today - day).days <= V3_WATCH_PEAK_DAYS:
+        return None
+    return {"day": entry["day"], "good": good}
 
 
 def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | None, messages: list[str],
@@ -2052,17 +2120,27 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     前回も同じ原因で崩れていた（状態の collapse）回は ::warning::（warnings。ok）に下げる（方針どおり公開した意図した
     不明で、特別期間の間ずっと続く）。壊れが主な理由なら、直るまで毎回 ::error::。文には何日続いているかを書く。
 
-    「壊れのまま」（FIXOPS-01・G1-ops-01・G2-ops-01）: 壊れが主な理由と決めた回に、壊れの理由の店のうち good より増えた分
-    （_v3_broken_excess）を collapse.broken に残す。その後は、増えた分が collapse.broken の半分以上ある間は、累積の内訳が
+    「壊れのまま」（FIXOPS-01・G1-ops-01・G2-ops-01）: 壊れが主な理由と決めた回に、壊れの理由の店のうち good のあとに増えた分
+    （_v3_new_broken。店の id で見分ける）を collapse.broken に残す。その後は、増えた分が collapse.broken の半分以上ある間は、累積の内訳が
     期間・告知に戻っても、期間の崩れが終わって金額のある店が戻っても、kind=broken のまま ::error:: を出す（期間の崩れが
-    終わった回も collapse を閉じず、good を置き直さない）。半分を下回ったら、崩れが続いていれば ::warning::（period）に、
-    終わっていれば閉じて good を置き直す。日数では解かない（直すか、正しい変化なら状態のファイルを人が直す）。"""
+    終わった回も collapse を閉じず、good を置き直さない）。半分を下回り、V3_NEW_BROKEN の数にも届かなくなったら、崩れが続いて
+    いれば ::warning::（period）に、終わっていれば閉じて good を置き直す。増えた分が V3_NEW_BROKEN の数以上なら、内訳が
+    期間・告知でも壊れと決める（毎日少しずつ壊れても、前回との差でなく good との差で数えるので埋もれない）。
+    日数では解かない（直すか、正しい変化なら状態のファイルを人が直す）。"""
     priced = sum(1 for row in rows if row.get("status") == "priced")
-    good = _v3_watch_good(old)
+    good = _v3_with_broken_ids(_v3_watch_good(old), rows, before_rows)
     active = _v3_watch_collapse(old)
     peak = _v3_watch_peak(old, today)
     held_broken = _v3_int(active.get("broken")) if active and active.get("cause") == "broken" else 0
-    excess = _v3_broken_excess(rows, good)
+    returning = _v3_returning(old, today) if active is None else None
+    if returning:
+        was = _v3_with_broken_ids(returning["good"], rows, before_rows)
+        if _v3_many_broken(rows, _v3_new_broken(rows, before_rows, was, priced)):
+            # 半分ほど戻って閉じたあとに残りの店が壊れた。閉じた回の good と比べると気づけないので、崩れの前の good で開き直す
+            good, active = was, {"cause": "broken", "since": today.isoformat(), "runs": 0}
+    fresh_broken = _v3_new_broken(rows, before_rows, good, priced)
+    many_broken = _v3_many_broken(rows, fresh_broken)
+    excess = max(_v3_broken_excess(rows, good), fresh_broken)
     collapse = list(messages)
     rise = None
     if swing is not None:
@@ -2078,15 +2156,18 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
             and priced < peak["priced"] * V3_PRICED_SWING[0]):
         collapse.append(f"v3/{name}: 金額のある店が、直近 {V3_WATCH_PEAK_DAYS} 日でいちばん多かった公開（{peak['day']}）から"
                         f"何回かに分けて大きく減りました（{peak['priced']} → {priced}）")
-    if not collapse and held_broken and excess * 2 >= held_broken:
+    if not collapse:
+        collapse.extend(_v3_small_drop(name, rows, priced, good, peak))
+    if not collapse and active and (many_broken or (held_broken and excess * 2 >= held_broken)):
         # G2-ops-01: 金額のある店は戻った（期間の崩れが終わった）が、壊れと決めた回に壊れた店がまだ半分以上残っている。
-        # 閉じて good を置き直すと、壊れた店を含む数が正常になり、二度と知らせない。閉じずに壊れのまま知らせ続ける
+        # 閉じて good を置き直すと、壊れた店を含む数が正常になり、二度と知らせない。閉じずに壊れのまま知らせ続ける。
+        # 期間の終わりの回に、戻らずにまとめて壊れた店（many_broken）も同じ
         since, runs = active["since"], active["runs"] + 1
         days = max(1, (today - date.fromisoformat(since)).days + 1)
         report.alerts.append(
-            f"v3/{name}: 金額のある店は戻りましたが（金額あり {priced} 店）、{_v3_broken_phrase(excess, held_broken, good)}。"
+            f"v3/{name}: 金額のある店は戻りましたが（金額あり {priced} 店）、{_v3_broken_phrase(excess, max(excess, held_broken), good)}。"
             f"変換か元データの崩れを疑ってください。金額の無い状態は {days} 日目（{since} から。{runs} 回目の検査）。"
-            "壊れた店が半分を下回るまで、この知らせを続けます")
+            "壊れた店が半分を下回り、まとまった数でなくなるまで、この知らせを続けます")
         state = {"collapse": {"cause": "broken", "since": since, "runs": runs, "last": today.isoformat(),
                               "broken": max(excess, held_broken)}}
         if good:
@@ -2097,6 +2178,8 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     if not collapse:
         if rise and active:
             report.warnings.append(f"{rise}。{active['since']} から続いた金額の無い状態から戻りました")
+        elif rise and returning and priced <= returning["good"]["priced"]:
+            report.warnings.append(f"{rise}。{returning['day']} に終わった金額の無い状態の前（{returning['good']['priced']} 店）へ戻る途中です")
         elif rise:
             report.alerts.append(f"{rise}。前回の項目は残さず、新しい本体をそのまま公開します")
         elif active:
@@ -2109,11 +2192,18 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
         high = peak if peak and peak["priced"] > priced else {"day": today.isoformat(), "priced": priced}
         if peak and peak["priced"] == priced:
             high = peak  # 同じ数なら日付を進めない（下の good と同じ理由）
-        state = {"good": {"day": today.isoformat(), **counts}}
+        ids = _v3_broken_ids(rows)
+        state = {"good": {"day": today.isoformat(), **counts, "broken_ids": ids}}
         if good and not active and {"priced": good.get("priced"), "unknown": good.get("unknown")} == counts:
-            state = {"good": {"day": good["day"], **counts}}
-        if high["priced"] >= V3_WATCH_LEAST:  # 少ない名前は比べない（V3_WATCH_LEAST）ので、持たない
+            state = {"good": {"day": good["day"], **counts, "broken_ids": ids}}
+        if high["priced"] >= V3_WATCH_LEAST:
             state["peak"] = high
+        elif high["priced"]:  # 少ない名前は、減った数のうち壊れた店を数えて比べる（_v3_small_drop）ので、id も持つ
+            state["peak"] = {**high, "broken_ids": ids if high["priced"] == priced else high.get("broken_ids", ids)}
+        if active and good and priced < good["priced"]:
+            state["returning"] = {"day": today.isoformat(), "good": good}
+        elif not active and returning and priced < returning["good"]["priced"]:
+            state["returning"] = returning
         return state
     # 崩れが続いている回は、前回の公開（すでに崩れた本体）と比べず、最後に正常だった公開と比べて主な理由を決める。
     # ただし、崩れが続いている間に、前回の公開から金額のある店がさらに大きく減った回（swing）は、新しく金額を失った店だけで
@@ -2138,6 +2228,13 @@ def _v3_watch_name(report: V3Report, name: str, rows: list, before_rows: list | 
     span = f"金額の無い状態は {days} 日目（{since} から。{runs} 回目の検査）"
     # 壊れが直って期間・告知の崩れだけが残った回（repaired）も、同じ崩れの続きとして ::warning:: にする
     repaired = bool(held_broken) and excess * 2 < held_broken
+    # 壊れと記録したのに、増えた壊れの理由の店が無かった（broken が 0。内訳が決まった理由の店だった）回のあとも同じ扱い。
+    # 今も good より増えた壊れの理由の店があれば下げない
+    repaired = repaired or (not held_broken and not excess and active is not None and active["cause"] == "broken")
+    if kind == "period" and many_broken:
+        kind = "broken"
+        cause += (f"。ただし{'最後に正常だった公開' if good else '前回の公開'}のあとに壊れの理由になった店が {fresh_broken} 店あります。"
+                  "変換か元データの崩れを疑ってください")
     repeat = active is not None and kind == "period" and (active["cause"] == "period" or repaired)
     for message in collapse:
         text = f"{message}。{cause}。{span}。前回の項目は残さず、新しい本体（不明の店は不明のまま）をそのまま公開します"

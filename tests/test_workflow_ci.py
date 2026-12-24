@@ -692,6 +692,7 @@ class V3NoticeRunTests(unittest.TestCase):
         self.assertIn("issue create --title [Data CI] Refresh requires attention", sent)
         self.assertIn("lock=failure / publish=skipped", sent)
         self.assertIn("巡回の錠の確認（Confirm the crawl lock）で止まりました", sent)
+        self.assertIn("15 分を過ぎて", sent)
         _, sent = self.run_script(refresh, PUBLISH_OUTCOME="failure", FRESHNESS_OUTCOME="skipped", LOCK_CONFIRM="success")
         self.assertIn("lock=success / publish=failure", sent)
         self.assertNotIn("巡回の錠", sent)
@@ -704,6 +705,7 @@ class V3NoticeRunTests(unittest.TestCase):
         _, sent = self.run_script(ocr, GATE_RESULT="success", PLAN_RESULT="failure", READ_RESULT="skipped",
                                   PUBLISH_RESULT="skipped", SHARDS="", FRESHNESS_RESULT="success")
         self.assertIn("Confirm the crawl lock", sent)
+        self.assertIn("15 分を過ぎて", sent)
         _, sent = self.run_script(ocr, GATE_RESULT="success", PLAN_RESULT="success", READ_RESULT="failure",
                                   PUBLISH_RESULT="success", SHARDS="[0]", FRESHNESS_RESULT="success", V3_RESULT="ok")
         self.assertIn("gate=success / plan=success / read=failure", sent)
@@ -736,6 +738,14 @@ class V3NoticeRunTests(unittest.TestCase):
         # 時間切れ（cancelled）も知らせる
         _, sent = self.run_script(round1, GATE_RESULT="cancelled")
         self.assertIn("issue comment 8 --body", sent)
+        # gate は通ったが、update の錠の確認で止まった回（始まりが遅れた）は、閉じずに書く
+        _, sent = self.run_script(round1, GATE_RESULT="success", LOCK_CONFIRM="failure")
+        self.assertIn("issue comment 8 --body", sent)
+        self.assertIn("15 分を過ぎて", sent)
+        self.assertNotIn("issue close", sent)
+        for confirm in ("success", "", "skipped"):  # 確認が通った回・6 時間たっていない回は閉じる
+            _, sent = self.run_script(round1, GATE_RESULT="success", LOCK_CONFIRM=confirm)
+            self.assertIn("issue close 8 --reason completed", sent)
         # gate が通った回は、gh が失敗しても実行を赤くしない（run_script は終了 0 を確かめる）
         proc, sent = self.run_script(round1, GATE_RESULT="success", FAKE_GH_FAIL="1")
         self.assertIn("::warning::", proc.stdout)
@@ -900,12 +910,18 @@ class CrawlGateTests(unittest.TestCase):
         self.assertEqual(notify["env"]["LOCK_CONFIRM"], "${{ steps.lock_confirm.outcome }}")
         # round1-b30.yml: gate が失敗した回に書き、通った回に閉じる（止められた回は何もしない）
         job = load_workflow("round1-b30.yml")["jobs"]["lock-alert"]
-        self.assertEqual(job["needs"], "gate")
+        self.assertEqual(job["needs"], ["gate", "update"])
         self.assertEqual(job["if"], "always() && needs.gate.result != 'skipped'")
         self.assertEqual(job["permissions"], {"issues": "write"})
         self.assertEqual(len(job["steps"]), 1)
         self.assertNotIn("${{", job["steps"][0]["run"])
         self.assertEqual(job["steps"][0]["env"]["GATE_RESULT"], "${{ needs.gate.result }}")
+        # update の最初の錠の確認で止まった回（始まりが遅れた・一部のやり直し）も書く
+        self.assertEqual(job["steps"][0]["env"]["LOCK_CONFIRM"], "${{ needs.update.outputs.lock_confirm }}")
+        update = load_workflow("round1-b30.yml")["jobs"]["update"]
+        self.assertEqual(update["outputs"]["lock_confirm"], "${{ steps.lock_confirm.outcome }}")
+        self.assertEqual([step.get("run") for step in update["steps"] if step.get("id") == "lock_confirm"],
+                         ["python3 -I scripts/crawl_lock.py confirm round1"])
         # ocr.yml: monitor が gate の結果を本文に書く
         monitor = next(step for step in load_workflow("ocr.yml")["jobs"]["monitor"]["steps"]
                        if step.get("id") == "notification")
@@ -963,13 +979,14 @@ class CrawlLockTests(unittest.TestCase):
         self.assertEqual((lock["started_at"], lock["run_id"], lock["run_attempt"], lock["name"]),
                          (self.NOW, "111", "1", "refresh"))
         other = {**self.ME, "run_id": "222"}
-        for later in (0, 1, 60, 6 * 3600 - 1):
+        start = 6 * 3600 + crawl_lock.START_MARGIN  # 6 時間に、始まりの遅れの余裕を足す
+        for later in (0, 1, 60, 6 * 3600, start - 1):
             with self.subTest(later=later):
                 taken, message = crawl_lock.acquire(self.clone(f"w{later}"), "origin", "refresh", self.NOW + later, other)
                 self.assertFalse(taken)
                 self.assertIn("6 時間", message)
                 self.assertEqual(self.lock_on_origin()["run_id"], "111", "断られた実行は錠を書き換えない")
-        taken, _ = crawl_lock.acquire(self.clone("w6h"), "origin", "refresh", self.NOW + 6 * 3600, other)
+        taken, _ = crawl_lock.acquire(self.clone("w6h"), "origin", "refresh", self.NOW + start, other)
         self.assertTrue(taken)
         self.assertEqual(self.lock_on_origin()["run_id"], "222")
         self.assertEqual(len(self.run_git(self.origin, "rev-list", "refs/heads/crawl-lock/refresh").split()), 2)
@@ -1120,7 +1137,7 @@ class CrawlLockTests(unittest.TestCase):
     def command(self, *args, **environ):
         output = self.tmp / "github_output"
         env = {**os.environ, "GITHUB_OUTPUT": str(output), "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1",
-               "PYTHONIOENCODING": "utf-8", **environ}
+               "GITHUB_REF": "refs/heads/main", "PYTHONIOENCODING": "utf-8", **environ}
         result = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "crawl_lock.py"), *args], cwd=self.work,
                                 env=env, capture_output=True, text=True, encoding="utf-8")
         written = output.read_text(encoding="utf-8") if output.exists() else ""
@@ -1639,7 +1656,8 @@ class ProxyNoticeShapeTests(unittest.TestCase):
         passed = {"proxy": "${{ steps.proxy.outputs.proxy }}", "proxy_note": "${{ steps.proxy.outputs.proxy_note }}"}
         plan = load_workflow("ocr.yml")["jobs"]["plan"]
         self.assertEqual(plan["outputs"], {"shards": "${{ steps.plan.outputs.shards }}", **passed})
-        self.assertEqual(load_workflow("round1-b30.yml")["jobs"]["update"]["outputs"], passed)
+        self.assertEqual(load_workflow("round1-b30.yml")["jobs"]["update"]["outputs"],
+                         {"lock_confirm": "${{ steps.lock_confirm.outcome }}", **passed})
 
     def test_round1_alert_job_has_only_the_permissions_it_needs(self):
         document = load_workflow("round1-b30.yml")

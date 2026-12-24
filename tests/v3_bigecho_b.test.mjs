@@ -25,9 +25,10 @@ test('見本の店の分類', () => {
     'be-1172': 'contact_only', 'be-0680': 'contact_only', 'be-1475': 'contact_only', 'be-1222': 'closed',
     // 問い合わせと書いていない・日付を決められない店は、理由を変えない
     'be-0823': 'period_no_table', 'be-1085': 'period_no_table', 'be-0719': 'period_undatable', 'be-1129': 'period_undatable',
-    // 案内先・割引の数字がある店、読んだ日から先に加算の無い日がある店、すべての表に通常期と書いていない店
+    // 案内先・割引の数字がある店
     'be-0646': 'period_no_table', 'be-0489': 'period_no_table', 'be-1316': 'period_no_table', 'be-1311': 'period_no_table',
-    'be-0470': 'period_no_table', 'be-0768': 'period_no_table', 'be-0577': 'unreadable',
+    // 表が通常の料金と明記された店（期間の外だけ通常の表・問い合わせ。bigecho/rest.mjs、tests/v3_bigecho_x.test.mjs）
+    'be-0470': 'priced', 'be-0768': 'contact_only', 'be-0577': 'unreadable',
   };
   for (const [id, reason] of Object.entries(expected)) assert.equal(reasonOf(read(id)), reason, id);
   const marks = Object.keys(shops).filter((id) => marked(read(id)));
@@ -156,7 +157,8 @@ test('閉店: 決まった文と過ぎた日だけ。先の日・曜日の違い
 test('1 名様の注記だけ読めない店: 期間の外で取れば 2 名以上の表を読み、1 名様は全部 "?"。知らない文なら読まない', () => {
   const outside = { checked_at: noonOf('2027-02-10'), content_at: noonOf('2027-02-10') };
   for (const id of ['be-0707', 'be-1429', 'be-1436']) {
-    assert.equal(reasonOf(read(id)), 'period_no_table', id);
+    // be-1436 は「特別料金は店舗までお問合せをお願い致します」とある店（bigecho/rest.mjs）
+    assert.equal(reasonOf(read(id)), id === 'be-1436' ? 'contact_only' : 'period_no_table', id);
     const row = read(id, outside);
     assert.equal(row.status, 'priced', id);
     assert.equal(row.schedule.solo.base, '?', id);

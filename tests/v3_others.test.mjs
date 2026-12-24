@@ -454,6 +454,14 @@ test('歌広場: 見本の店は、v2 で読める店が priced、読めない�
   const rows = byId(written('utahiro', UH.utahiroRows(uhShops, { today: TODAY })));
   for (const [id, shop] of Object.entries(uhShops)) {
     const v2 = convertUtahiro(shop);
+    // 土日祝の昼が 3 時間パックの表は v3 だけが読む（POLICIES 2.8）。"?" になるのは土日祝の昼のフリータイムだけ
+    if (shop.bands.some((band) => band.courses?.some((course) => course.tables?.some((t) => /3時間パック/.test(t.title))))) {
+      assert.deepEqual([v2.reason, rows[id].status], ['free-title', 'priced'], id);
+      const unknown = rows[id].tables.flatMap((table) => table.plans.flatMap((plan) => plan.rows
+        .filter((row) => row.prices.includes('?')).map((row) => [plan.name, row.label, row.prices])));
+      assert.deepEqual(unknown, [['フリータイム 11:00～20:00', '土・日・祝日', ['?', '?']]], id);
+      continue;
+    }
     assert.equal(rows[id].status, v2.reason ? 'unknown' : 'priced', id);
     if (v2.reason) assert.equal(rows[id].reason, 'unreadable', id);
   }

@@ -1042,11 +1042,65 @@ function noticeRow(id, shop, readDate, now) {
     }
     return { row: row('contact_only', `${where}の告知: ${span} の料金は店舗に直接お問い合わせ（2 回の読み取りが一致。確かめた日 ${readDate}）`), reason: 'notice' };
   }
+  const openEnd = openEndNoticeRow(shop, readDate, now, where, row);
+  if (openEnd) return openEnd;
   const reads = Array.isArray(shop.reads) ? shop.reads.filter((html) => typeof html === 'string') : [];
   if (number !== 0 && reads.length >= 2 && !reads.some((html) => /<table/i.test(html))) {
     return { row: row('notice_unclear', `${where}の画像を読みましたが、料金表とも決まった告知の文とも読めません: ${norm(noticeTextOf(reads[0])).slice(0, 60)}`), reason: 'tab-unread' };
   }
   return null;
+}
+
+// ---- 終わりの日付が始めより前の告知（2026-12-24。POLICIES 2.5 の終わり） ----
+// 「2026年11月29日~2026年1月11日までの料金につきましては、店舗に直接お問い合わせください。」のように、書かれた終わりが始めより前の告知
+// （kan-182）。公式の誤記か、2 回とも同じ読み違いかは記録から決められない。直した期間は作らない（readNotice は今までどおり null）。決めるのは「タブが料金表の代わりに
+// 問い合わせを案内している」ことだけ。読むのは、始めが 11・12 月、終わりが 1 月、2 つの年が書いてあって同じ形だけ（ほかの逆順は読まない）。
+// writtenFrom は書かれた始め。stop は、書かれた始めより後で最初に来る、終わりと同じ月日。期間の終わりとしてではなく、
+// これより後は公式に数字なしと言わない（不明の側へ戻す）ためだけに使う。金額は出さない
+// 書かれた始めが、画像を読んだ日（checked_at。同じ画像は読み直さないので、確かめ直しても進まない）より OPEN_END_AHEAD_DAYS を超えて先なら、
+// 始めの年も信じられない（いまの期間の告知の年が 2 つとも 1 年後の形。始めは 10 か月以上先になる）ので読まない（notice_unclear のまま）
+const OPEN_END_AHEAD_DAYS = 60;
+export function readOpenEndNotice(reads) {
+  if (!Array.isArray(reads) || reads.length < 2 || !reads.every((html) => typeof html === 'string')) return null;
+  if (reads.some((html) => /<table/i.test(html))) return null;
+  const found = [];
+  for (const html of reads) {
+    const match = NOTICE.exec(norm(noticeTextOf(html)));
+    if (!match) return null;
+    const [, year1, month1, day1, year2, month2, day2] = match;
+    if (year1 === undefined || year1 !== year2) return null;
+    if (Number(month1) < 11 || Number(month2) !== 1) return null;
+    const date = (year, month, day) => `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+    const writtenFrom = date(year1, month1, day1);
+    const writtenTo = date(year2, month2, day2);
+    const stop = date(String(Number(year1) + 1), month2, day2);
+    // 暦に無い日付は読まない
+    if ([writtenFrom, writtenTo, stop].some((value) => isoOf(dayOf(value)) !== value)) return null;
+    found.push({ writtenFrom, writtenTo, stop });
+  }
+  return found.every((one) => JSON.stringify(one) === JSON.stringify(found[0])) ? found[0] : null;
+}
+
+// 判定は noticeRow の告知と同じ順（終わった・確かめてから時間がたった・始まる前・中）
+function openEndNoticeRow(shop, readDate, now, where, row) {
+  const notice = readOpenEndNotice(shop.reads);
+  if (!notice) return null;
+  const { writtenFrom, writtenTo, stop } = notice;
+  const readAt = timeOf(shop.checked_at);
+  if (!(readAt > 0) || dayOf(writtenFrom) - dayOf(jstDate(readAt)) > OPEN_END_AHEAD_DAYS) return null;
+  const written = `${writtenFrom} から（終わりの表記 ${writtenTo} は始めより前で、期間の終わりは不明）`;
+  const last = dayOf(stop) + NOTICE_OVERNIGHT;
+  if (dayOf(readDate) > last || dayOf(jstDate(now)) > last) {
+    return { row: row('notice_unclear', `${where}の告知 ${written}は、古くなった告知かもしれません（確かめた日 ${readDate}）`), reason: 'notice-ended' };
+  }
+  const seen = kanLastSeen(shop);
+  if (!seen || now - seen > STALE_DAYS * DAY_SECONDS) {
+    return { row: row('notice_unclear', `${where}の告知 ${written}を確かめてから ${STALE_DAYS} 日を過ぎています（確かめた日 ${readDate}）`), reason: 'notice-stale' };
+  }
+  if (dayOf(readDate) < dayOf(writtenFrom)) {
+    return { row: row('period_no_table', `${where}は、料金表の代わりに告知を見せています: ${written}の料金は店舗に直接お問い合わせ（始まる前。確かめた日 ${readDate}）`), reason: 'notice-before' };
+  }
+  return { row: row('contact_only', `${where}の告知: ${written}の料金は店舗に直接お問い合わせ（2 回の読み取りが一致。確かめた日 ${readDate}）`), reason: 'notice-open-end' };
 }
 
 const SHOP_REASON = {

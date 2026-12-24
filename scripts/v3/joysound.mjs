@@ -93,6 +93,43 @@ const STATUS_ROW = {
   unverified: ['not_collected', '旧形式の記録で、取り直せていません（status: unverified）'],
 };
 
+// ---- 期間の告知が「料金は店舗に問い合わせ」の記録（2026-12-24。POLICIES 2.8） ----
+// どちらも文の全体が一致したときだけ（NFKC・空白を除く）。ほかの文が 1 つでもあれば、期間の料金や料金表の場所を書いているかも
+// しれないので contact_only にしない
+const flat = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
+const ASK_SEASON = flat('現在、年末年始特別料金を実施しております。記載の料金・コースと異なる場合がございますので、料金については、店舗までお問い合わせください。');
+// 日付の無い一般の注意書き。「（時期の名前の並び）など時期により料金が異なる場合がございます」と、その「直接店舗へお問合せ下さい」付き
+const SEASON_NAME = '(?:春休み|夏休み|ゴールデンウ[ィイ]ーク|年末年始)(?:期間)?';
+const CAUTION = new RegExp(`^${SEASON_NAME}(?:[・、]${SEASON_NAME})*など時期に(?:より|よって)料金が異なる場合がございます`
+  + '(?:ので、直接店舗へお問合せ下さい)?。?$');
+
+// season の記録が contact_only（公式に数字なし）と言える形なら detail、違えば null。日付のある告知の全部が ASK_SEASON で
+// 始まりと終わりがあり、確かめた日がその期間（終わりの翌日まで）の中。日付の無い告知は CAUTION だけ。
+// 期間の中の表を残した記録（season_table）は、告知の全文も全部がこの 2 つの文のとき
+function askDuringSeason(shop, captured) {
+  if (shop.status !== 'season' || !captured || !Array.isArray(shop.notices)) return null;
+  if (shop.season_table !== undefined) {
+    const texts = shop.season_table?.notice_texts;
+    if (!Array.isArray(texts) || !texts.every((text) => flat(text) === ASK_SEASON || CAUTION.test(flat(text)))) return null;
+  }
+  let found = null;
+  for (const notice of shop.notices) {
+    if (!notice || typeof notice.text !== 'string') return null;
+    const text = flat(notice.text);
+    if (notice.from === null && notice.until === null) {
+      if (!CAUTION.test(text)) return null;
+      continue;
+    }
+    if (!Number.isInteger(notice.from) || !Number.isInteger(notice.until) || text !== ASK_SEASON) return null;
+    const from = jstDate(notice.from);
+    const to = jstDate(notice.until - 6 * 3600 - 1);
+    if (dayNumber(captured) >= dayNumber(from) && dayNumber(captured) <= dayNumber(to) + 1) {
+      found = `公式の告知: ${from}〜${to} の料金は店舗に問い合わせ（記載の料金・コースと異なる場合がある）`;
+    }
+  }
+  return found;
+}
+
 // 1 店の行を作る。shop は source/joysound_prices.json の 1 店
 export function joysoundRow(id, shop, { today }) {
   if (!shop || typeof shop !== 'object') return unknownRow(id, 'not_collected', { detail: 'record' });
@@ -105,6 +142,8 @@ export function joysoundRow(id, shop, { today }) {
     return unknownRow(id, reason, { detail, ...info });
   }
   if (shop.status !== 'priced' && shop.status !== 'season') return unknownRow(id, 'not_collected', { detail: `status: ${shop.status}` });
+  const ask = askDuringSeason(shop, captured);
+  if (ask) return unknownRow(id, 'contact_only', { detail: ask, ...info });
   // 表（sections）が無い season は、期間の中で取った表しか無い
   if (!Array.isArray(shop.sections) || !shop.sections.length) {
     if (shop.status === 'season') return unknownRow(id, 'period_no_table', { detail: '告知の期間中で、表を残していません（season）', ...info });

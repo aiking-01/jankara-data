@@ -1120,7 +1120,11 @@ test('パターンの表の注記の言い方違い: 「1名様あたりの室�
 });
 
 test('1 名様のページ: 「お1人様でご利用の場合は、次のページをご覧ください」「こちらはお1人様でご利用の場合の料金」の店は、1 名様のページ（会員(1人カラオケ)・一般(一人カラオケ)）を 1 名様の表にする', () => {
-  const row = convert2('mn-nishitetsuohashi-higashiguchi-store');
+  // PDF の名前が「2026年末年始料金」なので、そのままでは通常の料金として使わない（v3_maneki_au.test.mjs）。1 名様のページの読み方は、名前だけを変えた写しで確かめる
+  assert.equal(convert2('mn-nishitetsuohashi-higashiguchi-store').reason, 'period_undatable');
+  const shop = shop2('mn-nishitetsuohashi-higashiguchi-store');
+  shop.pdf = 'https://example.invalid/120118.pdf';
+  const row = convert2('mn-nishitetsuohashi-higashiguchi-store', shop);
   assertValid(row);
   assert.equal(row.schedule.solo.base, 1);
   assert.deepEqual(pricesOf(tableOn(row, D2), 0), [[280, 420], [100, 150]]);

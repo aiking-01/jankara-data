@@ -9,15 +9,22 @@
 `crawl-lock/<名前>` の `lock.json`（最後に巡回を始めた時刻と、その実行の番号）に置く。
 
 決まり:
-- 最後に始めた時刻から MIN_INTERVAL（6 時間）たっていなければ、始めない（定期実行・手動・やり直しのどれでも同じ）。
-  間隔は定数で、引数や環境変数では変えられない。
+- 最後に錠を取った時刻から MIN_INTERVAL（6 時間）に START_MARGIN（1 時間）を足した 7 時間がたっていなければ、始めない
+  （定期実行・手動・やり直しのどれでも同じ）。間隔は定数で、引数や環境変数では変えられない。
+  1 時間を足すのは、錠を取ってから公式サイトに通信するまでの遅れの分だけ、次の巡回との間が短くなるため: 前の回の始まりの遅れ
+  （START_LIMIT まで）、機械どうしの時計のずれ（CLOCK_SKEW まで）、部品の導入・試験など準備の長さの違い（SETUP_SPREAD）。
 - 錠は、巡回を始める前に、新しいコミットを force なしで push して取る。同時に 2 つの実行が取ろうとしても、git の
   「元の値が同じときだけ書き換える」決まりで 1 つしか通らない。
 - 読めない・壊れている・時刻が未来・push の結果が分からないときは、始めない（安全側。エラーで終わり、後のジョブは動かない）。
 - 「失敗したジョブだけやり直す」は gate を流し直さないので、通信するジョブの側でも confirm で確かめる。錠の実行の番号と
   やり直しの回数（GITHUB_RUN_ID・GITHUB_RUN_ATTEMPT）が自分と同じでなければ、始めない。
+- 錠を取ってから START_LIMIT（15 分）を過ぎて始まった通信するジョブも、confirm で止める。実行の機械の空きを長く待つと、
+  錠の時刻より遅れて巡回が始まり、次の実行との間が 6 時間より短くなる（何時間も待てば、ほぼ続けて 2 回になる）。
+  限界: confirm の後の準備が、次の回の準備より SETUP_SPREAD（40 分）を超えて長くかかったときだけは、その分短くなりうる。
+- main 以外のブランチから動かした実行（workflow_dispatch）は、錠を取らず crawl=no で終わる（錠が読めなければエラー）。ブランチの取得のコードで
+  巡回し、そのまま push_data.sh がブランチのコミットごと main に push するのを防ぐ（この決まりより古いブランチには効かない）。
 
-結果は `crawl=yes`（始めてよい）か `crawl=no`（まだ 6 時間たっていない）を GITHUB_OUTPUT に書く。crawl=no は失敗では
+結果は `crawl=yes`（始めてよい）か `crawl=no`（まだ始められない）を GITHUB_OUTPUT に書く。crawl=no は失敗では
 ない（終了 0）。エラーは終了 1（crawl=yes は書かない）。
 """
 from __future__ import annotations
@@ -39,6 +46,13 @@ LOCK_FILE = "lock.json"
 # 実行する機械の時計のずれとして許す秒。錠の時刻がこれより先なら、壊れた錠として始めない
 CLOCK_SKEW = 300
 SCHEMA = 1
+# 錠を取ってから、通信するジョブが始まる（confirm）までに許す秒。ふつうは 1 分かからない
+START_LIMIT = 15 * 60
+# confirm から公式サイトへの最初の通信までの準備（部品の導入・試験・プロキシの確認）の長さが、回によって違う分として見込む秒
+SETUP_SPREAD = 40 * 60
+# 6 時間に足す余裕（1 時間）。錠の時刻より遅れて通信が始まった回の次も、通信の始まりどうしの間を 6 時間より短くしない
+START_MARGIN = START_LIMIT + CLOCK_SKEW + SETUP_SPREAD
+MAIN_REF = "refs/heads/main"
 
 
 class LockError(Exception):
@@ -113,7 +127,12 @@ def wait_seconds(lock: dict | None, now: int) -> int:
     """次に始められるまでの秒。0 なら始めてよい。錠が壊れていれば LockError。"""
     if lock is None:
         return 0
-    return max(0, started_at(lock, now) + MIN_INTERVAL - now)
+    return max(0, next_start(started_at(lock, now)) - now)
+
+
+def next_start(last: int) -> int:
+    """last に錠を取った巡回の次に、錠を取れる時刻。"""
+    return last + MIN_INTERVAL + START_MARGIN
 
 
 def iso(epoch: int) -> str:
@@ -126,7 +145,7 @@ def run_identity(environ=os.environ) -> dict:
 
 
 def acquire(repo: Path, remote: str, name: str, now: int, identity: dict) -> tuple[bool, str]:
-    """錠を取る。(取れたか, 説明)。取れなかった＝まだ 6 時間たっていないか、別の実行が先に取った。"""
+    """錠を取る。(取れたか, 説明)。取れなかった＝まだ始められる時刻でないか、別の実行が先に取った。"""
     for key in ("run_id", "run_attempt"):
         if not identity.get(key):
             # GitHub Actions の外（手元）で動かすと、だれのものでもない錠を取って 6 時間の巡回を止めてしまう
@@ -135,8 +154,8 @@ def acquire(repo: Path, remote: str, name: str, now: int, identity: dict) -> tup
     wait = wait_seconds(lock, now)
     if wait > 0:
         last = started_at(lock, now)
-        return False, (f"前の巡回の開始（{iso(last)}）から 6 時間たっていません。"
-                       f"次に始められるのは {iso(last + MIN_INTERVAL)}（あと {wait // 60 + 1} 分）")
+        return False, (f"前の巡回の開始（{iso(last)}）から、6 時間と始まりの遅れの余裕（{START_MARGIN // 60} 分）がたっていません。"
+                       f"次に始められるのは {iso(next_start(last))}（あと {wait // 60 + 1} 分）")
     body = json.dumps({"schema": SCHEMA, "name": name, "started_at": now, "started_at_iso": iso(now), **identity},
                       ensure_ascii=False, indent=1, sort_keys=True) + "\n"
     blob = git(repo, "hash-object", "-w", "--stdin", stdin=body).stdout.strip()
@@ -158,7 +177,7 @@ def acquire(repo: Path, remote: str, name: str, now: int, identity: dict) -> tup
                 raise
             time.sleep(CHECK_PAUSE)
     if current == commit:
-        return True, f"錠を取りました（{iso(now)}）。次に始められるのは {iso(now + MIN_INTERVAL)}"
+        return True, f"錠を取りました（{iso(now)}）。次に始められるのは {iso(next_start(now))}"
     if push.returncode != 0 and current != old:
         return False, "別の実行が先に錠を取りました"
     raise LockError(f"錠の push の結果が分かりません（終了 {push.returncode}）: {push.stderr.strip()[:300]}")
@@ -176,7 +195,27 @@ def confirm(repo: Path, remote: str, name: str, now: int, identity: dict) -> str
         if str(lock.get(key, "")) != identity[key]:
             raise LockError(f"錠はこの実行のものではありません（錠の {key}={lock.get(key)!r}、この実行は {identity[key]!r}）。"
                             "やり直すときは、実行全体をやり直してください（gate が 6 時間を確かめます）")
+    late = late_start(lock, now)
+    if late:
+        raise LockError(late)
     return f"錠はこの実行のものです（開始 {lock.get('started_at_iso')}）"
+
+
+def late_start(lock: dict, now: int) -> str | None:
+    """錠を取ってから START_LIMIT を過ぎて始まったなら、その説明。間に合っていれば None。錠が壊れていれば LockError。"""
+    late = now - started_at(lock, now)
+    if late <= START_LIMIT:
+        return None
+    return (f"錠を取ってから {late // 60} 分たって始まりました（上限 {START_LIMIT // 60} 分）。このまま巡回すると、次の巡回との間が "
+            "6 時間より短くなることがあります。次の定期実行を待ってください")
+
+
+def other_branch(environ=os.environ) -> str | None:
+    """main 以外のブランチ（かタグ）の実行なら、その説明。GITHUB_REF が無い・空なら None（手元の試し）。"""
+    ref = str(environ.get("GITHUB_REF", ""))
+    if ref in ("", MAIN_REF):
+        return None
+    return f"main 以外（{ref[:100]}）から動かした実行なので、錠を取りません。巡回するのは main だけです"
 
 
 def write_output(value: str) -> None:
@@ -197,6 +236,13 @@ def main(argv: list[str]) -> int:
     repo, remote, now = Path.cwd(), "origin", int(time.time())
     try:
         if command == "acquire":
+            refused = other_branch()
+            if refused:
+                # 錠は取らないが、読めることは確かめる（gate の成功を「錠が読めた」と見て issue を閉じる知らせがある。round1-b30.yml）
+                wait_seconds(read_lock(repo, remote, name)[1], now)
+                write_output("no")
+                print(f"::warning::crawl-lock/{name}: {refused}。この実行は巡回しません")
+                return 0
             taken, message = acquire(repo, remote, name, now, run_identity())
             write_output("yes" if taken else "no")
             print(f"::notice::crawl-lock/{name}: {message}" + ("" if taken else "。この実行は巡回しません"))
@@ -210,7 +256,7 @@ def main(argv: list[str]) -> int:
                 last = started_at(lock, now)
                 wait = wait_seconds(lock, now)
                 print(f"crawl-lock/{name}: 最後の開始 {iso(last)}（実行 {lock.get('run_id')}）。"
-                      + (f"次に始められるのは {iso(last + MIN_INTERVAL)}（あと {wait // 60 + 1} 分）" if wait else "いま始められます"))
+                      + (f"次に始められるのは {iso(next_start(last))}（あと {wait // 60 + 1} 分）" if wait else "いま始められます"))
     except LockError as error:
         print(f"::error::crawl-lock/{name}: {error}。巡回は始めません")
         return 1

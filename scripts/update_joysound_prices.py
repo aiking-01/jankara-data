@@ -9,7 +9,8 @@
   告知の期間を "?" にして、期間の外だけ金額を出す
 - contact: 「料金は店舗にお問い合わせください」だけで、料金表がない
 - season: 年末年始・特別料金などの告知が、もう始まっていて、まだ終わっていない（表と実際の料金が違い得る）。
-  表は残さない（期間の中で取った表は、期間の表か通常の表か分からない。R4(b) は採らない）
+  sections には表を残さない（期間の中で取った表は、期間の表か通常の表か分からない。R4(b) は採らない）。
+  読めた表は season_table に別に残す（告知がどの表を指すかを後で確かめるため。今の変換は金額に使わない）
 - unparsed: ページは取れたが、料金表を読めない（表の形が変わったなど）
 - unverified: 旧形式の記録で、取り直せなかった（期間告知や問い合わせを確かめていない）
 通信の失敗（タイムアウト、接続エラー、5xx、429、公式の店舗ページではない応答）のときだけ前回の記録を残す。
@@ -312,6 +313,60 @@ def _same_page(url: str | None, page: str) -> bool:
     return a.hostname == b.hostname and a.path.rstrip("/") == b.path.rstrip("/")
 
 
+def read_tables(soup: BeautifulSoup, blocks: list) -> tuple[list, dict]:
+    """料金欄の表と飲み物の決まり。表の形が想定と違えば ValueError。"""
+    sections = []
+    notes = {}
+    remarks = _remarks(soup)
+    for title, contents, period in blocks:
+        tables = contents.select(".jt")
+        if not tables:
+            raise ValueError(f"料金表も問い合わせの案内もありません: {title}")
+        notes[period] = notes.get(period, remarks[:]) + _drink_lines(contents)
+        for table in tables:
+            header = table.select_one(".jr-h")
+            if header is None:
+                raise ValueError(f"料金表に列の見出しがありません: {title}")
+            cells = header.find_all(class_="jc", recursive=False)
+            if len(cells) < 3 or "jc-k" not in cells[0].get("class", []):
+                raise ValueError(f"料金表の見出しの形が想定と違います: {title}")
+            day = clean(cells[0].get_text(" ", strip=True))
+            customers = [class_for_header(cell.get_text(" ", strip=True)) for cell in cells[1:]]
+            if not day or any(value is None for value in customers) or len(set(customers)) != len(customers):
+                raise ValueError(f"料金区分の列を読めません: {title} / {day} / {customers}")
+
+            rows = []
+            for row in table.select(".jr:not(.jr-h)"):
+                row_cells = row.find_all(class_="jc", recursive=False)
+                if len(row_cells) != len(customers) + 1 or "jc-k" not in row_cells[0].get("class", []):
+                    raise ValueError(f"料金表の行の形が想定と違います: {title} / {day}")
+                label = clean(row_cells[0].get_text(" ", strip=True))
+                prices = {customer: tax_included_price(cell) for customer, cell in zip(customers, row_cells[1:])}
+                drinks = {customer: drink_tag(cell) for customer, cell in zip(customers, row_cells[1:])}
+                if any(value is not None and not 1 <= value <= 30000 for value in prices.values()):
+                    raise ValueError(f"不自然な金額があります: {title} / {day}: {label}")
+                if any(value is not None for value in prices.values()):
+                    rows.append({"label": label, "prices": prices, "drinks": drinks})
+            if not rows:
+                raise ValueError(f"料金表に金額がありません: {title} / {day}")
+            sections.append({"period": period, "day": day, "rows": rows})
+
+    if not any("30分" in row["label"] for section in sections for row in section["rows"]):
+        raise ValueError("通常の 30 分料金の表がありません")
+    return sections, notes
+
+
+def season_table(soup: BeautifulSoup, blocks: list) -> dict:
+    """告知の期間の中で取った表と、告知の全文（notices の text は 80 字まで）。読めなければ残さない（season のまま）。"""
+    try:
+        sections, notes = read_tables(soup, blocks)
+    except Exception:  # noqa: BLE001 表を残せないだけで、店の状態は変えない
+        return {}
+    return {"season_table": {
+        "sections": sections, "notes": notes, "opening_hours": official_simple_hours(soup),
+        "notice_texts": [compact(item.get_text(" ", strip=True))[:600] for item in soup.select(".jt-season")]}}
+
+
 def parse_page(html: str, page: str, now: int | None = None) -> dict:
     """店のページを読み、状態付きの記録を返す。読めないページは ValueError。
 
@@ -355,46 +410,9 @@ def parse_page(html: str, page: str, now: int | None = None) -> dict:
     if notices and not upcoming_only(notices, now):
         untils = [notice["until"] for notice in notices]
         return {**base, "status": "season", "sections": [], "notices": notices,
-                "season_until": None if None in untils else max(untils)}
+                "season_until": None if None in untils else max(untils), **season_table(soup, blocks)}
 
-    sections = []
-    notes = {}
-    remarks = _remarks(soup)
-    for title, contents, period in blocks:
-        tables = contents.select(".jt")
-        if not tables:
-            raise ValueError(f"料金表も問い合わせの案内もありません: {title}")
-        notes[period] = notes.get(period, remarks[:]) + _drink_lines(contents)
-        for table in tables:
-            header = table.select_one(".jr-h")
-            if header is None:
-                raise ValueError(f"料金表に列の見出しがありません: {title}")
-            cells = header.find_all(class_="jc", recursive=False)
-            if len(cells) < 3 or "jc-k" not in cells[0].get("class", []):
-                raise ValueError(f"料金表の見出しの形が想定と違います: {title}")
-            day = clean(cells[0].get_text(" ", strip=True))
-            customers = [class_for_header(cell.get_text(" ", strip=True)) for cell in cells[1:]]
-            if not day or any(value is None for value in customers) or len(set(customers)) != len(customers):
-                raise ValueError(f"料金区分の列を読めません: {title} / {day} / {customers}")
-
-            rows = []
-            for row in table.select(".jr:not(.jr-h)"):
-                row_cells = row.find_all(class_="jc", recursive=False)
-                if len(row_cells) != len(customers) + 1 or "jc-k" not in row_cells[0].get("class", []):
-                    raise ValueError(f"料金表の行の形が想定と違います: {title} / {day}")
-                label = clean(row_cells[0].get_text(" ", strip=True))
-                prices = {customer: tax_included_price(cell) for customer, cell in zip(customers, row_cells[1:])}
-                drinks = {customer: drink_tag(cell) for customer, cell in zip(customers, row_cells[1:])}
-                if any(value is not None and not 1 <= value <= 30000 for value in prices.values()):
-                    raise ValueError(f"不自然な金額があります: {title} / {day}: {label}")
-                if any(value is not None for value in prices.values()):
-                    rows.append({"label": label, "prices": prices, "drinks": drinks})
-            if not rows:
-                raise ValueError(f"料金表に金額がありません: {title} / {day}")
-            sections.append({"period": period, "day": day, "rows": rows})
-
-    if not any("30分" in row["label"] for section in sections for row in section["rows"]):
-        raise ValueError("通常の 30 分料金の表がありません")
+    sections, notes = read_tables(soup, blocks)
     return {**base, "status": "priced", "sections": sections, "notes": notes, "notices": notices,
             "opening_hours": official_simple_hours(soup)}
 

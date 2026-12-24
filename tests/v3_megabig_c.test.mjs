@@ -1,0 +1,98 @@
+// メガビッグの数字の無い店（scripts/v3/POLICIES.md 2.7）: 閉店した店は closed、30 分の表の無い店と期間の告知の店は金額を出さない。
+// 見本は 2026-12-24 の元データから、必要な店だけを写したもの。
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import * as MB from '../scripts/v3/megabig.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const sample = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'megabig', 'c_shops_20261224.json'), 'utf8'));
+const TODAY = '2026-12-24';
+const copy = (value) => JSON.parse(JSON.stringify(value));
+const byId = (rows) => Object.fromEntries(rows.map((row) => [row.id, row]));
+const epoch = (iso) => Date.parse(`${iso}+09:00`) / 1000;
+const registry = (name, updated = '2026-12-24T08:00:00') => ({ updated_at: epoch(updated), shops: [{ id: 'mb-1406', chain: 'メガビッグ', name }] });
+
+test('閉店の日を過ぎて料金の記録の無い店は closed（金額は出さない）', () => {
+  const closed = MB.closedShops(sample.registry, 'メガビッグ');
+  assert.deepEqual(closed, { 'mb-1406': '2026-09-29' });
+  const row = byId(MB.megabigRows(sample.shops, { today: TODAY, ids: ['mb-1406'], closed }))['mb-1406'];
+  assert.deepEqual(row, { id: 'mb-1406', status: 'unknown', reason: 'closed', detail: '店の一覧の店名: 2026-09-29 で閉店' });
+});
+
+test('閉店と言えない店名・日付は closed にしない', () => {
+  for (const [name, updated] of [
+    ['天満本店'],
+    ['天満本店【2026/9/29閉店予定】'],
+    ['天満本店【9/29閉店】'],
+    ['天満本店（閉店）'],
+    ['天満本店【2026/2/30閉店】'], // 暦に無い日
+    ['天満本店【2026/12/31閉店】'], // 一覧の更新日より後
+    ['天満本店【2026/12/24閉店】'], // 閉店の日の当日
+    ['天満本店【2026/9/29閉店】', '2026-09-29T08:00:00'],
+  ]) {
+    assert.deepEqual(MB.closedShops(registry(name, updated), 'メガビッグ'), {}, `${name} ${updated ?? ''}`);
+  }
+  assert.deepEqual(MB.closedShops(registry('天満本店【2026/9/29閉店】'), 'JOYJOY'), {}, '別のチェーン');
+  assert.deepEqual(MB.closedShops({ shops: registry('天満本店【2026/9/29閉店】').shops }, 'メガビッグ'), {}, '更新日が無い');
+  const rows = byId(MB.megabigRows({}, { today: TODAY, ids: ['mb-9999'], closed: {} }));
+  assert.equal(rows['mb-9999'].reason, 'not_collected');
+});
+
+test('閉店の印の読み方は取得（update_megabig.py の CLOSED）と同じ: 全角の数字は読み、全角の「／」は読まない', () => {
+  for (const name of ['天満本店【２０２６/９/２９閉店】', '天満本店【２０２６/9/２９閉店】']) {
+    assert.deepEqual(MB.closedShops(registry(name), 'メガビッグ'), { 'mb-1406': '2026-09-29' }, name);
+  }
+  for (const name of ['天満本店【２０２６／９／２９閉店】', '天満本店【２０２６/２/３０閉店】', '天満本店【２０２６/１２/３１閉店】', '天満本店[2026/9/29閉店]']) {
+    assert.deepEqual(MB.closedShops(registry(name), 'メガビッグ'), {}, name);
+  }
+});
+
+test('料金の記録が残っている店の行は、閉店の印で変えない', () => {
+  const without = byId(MB.megabigRows(sample.shops, { today: TODAY }));
+  const marked = byId(MB.megabigRows(sample.shops, { today: TODAY, closed: { 'mb-0907': '2026-09-29' } }));
+  assert.deepEqual(marked, without);
+});
+
+test('run は店の一覧の閉店の印を読み、変換する日で変えない', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mbc-'));
+  try {
+    mkdirSync(join(root, 'source'));
+    writeFileSync(join(root, 'source', 'megabig_prices.json'), JSON.stringify({ shops: sample.shops }));
+    writeFileSync(join(root, 'chains.json'), JSON.stringify(sample.registry));
+    const first = byId(MB.run({ root, today: TODAY, out: join(root, 'a.jsonl') }).rows);
+    MB.run({ root, today: '2027-03-01', out: join(root, 'b.jsonl') });
+    assert.equal(first['mb-1406'].reason, 'closed');
+    assert.equal(readFileSync(join(root, 'a.jsonl'), 'utf8'), readFileSync(join(root, 'b.jsonl'), 'utf8'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('30 分の表の無い記録は unreadable のまま。ページの文を残した記録でも、金額も「数字なし」も言わない', () => {
+  const missing = sample.shops['mb-0907'];
+  assert.equal(missing.missing, 'no-slot-table');
+  const withText = {
+    ...copy(missing),
+    page_text: {
+      notices: ['年末年始の料金は 30分500円です'], links: [], images: [], skipped: [], tables: 1,
+      sections: copy(sample.shops['mb-1386'].sections),
+    },
+  };
+  for (const shop of [missing, withText]) {
+    const row = MB.megabigRow('mb-0907', shop, { today: TODAY });
+    assert.deepEqual(row, { id: 'mb-0907', status: 'unknown', reason: 'unreadable', detail: 'missing: no-slot-table' });
+  }
+});
+
+test('期間の告知の店は、金額も「数字なし」の印も出さない', () => {
+  const rows = byId(MB.megabigRows(sample.shops, { today: TODAY }));
+  for (const id of ['mb-0937', 'mb-1379', 'mb-1386', 'mb-1389', 'mb-1405']) {
+    assert.deepEqual([rows[id].status, rows[id].reason, rows[id].tables], ['unknown', 'period_no_table', undefined], id);
+    assert.ok(!rows[id].detail.startsWith('公式に数字なし'), id);
+    assert.ok(sample.shops[id].links.includes('https://megakara.jp/price/2026winter/'), `${id}: 期間の料金の別のページがある`);
+  }
+});

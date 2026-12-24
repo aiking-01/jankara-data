@@ -61,13 +61,16 @@ test('2 つに切れた「翌3」「:00」は、同じ高さで続くときだ�
   refused(lower, /pattern-row-note 夜/);
 });
 
-test('「翌3:00or翌3:00」は同じ時刻だから読む。違う時刻は読まない', () => {
+test('「翌3:00or翌3:00」は同じ時刻だから読む。違う時刻は、決まった形だけ早い終わりまで金額、遅い終わりまで "?"', () => {
   assert.deepEqual(nights(tableOf('sadowara')), {
     A: ['18:00-27:00 全=385'], B: ['18:00-27:00 全=400'], C: ['18:00-27:00 全=400'], D: ['18:00-27:00 全=420'],
   });
   refused(edit('sadowara', '翌3:00or翌3:00', '翌3:00or翌5:00'), /pattern-row-note 夜/);
-  refused(tableOf('koriyama-asaka'), /翌3時or5時/);
-  refused(tableOf('kimitsu-nakano'), /pattern-row-note 夜/); // 「翌3:00」「翌5:00」がただ並ぶ
+  // 「翌3時or5時」「翌3:00」「翌5:00」（2026-12-24 から rownotes.mjs で読む）。どの日が遅いかは決めないので、遅い時間に金額を置かない
+  for (const [name, prices] of [['koriyama-asaka', { A: 245, B: 395, C: 395, D: 455 }], ['kimitsu-nakano', { C: 450, D: 550 }]]) {
+    assert.deepEqual(nights(tableOf(name)), Object.fromEntries(Object.entries(prices).map(([label, price]) => [label, [`18:00-27:00 全=${price}`, '27:00-29:00 全=?']])));
+  }
+  refused(edit('koriyama-asaka', '翌3時or5時', '翌3時or店舗へ'), /pattern-row-note 夜/);
 });
 
 test('パターンで終わりが違う注記は、パターンごとの帯にする', () => {
@@ -122,9 +125,11 @@ test('曜日別の金額のマスは曜日の行に分け、書いていない�
   assert.deepEqual(table.plans[0].rows.map((item) => [item.days, item.prices]), [
     [['sat', 'sun'], [220, '?']], [['fri'], [110, '?']], [['hol'], ['?', '?']], [['rest'], ['?', '?']],
   ]);
-  // 曜日が重なる・曜日と読めない語（平・週）は読まない
+  // 曜日が重なる・曜日と読めない語は読まない
   refused(edit('osaka-fukushima', '金110円', '土110円'), /pattern-row-note 昼/);
-  refused(tableOf('hankyu-higashidori'), /pattern-row-note 昼/);
+  refused(edit('osaka-fukushima', '金110円', '週110円'), /pattern-row-note 昼/);
+  // 「平:220円／週:490円」のマスは rownotes.mjs で読む（tests/v3_maneki_rc）。この見本は、表の下の注記が途中で切れているので読まない
+  refused(tableOf('hankyu-higashidori'), /pattern-note ※非会員の場合30分毎220円/);
 });
 
 test('終わりが CLOSE の行は SPEC の CLOSE。時刻は作らない', () => {
