@@ -289,6 +289,21 @@ class RawAndPublishedTests(unittest.TestCase):
         v._maneki_raw({"tables": []}, {"tables": [[["30分", 1, 2, 3, 4]]]}, "mn-x", issues)
         self.assertTrue(any("突然消失" in issue for issue in issues))
 
+    def test_maneki_store_hours_lost_in_most_shops_is_a_source_failure(self):
+        """営業時間の欄の無い店が半分を超えたら、店に結び付かない異常（修復では元データを前回に戻す）にする。"""
+        def check(texts):
+            shops = {f"mn-{i}": {"tables": [], "status": "no-pdf", **({} if text is None else {"hours": text})} for i, text in enumerate(texts)}
+            issues = []
+            v._validate_doc("maneki_prices", {"shops": shops}, {"shops": shops}, issues)
+            return issues
+        unread = "営業時間の欄の終わりが分からず1行目だけでは決まらないため、公式のページで確かめてください"
+        lost = check(["09:00～翌05:00", "24時間営業"] * 20 + ["", unread] * 21)
+        self.assertEqual(lost, ["maneki_prices: 営業時間の欄を読めない店が半分を超えています (42/82)"])
+        self.assertIsNone(v._issue_key(lost[0], "maneki_prices", {"mn-0": {}}))
+        # 半分まで・欄を残した記録が少ない回・欄を残す前の記録は通す
+        for texts in (["09:00～翌05:00", ""] * 40, [""] * 49, [None] * 200):
+            self.assertEqual(check(texts), [])
+
     def test_announcement_fields_are_required(self):
         # C7-07: 変換は告知の欄の無い店を「告知なし」とせず読まないので、取得が必ず書く欄の欠けは取得の異常にする（空の値は通す）
         page = {"chars": 10, "paths": 0, "images": 0, "table": True, "image_area": 0.0}

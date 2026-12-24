@@ -103,6 +103,14 @@ REMARK = re.compile(r"<li[^>]*>(.*?)</li>", re.S)
 SPECIAL_HOURS = re.compile(r'class="storeDetail__info__specialHours__wrap[^"]*"[^>]*>(.*?)<div class="storeDetail__wrap"', re.S)
 SPECIAL_HOURS_MARK = "storeDetail__info__specialHours"
 SPECIAL_KIND = "special-hours"
+# いまの作り（2026-12-24 に見つけた）: 営業時間・定休日・電話番号の並びに「特別<br>営業時間」の見出しがあり、日付ごとの行が続く
+INFO_NOISE = re.compile(r"<!--.*?-->|<(script|style)\b.*?</\1\s*>", re.S | re.I)
+INFO_ROW = re.compile(r"<dt\b[^>]*>(.*?)</dt\s*>(.*?)(?=<dt\b|</dl\s*>|\Z)", re.S | re.I)
+SPECIAL_LABEL = re.compile(r"(?:(?:臨時|特別|年末年始)の?)+営業時間")
+CLOSED_LABEL = re.compile(r"(?:定休|店休|休業)日")
+HOURS_LABEL = re.compile(r"営業|休業|休館|店休|定休|臨時休|閉店|年末|年始")
+NEVER_CLOSED = re.compile(r"(?:年中無休|365日|24時間営業|無休|特に|なし|無し|無|ありません|ございません|です|[-ー―・()。、!])*")
+SPECIAL_UNREAD = "特別営業時間の欄を読めません"
 # 料金表の下の注記は全店で同じ文。これ以外の文が載ったときだけ告知として残す
 STANDARD_REMARKS = {
     "朝うた料金は、30分あたりの金額となります。",
@@ -128,9 +136,10 @@ class Forbidden(Exception):
 
 
 class PdfUnfetched(Exception):
-    """店のページが変わったと分かった後に、PDF を通信の失敗で取れなかった。
+    """店のページは読めたが、PDF を通信の失敗で取れなかった。
 
-    前回の金額は古い PDF のものなので残さない。保存する記録（料金なし、確かめた日時は前回のまま）を持ち、
+    ページが変わっていれば、前回の金額は古い PDF のものなので残さない。変わっていず、営業時間の欄（hours）だけが前回と違えば、
+    前回の記録に欄だけを入れる。保存する記録（確かめた日時は前回のまま）を持ち、
     呼び出し側はこの店を失敗として数える（seen.json の tried で次の回に取り直す）。
     """
 
@@ -370,8 +379,45 @@ def _clean(markup: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
+def special_hours(markup: str) -> list[str]:
+    """特別営業時間・定休日の欄の文（欄ごとに 1 つ）。読めない欄・知らない見出しの欄は SPECIAL_UNREAD で始まる文。
+
+    文の意味は読まない（v3 の変換の maneki/special.mjs が決める）。ふだんの「営業時間」の欄は maneki_hours が読む。
+    """
+    out = []
+    special = SPECIAL_HOURS.search(markup)
+    if special and _clean(special.group(1)):
+        out.append(_clean(special.group(1)))
+    elif not special and SPECIAL_HOURS_MARK in markup:
+        out.append(SPECIAL_UNREAD)
+    plain = INFO_NOISE.sub(" ", markup)
+    heads = {}
+    for row in INFO_ROW.finditer(plain):
+        label, cell = _clean(row.group(1)).replace(" ", ""), row.group(2)
+        heads.setdefault(label, row)
+        text = _clean(cell)
+        # 営業時間と電話番号の間なら、知らない見出し（「お正月」「備考」）でも、日付・時刻・休みを書いていれば読めない欄
+        inside = "営業時間" in heads and "電話番号" not in heads and re.search(r"\d\s*[/月:時]|休|営業|閉店", text)
+        if label == "営業時間" or not (HOURS_LABEL.search(label) or inside):
+            continue
+        whole = bool(re.search(r"</dd\s*>\s*\Z", cell, re.I))  # 欄の終わりまで取れた（中に別の見出しが入っていない）
+        if CLOSED_LABEL.fullmatch(label) and whole:
+            if not NEVER_CLOSED.fullmatch(text.replace(" ", "")):
+                out.append(f"定休日: {text}")
+        elif SPECIAL_LABEL.fullmatch(label) and whole and text:
+            out.append(text)
+        else:
+            out.append(f"{SPECIAL_UNREAD} {label}: {text}")
+    # 営業時間から電話番号までの間に、見出しと欄の組でない文があれば、何の話か分からない
+    if "営業時間" in heads and "電話番号" in heads:
+        left = _clean(INFO_ROW.sub(" ", plain[heads["営業時間"].start():heads["電話番号"].start()]))
+        if left:
+            out.append(f"{SPECIAL_UNREAD} {left}")
+    return out
+
+
 def store_notices(markup: str) -> list[dict]:
-    """店のページのお知らせ、特別営業時間の欄、全店共通でない料金の注記。date はお知らせの掲載日（ほかは空）。
+    """店のページのお知らせ、特別営業時間・定休日の欄、全店共通でない料金の注記。date はお知らせの掲載日（ほかは空）。
 
     特別営業時間の欄の文には kind: special-hours を付ける。欄はあるのに読めないとき（ページの作りが変わった）は、
     日付のない文として残し、変換は読まない側に倒す。
@@ -383,13 +429,8 @@ def store_notices(markup: str) -> list[dict]:
         text = _clean(body.group(1) if body else item)
         if text:
             notices.append({"date": date.group(1) if date else "", "text": text[:MAX_TEXT], **({"cut": True} if len(text) > MAX_TEXT else {})})
-    special = SPECIAL_HOURS.search(markup)
-    text = _clean(special.group(1)) if special else ""
-    if not special and SPECIAL_HOURS_MARK in markup:
-        text = "特別営業時間の欄を読めません"
-    if text:
-        notices.append({"date": "", "kind": SPECIAL_KIND, "text": text[:MAX_TEXT],
-                        **({"cut": True} if len(text) > MAX_TEXT else {})})
+    for text in special_hours(markup):
+        notices.append({"date": "", "kind": SPECIAL_KIND, "text": text[:MAX_TEXT], **({"cut": True} if len(text) > MAX_TEXT else {})})
     remarks = REMARKS.search(markup)
     for item in REMARK.findall(remarks.group(1) if remarks else ""):
         text = _clean(item)
@@ -524,8 +565,11 @@ def fetch_shop(fetcher: PageFetcher, reader: PdfReader, url: str, old: dict, *, 
     if page.html is None:
         return {**old, "checked_at": now}, page.size
     links = pdf_links(page.html)
+    # 前は読めた営業時間の欄が空になったら（ページの作りが変わった・数字の無い文になった）、空で上書きしない。空だと変換が
+    # 「何も言えない」とみなし、閉店の後の金額が出る。読めない欄の文なら店ごと不明になる
+    found_hours = shop_list.maneki_hours(page.html)
     record = {"modified": page.modified, "checked_at": now, "pdfs": len(links), "news": store_notices(page.html),
-              "hours": shop_list.maneki_hours(page.html),
+              "hours": found_hours or (shop_list.HOURS_UNREAD if old.get("hours") else ""),
               "pdf_check": {"checked_at": now}}
     if len(links) != 1:
         # 料金表の PDF が 2 つ以上あれば、どれが通常の料金か分からない（期間限定の PDF を通常料金として読まない）
@@ -544,6 +588,10 @@ def fetch_shop(fetcher: PageFetcher, reader: PdfReader, url: str, old: dict, *, 
             unfetched = {**record, "extract": EXTRACT, "pdf": pdf, "status": "pdf-unfetched", "tables": [],
                          "checked_at": old.get("checked_at", 0), "pdf_check": old.get("pdf_check", {})}
             raise PdfUnfetched(unfetched, page.size, error) from error
+        # 前回の金額のまま、読めた営業時間の欄とお知らせ（特別営業時間を含む）は残す。片方だけ残すと、次の回にページを最後まで読まず、休みの日が抜ける
+        fresh = {"news": record["news"], **({"hours": found_hours} if found_hours else {})}
+        if current and any(old.get(key, []) != value for key, value in fresh.items()):
+            raise PdfUnfetched({**old, **fresh}, page.size, error) from error
         raise
     if result == "same":
         return {**record, **{key: old[key] for key in PDF_FIELDS if key in old}}, page.size
@@ -651,11 +699,12 @@ def update(log=print) -> bool:
                     log(f"::warning::まねきねこ: この回の 403 が {forbidden.total} 回に達したので、残りの店は取りません（止めの記録は書きません）")
                     finished = False
                     break
-            except PdfUnfetched as unfetched:  # 料金なしの記録を残し、失敗として数える（次の回に取り直す）
+            except PdfUnfetched as unfetched:  # 料金なし（ページが変わっていなければ前回の金額）の記録を残し、失敗として数える（次の回に取り直す）
                 forbidden.ok()  # 店のページは取れている
                 shops[shop_id] = unfetched.record
                 total += unfetched.size
-                log(f"  PDF を取れないので今回は料金なし {shop_id} ({unfetched})")
+                kept = "前回の金額を残します" if unfetched.record.get("tables") else "今回は料金なし"
+                log(f"  PDF を取れないので{kept} {shop_id} ({unfetched})")
                 failed += 1
             except Exception as failure:  # 1 店の異常で残りを止めない。前回の記録を残す
                 log(f"  取得失敗 {shop_id} ({type(failure).__name__}: {failure})")

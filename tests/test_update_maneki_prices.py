@@ -162,6 +162,33 @@ class FetchShopTest(Base):
         self.assertLessEqual(size, maneki.CHUNK)
         self.assertIn("月 09:00", shop["hours"])
 
+    def test_lost_store_hours_become_unreadable_instead_of_empty(self):
+        """前は読めた営業時間の欄が空になった回は、空で上書きしない（変換が閉店の後の金額を出すため）。"""
+        unread = maneki.shop_list.HOURS_UNREAD
+        shop, _ = self.fetch(FakeSite(pdf=FakeResponse(status=304)), current(modified="old"))
+        self.assertEqual((shop["hours"], shop["tables"]), (unread, [["keep"]]))
+        shop, _ = self.fetch(FakeSite(pdf=FakeResponse(status=304)), {**shop, "modified": "old"})
+        self.assertEqual(shop["hours"], unread)  # 次の回も空に戻さない
+        # 欄が読めるようになれば、その値に戻る。前から空の店は空のまま
+        page = page_html().replace(b"</body>", "<dl><dt>営業時間</dt><dd>09:00～翌03:00</dd></dl></body>".encode())
+        shop, _ = self.fetch(FakeSite(page=page, pdf=FakeResponse(status=304)), {**shop, "modified": "old"})
+        self.assertEqual(shop["hours"], "09:00～翌03:00")
+        shop, _ = self.fetch(FakeSite(pdf=FakeResponse(status=304)), current(modified="old", hours=""))
+        self.assertEqual(shop["hours"], "")
+
+    def test_store_hours_are_kept_when_only_the_pdf_fails(self):
+        page = page_html().replace(b"</body>", "<dl><dt>営業時間</dt><dd>09:00～翌03:00</dd></dl></body>".encode())
+        old = current()
+        del old["hours"]
+        with self.assertRaises(maneki.PdfUnfetched) as caught:
+            self.fetch(FakeSite(page=page, pdf=FakeResponse(status=500)), old)
+        self.assertEqual(caught.exception.record, {**old, "hours": "09:00～翌03:00"})  # 金額と確かめた日時は前回のまま
+        # 特別営業時間も一緒に残す（営業時間だけを残すと、次の回にページを最後まで読まず、休みの日が抜ける）
+        page = page.replace(b"</dl></body>", "<dt>特別<br>営業時間</dt><dd>1/1(金) 休業</dd></dl></body>".encode())
+        with self.assertRaises(maneki.PdfUnfetched) as caught:
+            self.fetch(FakeSite(page=page, pdf=FakeResponse(status=500)), old)
+        self.assertEqual([item["text"] for item in caught.exception.record["news"] if item.get("kind")], ["1/1(金) 休業"])
+
     def test_changed_page_with_same_pdf_uses_etag(self):
         site = FakeSite(pdf=FakeResponse(status=304))
         shop, _ = self.fetch(site, current(modified="old"))
@@ -292,6 +319,30 @@ class NoticesTest(unittest.TestCase):
         # 欄の作りが変わって読めないときは、日付のない特別営業時間の文として残す（変換は読まない）
         changed = '<div class="storeDetail__info__specialHours__body"><p>12/31は 22:00 閉店</p></div>'
         self.assertEqual(maneki.store_notices(changed), [{"date": "", "kind": "special-hours", "text": "特別営業時間の欄を読めません"}])
+        # 営業時間の並びの「特別<br>営業時間」（2026-12 の公式のページの形）と、定休日
+        page = ('<dl class="a"><dt>営業時間</dt><dd>9:00～翌5:00</dd></dl><dl><dt>定休日</dt><dd> 年中無休 </dd></dl><dl class="a -s"><dt>特別<br>営業時間</dt>'
+                '<dd>12/31(木)　翌5:00まで営業<br />\n1/1(金)　休業<br />\n1/2(土)　9:00オープン </dd></dl>')
+        special = {"date": "", "kind": "special-hours"}
+        self.assertEqual(maneki.store_notices(page), [{**special, "text": "12/31(木) 翌5:00まで営業 1/1(金) 休業 1/2(土) 9:00オープン"}])
+        dated = {**special, "text": "12/31(木) 翌5:00まで営業 1/1(金) 休業 1/2(土) 9:00オープン"}
+        self.assertEqual(maneki.store_notices(page.replace("年中無休", "毎週火曜日")), [{**special, "text": "定休日: 毎週火曜日"}, dated])
+        for never in ("年中無休です。", "特になし", "なし（年中無休）", ""):
+            self.assertEqual(maneki.store_notices(page.replace("年中無休", never)), [dated], never)
+        # 見出し・欄の作りの違い。読めなければ、読めないと分かる文を残す
+        for heading in ("特別&emsp;営業時間", "特別&#12288;営業時間", "<span>特別</span>営業時間", "年末年始の営業時間"):
+            self.assertEqual(maneki.store_notices(page.replace("特別<br>営業時間", heading)), [dated], heading)
+        self.assertEqual(maneki.store_notices(page.replace("<dt>特別", "<DT>特別").replace("営業時間</dt><dd>12", "営業時間</DT><DD>12")), [dated])
+        self.assertEqual(maneki.store_notices(page.replace("<br />\n1/2", "</dd><dd>1/2")), [dated])
+        unread = maneki.SPECIAL_UNREAD
+        phone = "<dl><dt>電話番号</dt><dd>0</dd></dl>"
+        for changed in (page.replace("特別<br>営業時間", "臨時休業"), page.replace("特別<br>営業時間", "営業時間（特別）"),
+                        page.replace("特別<br>営業時間", "特別営業時間のご案内"), page.replace("1/1(金)　休業", "<dl><dt>1/1(金)</dt><dd>休業</dd></dl>"),
+                        "<dl><dt>特別<br>営業時間</dt><dd> </dd></dl>", page + "<p>1/3は 18:00 閉店</p>" + phone):
+            self.assertTrue(any(item["text"].startswith(unread) for item in maneki.store_notices(changed)), changed)
+        self.assertEqual(maneki.store_notices(page + phone), [dated])
+        # 営業時間と電話番号の間の知らない見出しは、日付・休みを書いていれば読めない欄。ほかの欄（駐車場など）は見ない
+        self.assertTrue(maneki.store_notices(page.replace("特別<br>営業時間", "お正月") + phone)[0]["text"].startswith(unread))
+        self.assertEqual(maneki.store_notices(page + "<dl><dt>駐車場</dt><dd>あり</dd></dl>" + phone), [dated])
         self.assertEqual(maneki.store_notices(NEWS), [{"date": "2026-11-20", "text": "12/29~1/3は 年末年始特別料金です"}])
         self.assertEqual(maneki.pdf_links(f'<a href="{PDF}"></a><a href="{PDF}"></a>'), [PDF])
 

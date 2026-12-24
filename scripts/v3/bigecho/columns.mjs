@@ -5,6 +5,7 @@
 // v2 の読み方を通す前の写し（sections）を作るか、読んだ結果に足すだけで、v2 の変換は変えない。決まりの理由は POLICIES.md 2.6。
 // あわせて、金額を変えない告知・注記を表示用に整える（noticesByBlock・plainNotes）。
 import * as B from '../../web/bigecho.js';
+import { bandTable } from './edges.mjs';
 import { readsCasual } from './reading.mjs';
 
 const flat = (text) => String(text ?? '').normalize('NFKC').replace(/[〜～]/g, '~').replace(/\s+/g, ' ').trim();
@@ -94,8 +95,19 @@ const twoDrinks = (section) => {
   return labels.length === 2 && ROOM_COLUMN.test(labels[0]) && BAR_COLUMN.test(labels[1]);
 };
 
-// 飲み物の条件の列が 2 つ並ぶ 30 分表がある店か（分けられなければ、表には 1 ドリンクの列だけが残る）
-export const hasTwoDrinks = (shop) => slotsOf(shop).some(twoDrinks);
+// 1 ドリンクとドリンクバー付の両方の 30 分の金額がある店か。'columns': 1 つの表に 2 列が並ぶ（分けられなければ、表には 1 ドリンクの列だけが残る）／
+// 'tables': 同じ時間帯の別々の表に分かれている（日付つきの表も数える）／'': どちらかだけ
+export function twoDrinksOf(shop) {
+  if (slotsOf(shop).some(twoDrinks)) return 'columns';
+  const kinds = new Map(); // 時間帯 → 飲み物の条件
+  for (const section of (shop.sections ?? []).filter(bandTable)) {
+    const label = B.norm(`${section.time} ${section.title} ${section.heading}`).replace(/[〜～]/g, '~');
+    const { drink } = B.drinkOf(label);
+    const time = /(?:OPEN|\d{1,2}(?::\d{2}|時))~(?:CLOSE|翌?\d{1,2}(?::\d{2}|時))/i.exec(label)?.[0] ?? '';
+    if (drink) kinds.set(time, (kinds.get(time) ?? new Set()).add(drink));
+  }
+  return [...kinds.values()].some((drinks) => drinks.size > 1) ? 'tables' : '';
+}
 
 // 飲み物の条件の列を 1 列ずつの表に分けた sections。店の 30 分表のどれかで決まらなければ null（一部の曜日・時間帯だけ分けない）
 function splitDrinks(sections) {
@@ -259,11 +271,17 @@ const balanced = (text) => (text.match(/[(（【「]/g) ?? []).length === (text.
 // 表を指す文（「上記期間以外は店舗までお問い合わせください」）は、注記だけを見る人には指す先が無いので、そこから後ろを載せない。
 // 後ろに子どもの条件が続くか、子どもの文そのものが表を指すなら、文ごと載せない（条件を落とさない）
 const POINTER = /上記|下記|左記|右記|(?:上|下)の(?:表|料金)/;
+// 切り落としてよいのは「上記(期間)以外…お問い合わせください」だけ。ほかの指す文（「ただし上記は平日のみです。」）は、前の文の条件かもしれないので、文ごと載せない
+const ASK_ELSE = /^(?:なお、?|※)?\s*(?:上記|下記)(?:の?(?:期間|料金|内容|時間))?以外[^。、()（）]{0,14}(?:は|につきましては)、?\s*(?:店舗(?:まで|へ|に)?|直接|お電話で)*、?お?問い?合わ?せ(?:ください|下さい|くださいませ|下さいませ|をお願い(?:いた|致)?します)。?$/;
+const SEASON_SPAN = /^年末年始料金期間のお知らせ[^。]*上記期間中は料金が異なりますのでご注意ください。?$/; // 指す期間が同じ文にある告知（期間は告知の読み方が見る）
 function withoutPointers(item) {
   const sentences = item.split(/(?<=。)/);
-  const at = sentences.findIndex((one) => POINTER.test(one));
-  if (at < 0) return item;
-  return at === 0 || /小学生|未就学|保護者|同伴|[()（）]/.test(sentences.slice(at).join('')) ? '' : sentences.slice(0, at).join('').trim().replace(/。$/, '');
+  const at = sentences.findIndex((one) => ASK_ELSE.test(one.trim()) || SEASON_SPAN.test(one.trim()));
+  const left = at < 0 ? sentences : sentences.slice(0, at);
+  // 切り落とす文の後ろも落とす（その表のプランの話）。後ろに前の文の条件かもしれない話があれば、文ごと載せない
+  const after = at < 0 ? '' : sentences.slice(at + 1).join('');
+  if (left.some((one) => POINTER.test(one)) || POINTER.test(after) || /小学生|未就学|保護者|同伴|ただし|但し|のみ|限定|限り|除|[()（）]/.test(after)) return '';
+  return at < 0 ? item : left.join('').trim().replace(/。$/, '');
 }
 // 30 分表の注記にある、金額を変えない公式の文の原文。長い文・日付のある文・多すぎる店は載せない
 export function plainNotes(shop, room = 32) {

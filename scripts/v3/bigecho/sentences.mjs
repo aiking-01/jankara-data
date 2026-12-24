@@ -12,8 +12,42 @@
 const MARK = /[※★☆♪♬◆◇■□●○〇◎♦。！!？?\n]/;
 // 日付で言い換えられる日（「大晦日・元旦は別料金」）。すでに日付の後の括弧にあるもの（「12/31(大晦日)」）は消す
 const NAMED = [[/大晦日|大みそか/g, ' 12/31 '], [/元日|元旦/g, ' 1/1 '], [/クリスマス(?:・|\s)?(?:イブ|イヴ)/g, ' 12/24 '], [/クリスマス|X'?mas/gi, ' 12/24~12/25 ']];
+// 日付の後の曜日の書き方をそろえる（「1/19 (火)」「1月19日（火曜日）」「1/1(金・元日)」「1/19火」→「1/19(火)」）。並びの途中の「翌20日」「19日(火)終日、20日」も続きとして読む
+const WEEKDAY_WORDS = /^(?:([月火水木金土日祝])(?:曜日?)?|(祝日)|元日|元旦|大晦日|大みそか|祝前日?|振替休日|成人の日|クリスマス(?:イブ|イヴ)?|(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?)$/i;
+const WEEK_EN = { sun: '日', mon: '月', tue: '火', wed: '水', thu: '木', fri: '金', sat: '土' };
+export function evenDays(raw) {
+  return String(raw ?? '')
+    .replace(/(?<=(?:(?<![\d:：])\d{1,2}|\d{1,2}[/月]\d{1,2})日?)\s*[(（]\s*([^()（）]{1,12}?)\s*[)）]/g, (all, inner) => {
+      const words = inner.split(/[・、,/\s]+/).filter(Boolean).map((word) => WEEKDAY_WORDS.exec(word));
+      const marks = words.map((found) => found?.[1] ?? (found?.[2] ? '祝' : WEEK_EN[found?.[3]?.toLowerCase()] ?? '')).filter(Boolean);
+      // 「12/14~12/20(金曜・土曜・日曜)」は、期間のうちの曜日の限定。日付の曜日ではない
+      return words.includes(null) || !marks.length || marks.filter((mark) => mark !== '祝').length > 1 ? all : `(${marks.join('・')})`;
+    })
+    .replace(/(?<=\d{1,2}[/月]\d{1,2}日?|\d日)\s?([月火水木金土日])曜日?(?![~〜・月火水木金土日])/g, '($1)')
+    .replace(/(?<=\d日?(?:\([月火水木金土日祝・]{1,5}\))?[、,・]\s?\d{1,2})([月火水木金土日])曜日?(?![~〜・月火水木金土日])/g, '($1)')
+    .replace(/(?<=\d\/\d{1,2}|\d日)([月火水木金土])(?=[、,・\s~〜は]|$)(?![・、,~〜][月火水木金土日祝])/g, '($1)')
+    .replace(/(?<=\d日?(?:\([月火水木金土日祝・]{1,5}\))?[、,・]\s?\d{1,2})([火水木金土])(?=[、,・\s~〜は]|$)(?![・、,~〜][月火水木金土日祝])/g, '($1)')
+    .replace(/(?<=\d日?(?:\([月火水木金土日祝・]{1,5}\))?\s?(?:[、,・と&/／や|｜]|及び|および|並びに|ならびに)\s?)翌(?=\d{1,2}(?:日|\())/g, '')
+    .replace(/(?<=\d日?(?:\([月火水木金土日祝・]{1,5}\))?)\s?(?:終日|全日)(?=\s?[、,・]\s?\d{1,2}[日/月(])/g, '');
+}
+// 日付を抜いた文に、読み切れなかった日（「\u0000、20日」「\u0000・20休業」「\u0000と翌日」）が残っているか
+const LEFT_DAY = new RegExp([
+  // 月の付いた日（「1/20(水)」「1月20日」）は除く。時刻の後の「/20(水)」「同月20日」は日。「2日間」「は1日休業」「3日連続」は日付ではない
+  String.raw`(?<!(?<![\d:])\d{1,2}(?:\/|月\s?)|\d:|\d|\.)\d{1,2}(?:日(?!\s?(?:間|前|目|以内|分|中|限定|連続|続けて|とも|\d))|\([月火水木金土日祝・]{1,5}\))(?<!(?:は、?\s?|丸)1日(?=\s?(?:休|貸し?切|中)))`,
+  String.raw`\u0000[^\d。]{1,8}\d{1,2}(?=\s|$|[・、,と&(]|[月火水木金土日]曜|休|閉|臨|店休|定休|貸|短|特別|は|の|を|も|に)`,
+  // 日付から離れていても、別の日の話。「翌日より通常営業」は除く
+  String.raw`(?:翌々?日|次の日|翌営業日)(?!の?(?:早?朝|午前|AM|\d))|明日|翌朝(?!の?\d|まで|迄)|翌々?週|(?:翌|次の)[月火水木金土日]曜|同月|(?<!祝)前日(?!まで|迄|の?予約|の?\d{1,2}時まで)`,
+  String.raw`\u0000[・、,と&]\s?(?:翌|次の)?[月火水木金土日]曜日?[^。]{0,8}(?:休|貸し?切|閉店|短縮)`,
+].join('|'));
+// 「翌日は通常営業」「20日(水)、21日(木)は通常営業いたします」「翌日より営業いたします」で話が終われば、その日の時間を変えない。「通常営業時間を短縮」「通常営業いたしません」「通常営業(18時開店)」は残す
+const USUAL_DAY = new RegExp(String.raw`(?:翌々?日|次の日|翌営業日|(?<![\d/月:])\d{1,2}(?:日(?:\([月火水木金土日祝・]{1,5}\))?|\([月火水木金土日祝・]{1,5}\)))(?:[・、]\s?(?:翌々?日|次の日|翌営業日|(?<![\d/月:])\d{1,2}(?:日(?:\([月火水木金土日祝・]{1,5}\))?|\([月火水木金土日祝・]{1,5}\))))*\s?(?:は|も|から|より|以降)+、?(?:(?:通常|平常)(?:(?:通り|どおり|の)?\s?営業|通り|どおり)|(?<=(?:から|より|以降)は?、?)営業(?:を?再開)?)(?:(?:いた|致)?します|です|(?:と|に)(?:なります|戻ります|させていただきます|させて頂きます))?(?=[、。)!！」\s]|$)`, 'g');
+export const leavesDay = (rest) => LEFT_DAY.test(rest.replace(USUAL_DAY, ''));
+// 月の無い日だけの行（「20日」「・20日(水)」）
+export const DAY_ROW = /^[\s・、,*~〜]*翌?\d{1,2}(?:日(?:\([月火水木金土日祝・]{1,5}\))?|\([月火水木金土日祝・]{1,5}\))[、,・は]?$/;
+const ENDS_IN_DAY = /(?:\d{1,2}[/月]\d{1,2}日?|\d日|[、・]\d{1,2})(?:\([月火水木金土日祝・]{1,5}\))?[、,・]?$/;
+
 export function namedDays(raw) {
-  let text = String(raw ?? '').normalize('NFKC').replace(/((?:\d日?|\([月火水木金土日祝・]{1,5}\)))\s?\((?:大晦日|大みそか|元日|元旦|クリスマス(?:イブ|イヴ)?)\)/g, '$1');
+  let text = evenDays(String(raw ?? '').normalize('NFKC')).replace(/((?:\d日?|\([月火水木金土日祝・]{1,5}\)))\s?\((?:大晦日|大みそか|元日|元旦|クリスマス(?:イブ|イヴ)?)\)/g, '$1');
   for (const [pattern, date] of NAMED) text = text.replace(pattern, date);
   return text.replace(/(\d{1,2}(?:\/\d{1,2}|月\d{1,2}日)(?:\([^)]*\))?):(?=\d{1,2}:\d{2})/g, '$1 '); // 「12/31:10:00~20:00」の日付と時刻を切る
 }
@@ -122,31 +156,123 @@ export function sentenceKind(rest) {
 export const mentionsPrice = (text) => PRICE.test(compact(text));
 export const saysChange = (text) => CHANGE.test(compact(text));
 
-// 文に分ける。途中で折り返した文と、日付だけの行（前後の料金の行と 1 つの文）をつなぐ。
+// 文に分ける。途中で折り返した文と、日付だけの行（前後の料金の行と 1 つの文）をつなぐ。続いた日付だけの行は、全部で 1 つの日付の行として扱う。
+// 前の行・次の行の話にも、催しやプランの日の一覧にもつながらない日付だけの行は、日付だけの文のまま返す（呼ぶ側がその日を使わない）
 // isDateOnly: 日付だけ（「の期間は」までを含む）の文か
 const HAS_DATE = /\d{1,2}(?:\/\d{1,2}|月\d{1,2})/;
 const HEAD_ONLY = /の(?:お知らせ|ご案内)$/; // 見出しは、前の行の日付の話とは限らない
 const WRAPPED = /[、,]$|フリータイムや$|料金は$/;
+// 「期間：」「【対象日】」の後に日付だけが続く行（日付は「12/1」「12月1日」の形で始まる）。見出しを外せば日付だけの行
+export const DATES_HEAD = /^[\s・*【「『[(（<〈■●◆〇○]*(?:(?:対象|実施|開催|該当|適用)(?:日時|日程|日|期間)?|日程|日時|期間|期日)(?:[\s】」』\])）>〉:：/は]+)(?=(?:20\d{2}\s?[年/]\s?)?\d{1,2}\s?[月/]\s?\d)/;
+const DATE_LABEL = /^(?:対象|実施|開催|該当)日(?:時|程)?$|^(?:日程|日時|期間|期日)$/; // 日付の行の見出し
+const ENDS_IN_DATE = /(?:\d日?|\([月火水木金土日祝・]{1,5}\)|まで|迄|から|より)[)】」]*$/;
+// 日の一覧の前後にあれば、その日の 30 分の料金も開いている時間も変えない話（催し・プラン・24 時間営業の日）
+// 「リニューアル工事に伴う営業時間変更のお知らせ」は、催しの語があっても店の時間の話
+const SHORTER = (z) => (CLOSED_DAY.test(z) || /短縮|時短|営業時間の?変更|閉店時間の?変更|営業(?:の|を)?(?:一時)?(?:休止|停止|中止)|(?:休止|停止)営業/.test(z)) && !/24時間営業/.test(z);
+const LISTS_DAYS = (z) => (EVENT.test(z) || PLAN.test(z) || /24時間営業|パーティー/.test(z)) && !CLOSED_DAY.test(z) && !(HEAD_ONLY.test(z) && SHORTER(z));
+// 続いた日付だけの行をまとめる（「・1/19(火)」「・1/20(水)」→「・1/19(火)、1/20(水)」）
+function joinDates(parts, rows, isDateOnly) {
+  const out = { parts: [], rows: [], dates: [] };
+  parts.forEach((part, index) => {
+    const last = out.dates.at(-1) ? out.parts.at(-1) : null;
+    const own = part.replace(/^[\s・、,]+/, '');
+    // 月の無い日だけの行は、日付で終わる前の行の続き（「休業日:1月19日」の次の「20日」）
+    if (DAY_ROW.test(part) && ENDS_IN_DAY.test(out.parts.at(-1) ?? '')) {
+      out.parts.push(`${out.parts.pop().replace(/[、,・]+$/, '')}${/^[~〜]/.test(own) ? '' : '、'}${own.replace(/^翌/, '')}`);
+      out.dates[out.dates.length - 1] = isDateOnly(out.parts.at(-1));
+      return;
+    }
+    const joined = last && (/^[~〜]/.test(own) || /[~〜]$/.test(last) ? last + own : `${last.replace(/[\s・、,]+$/, '')}、${own}`);
+    if (joined && isDateOnly(joined)) {
+      out.parts[out.parts.length - 1] = joined;
+      return;
+    }
+    out.parts.push(part);
+    out.rows.push(rows[index]);
+    out.dates.push(isDateOnly(part));
+  });
+  return out;
+}
+// 見出しつきの日付の行（index）が、どの行の話か。上の 4 行までにある、休み・短縮・貸切・営業時間・室料の行。先に催し・プラン・飲食の行があれば、その話
+const SHOP_LINE = (part) => { const z = compact(part); return !LISTS_DAYS(z) && !/[杯個枚本皿]|フード|メニュー|ドリンク|ビール|ポテト|ソフトクリーム/.test(z) && (saysOpening(part) || /料金|価格|室料|30分/.test(z)); };
+// 間に催し・プランの行があっても、日付の無い休み・短縮・貸切の行が上にあれば、その話かもしれない（「短縮営業のお知らせ／フリータイムは実施いたしません／【期間】…」）。
+// 24 時間営業の一覧と、ほかの日付の行の向こうは見ない
+function shorterAbove(parts, index, dated) {
+  for (let at = index - 1; at >= Math.max(0, index - 5); at -= 1) {
+    const z = compact(parts[at]);
+    if (dated[at] || HAS_DATE.test(parts[at]) || /24時間営業/.test(z)) return null;
+    if (SHORTER(z) && !PLAN.test(z)) return parts[at];
+  }
+  return null;
+}
+function topicOf(parts, index, dated) {
+  for (let at = index - 1; at >= Math.max(0, index - 4); at -= 1) {
+    const z = compact(parts[at]);
+    if (dated[at] || DATE_LABEL.test(z)) continue;
+    if (SHOP_LINE(parts[at])) return { line: parts[at] };
+    if (LISTS_DAYS(z) || /円|無料|半額|OFF|割引/i.test(z)) { const line = shorterAbove(parts, at, dated); return line ? { line } : { other: true }; }
+  }
+  return {};
+}
 export function unitsOf(text, { joinLines, isDateOnly }) {
-  const parts = [];
-  const rows = []; // 文のある行の番号
+  const pieces = [];
+  const lines = []; // 文のある行の番号
   for (const [row, raw] of joinLines(String(text ?? '')).split('\n').flatMap((line, i) => line.split(MARK).map((piece) => [i, piece]))) {
     const part = raw.normalize('NFKC').replace(/\s+/g, ' ').trim();
     if (!compact(part)) continue;
-    if (parts.length && WRAPPED.test(parts.at(-1))) parts[parts.length - 1] += part;
-    else rows[parts.push(part) - 1] = row;
+    if (pieces.length && WRAPPED.test(pieces.at(-1))) pieces[pieces.length - 1] += part;
+    else lines[pieces.push(part) - 1] = row;
   }
+  const { parts, rows, dates: dated } = joinDates(pieces, lines, isDateOnly);
+  const headed = parts.map((part, index) => dated[index] && DATES_HEAD.test(part));
+  const dates = dated.map((on, index) => on && !headed[index]);
   // 日付だけの行の隣の料金の行。次の行は日付と 1 つの文として読む（単独では読まない）。前の行（見出し）は単独でも読む
   const near = (other) => other !== undefined && !isDateOnly(other) && !/\d{1,2}[/月]\d{1,2}/.test(other) && PRICE.test(compact(other)) && !HEAD_ONLY.test(compact(other));
   // 次の行は、休み・営業時間・時刻・入れない話でもつなぐ（「【12/31】」の次の行の「20時閉店」）
-  const next = (other) => near(other) || (!isDateOnly(other) && !/\d{1,2}[/月]\d{1,2}/.test(other) && saysOpening(other));
+  const next = (other) => near(other) || (other !== undefined && !isDateOnly(other) && !/\d{1,2}[/月]\d{1,2}/.test(other) && saysOpening(other));
+  const headOf = (index) => { // 日付の行の見出し（「【対象日】」は飛ばす）
+    let at = index - 1;
+    while (at >= 0 && DATE_LABEL.test(compact(parts[at]))) at -= 1;
+    return at;
+  };
+  // 日付の行 index の話が、次の行に続くか。催し・24 時間営業の日などの見出しがある一覧には、休み・短縮・料金の変わる話だけをつなぐ
+  const goesOn = (index) => next(parts[index + 1]) && (!LISTS_DAYS(compact(parts[headOf(index)])) || dates[headOf(index)]
+    || [CLOSED_DAY, CHANGE, /閉店(?!時間[がは](?:ございません|ありません))|短縮|時短/].some((pattern) => pattern.test(compact(parts[index + 1]))));
   const out = [];
   parts.forEach((part, index) => {
-    if (isDateOnly(part)) {
-      if (near(parts[index - 1])) out.push(`${part} ${parts[index - 1]}`);
+    // 「短縮営業のお知らせ」の下に日付も時刻も無ければ、いつの話か分からない（「臨時休業のお知らせ」と同じ）
+    if (!dated[index] && HEAD_ONLY.test(compact(part)) && /短縮|時短|貸し?切/.test(compact(part)) && !HAS_DATE.test(part)
+      && !parts.slice(index + 1, index + 7).some((other, n) => dated[index + 1 + n] || HAS_DATE.test(other) || HAS_CLOCK.test(compact(other)))) out.push('営業時間を短縮しております');
+    if (headed[index]) {
+      const after = parts[index + 1];
+      const { line: topic, other } = topicOf(parts, index, dated);
+      // 次の行の時刻・料金は、催し・プランの期間なら、その話（「【期間】12/4～12/31」の次の「【受付】18:30まで」）。休み・短縮の行だけをつなぐ
+      const follows = after !== undefined && !dated[index + 1] && !HAS_DATE.test(after) && SHOP_LINE(after) && !/閉店時間[がは](?:ございません|ありません)/.test(compact(after))
+        && !((other || topic) && HEAD_ONLY.test(compact(after))) // 次の見出しは、別の話の始まり
+        && (!other || [CLOSED_DAY, /閉店|短縮|時短/].some((pattern) => pattern.test(compact(after))));
+      if (topic) out.push(HAS_DATE.test(topic) ? `${topic}、${part}` : `${part} ${topic}`);
+      if (follows) out.push(`${part} ${after}`);
+      if (!topic && !follows) out.push(part);
       return;
     }
-    const joined = index > 0 && isDateOnly(parts[index - 1]) && next(part);
+    if (dates[index]) {
+      const before = out.length;
+      const follows = goesOn(index);
+      if (near(parts[index - 1])) out.push(`${part} ${parts[index - 1]}`);
+      const at = headOf(index);
+      const head = dates[at] ? '' : parts[at] ?? '';
+      const about = compact(head);
+      const talks = saysOpening(head) && !LISTS_DAYS(about);
+      if (HAS_DATE.test(head)) {
+        // 日付つきの休み・短縮・料金の行の続きの日（「【臨時休業】1/19(火)」の次の行の「1/20(水)」）。「1/1は休業」の次の「1/2」は、次の行に自分の話があればそちら
+        if ((talks || (PRICE.test(about) && !PLAN.test(about))) && (!follows || ENDS_IN_DATE.test(head))) out.push(`${head}、${part}`);
+      } else if (talks && !dates[at - 1] && (!LISTS_DAYS(compact(parts[at - 1])) || CLOSED_DAY.test(about) || /短縮|時短|営業時間の?変更/.test(about)) && (!follows || (CLOSED_DAY.test(about) && HEAD_ONLY.test(about)))) out.push(`${part} ${head}`); // 「臨時休業のお知らせ」の下の日付
+      if (out.length === before && !follows) { const line = shorterAbove(parts, index, dated); if (line) out.push(`${part} ${line}`); }
+      const around = [...parts.slice(Math.max(0, at - 3), at + 1), parts[index + 1] ?? ''].map(compact);
+      if (out.length === before && !follows && (!around.some(LISTS_DAYS) || around.some((z) => CLOSED_DAY.test(z)))) out.push(part);
+      return;
+    }
+    const joined = index > 0 && dates[index - 1] && goesOn(index - 1);
     if (joined) out.push(`${parts[index - 1]} ${part}`);
     // 日付のある催しの文と同じ行の、すぐ後ろの、日付の無い休み・時刻・入店制限の文（「12/31はイベント開催!20時閉店」）は、その日の話としても読む。
     // 季節の料金の告知（期間の全体）の後ろの受付の案内などは、店のふだんの案内なのでつながない
@@ -251,6 +377,18 @@ function plainClock(z) {
     .replace(/(?:早朝|朝)の?(?=\d)/g, '朝').replace(/翌(?:日の?|朝の?)?(?:朝の?)?(?=\d)/g, '翌');
   return /(?:夕方?|夜|深夜|夜中|昼|午後|午前)の?\d|\d時?(?:AM|PM)|A\.?M\b|P\.?M\b|正午|零時/i.test(out) ? null : out;
 }
+const ENDS_DAY = /\u0000(?:をもって|をもちまして|を以て|で|にて)[^、]*(?:閉店|閉館|営業を?(?:終了|終え))/;
+const LAST_OPEN = /(?:最終営業日?|営業最終日)[は:]?、?\u0000/;
+const ENDS_SHOP = new RegExp([
+  S`\u0000(?:\([^()]*\))?の?(?:営業)?(?:\d{1,2}(?:時|:\d{2}))?(?:をもって|をもちまして|を以て|を以って|を以ちまして|を持って|を持ちまして)、?(?:[^。]*(?:閉店|閉館|営業を?(?:終了|終え)))`,
+  S`\u0000(?:\([^()]*\))?[をがは](?:もって)?(?:当店の?)?最終(?:の?営業日?|日)[^。]*(?:閉店|閉館|営業を?(?:終了|終え))`,
+  // 「当店の営業は(日付)をもちまして終了」「(日付)をもちまして当店の営業は終了」「閉業」「閉鎖」「移転」
+  S`営業[はをが]?[^。]{0,6}\u0000[^。]{0,8}(?:をもって|をもちまして|を以て|を以って|を以ちまして|を持って|を持ちまして|で|にて|限りで)[^。]*(?:終了|終わり|終え)`,
+  S`\u0000(?:\([^()]*\))?[^はも\d。]{0,8}(?:をもって|をもちまして|を以て|を以って|を以ちまして|を持って|を持ちまして)[^。]*(?:営業[はをが]?、?(?:全て)?(?:終了|終わり|終え)|閉業|閉鎖|クローズ|移転|閉店|休業|休館)`,
+  S`\u0000の営業(?:をもって|をもちまして|で|にて|を最後に)[^。]*(?:終了|終わり|終え)`, S`(?:営業最終日|最終営業日?|閉店日時?|閉業日)[は:、]*\u0000`,
+].join('|'));
+// 時刻の無い「閉店」（「閉店時間」「閉店まで」ではない）。その日だけの話か、店を閉める話か決まらない
+const CLOSES_SHOP = { test: (z) => /(?:閉店|閉館)(?!時間|時刻|まで|迄|後|前|間際|作業|日|が早|\d)|営業を?終了/.test(z) && !/早め|早く|早ま|早仕舞|早じまい|臨時|本日|深夜|通常より|早期|終日|点検/.test(z) }; // 後ろは、その日だけの早い閉店
 // 営業時間を言う日付のある文。{ closed }（休み）か { until }（その日で営業を終える）か { open, close }（分。書いていないほうは null）か
 // { unread }（営業時間の話だが読めない）か null（営業時間の話でない・24 時間営業）。
 // 1 文に時刻や日付がいくつもあるときは、いちばん短くなる組（遅い開店・早い閉店）に loose を付ける（どの日の話かは分けない）。everyDay: 曜日の話もある
@@ -258,6 +396,8 @@ function plainClock(z) {
 export function hoursSentence(rest, { lastDay = false } = {}) {
   const z = unwrap(compact(rest));
   if (!z.includes('\u0000')) return null;
+  // 店を閉める話（「(日付)をもって、閉店させていただく」「(日付)の営業をもちまして閉店」「(日付)24時をもちまして閉店」「(日付)を最終営業日とし」）。その日の時刻も決まらないので、その日から後
+  if (ENDS_SHOP.test(z) && (HAS_CLOCK.test(z) || !(ENDS_DAY.test(z) || LAST_OPEN.test(z)))) return { until: true, from: true };
   // 「(日付)以降…放課後パックはお休み」は店の休みではない（プランの話の節を除いて見る）。「休みなく営業」は休みではない
   if (clausesOf(z).some((clause) => CLOSED_DAY.test(clause.replace(/(?:お?休み|休業)(?:なく|無く|なし|無し)/g, '')) && !PLAN.test(clause))) return { closed: true };
   // その日で営業を終える: 「(日付)まで営業します」「年内の営業は(日付)まで」「(日付)をもって閉店・営業を終了」
@@ -265,7 +405,8 @@ export function hoursSentence(rest, { lastDay = false } = {}) {
   const till = lastDay ? S`\u0000(?:まで|迄)?` : S`\u0000(?:まで|迄)`;
   const does = S`(?:です|と?(?:(?:いた|致)?し|なり)ます|とさせて(?:いただ|頂)きます)?$`;
   if (!clock && (new RegExp(S`${till}(?:の|で)?営業${does}`).test(z) || new RegExp(S`営業(?:日)?は、?${till}${does}`).test(z)
-    || /最終営業日?は、?\u0000|\u0000が(?:年内の?)?最終営業/.test(z) || /\u0000(?:をもって|をもちまして|を以て|で|にて)[^、]*(?:閉店|閉館|営業を?(?:終了|終え))/.test(z))) return { until: true };
+    || LAST_OPEN.test(z) || /\u0000[がは]?(?:当店の|年内の?)?(?:最終営業|営業最終日)/.test(z) || ENDS_DAY.test(z))) return { until: true };
+  if (!clock && CLOSES_SHOP.test(z) && !PLAN.test(z)) return { until: true, from: true };
   if (HALT.test(z)) return { unread: true };
   const talk = HOURS_TALK.test(z);
   if (!talk && !clock) return null;

@@ -619,6 +619,22 @@ def _maneki_raw(item, old, key, issues):
         issues.append(f"{key}: PDF の配布元が不正")
 
 
+# 営業時間の欄（hours）のある記録がこの数以上あり、時刻の無い記録がこの割合を超えたら止める
+MANEKI_HOURS_BLANK = (50, 0.5)
+
+
+def _maneki_hours(shops, issues):
+    """時刻の無い営業時間の欄が半分を超えたら、ページの作りが変わったとみなす（空と、取得が置く「読めない欄」の文。どちらも時刻が無い）。
+
+    知らせるだけでなく止める。店に結び付かない異常なので、修復ではこの元データを前回に戻して ::error:: で知らせる（店舗数の減少と同じ）。
+    通すと、欄の読めていた店がまとめて不明になる。戻せば、前回の欄で切った金額が残る（人が直さなければ 14 日で配るのをやめる）。
+    """
+    hours = [item["hours"] for item in shops.values() if isinstance(item, dict) and isinstance(item.get("hours"), str)]
+    blank = sum(1 for text in hours if not re.search(r"\d\s*[:：時]|正午", text))
+    if len(hours) >= MANEKI_HOURS_BLANK[0] and blank > len(hours) * MANEKI_HOURS_BLANK[1]:
+        issues.append(f"maneki_prices: 営業時間の欄を読めない店が半分を超えています ({blank}/{len(hours)})")
+
+
 JOYSOUND_SCOPE = "standard-rates-v2"
 # 料金を出さない状態（update_joysound_prices.py）。料金表を持たない
 JOYSOUND_NO_PRICE = ("contact", "season", "unparsed", "unverified")
@@ -1181,6 +1197,8 @@ def _validate_doc(name, current, previous, issues, *, allow_empty_old=False, bui
             WARNINGS.append(message)
         else:
             issues.append(message)
+    if name == "maneki_prices":
+        _maneki_hours(fresh, issues)
     if name == "chains":
         before = Counter(item.get("chain") for item in old.values())
         after = Counter(item.get("chain") for item in fresh.values())

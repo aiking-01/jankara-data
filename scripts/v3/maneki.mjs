@@ -48,6 +48,7 @@ import {
 import { limitedByName } from './maneki/pdf-name.mjs';
 import { settleTimes } from './maneki/cell-times.mjs';
 import { narrowHours } from './maneki/open-hours.mjs';
+import { specialDays } from './maneki/special.mjs';
 import { overlappedSlotName, splitOverlap, weekdaySlotName, weekdaySlotRule } from './maneki/partial.mjs';
 import { spacedPlans, withRangeMark, withSurcharge } from './maneki/surcharge.mjs';
 import { beforeCalendar, calendarStray, calendarWord, headerNote, isStoreName, noteText, planNote, planRowNote, sharedNews, unreadToken } from './maneki/unlisted.mjs';
@@ -1727,23 +1728,12 @@ function periodsFromNotices(shop, readDay, { skip = () => false, calendar = null
     if (!text.trim()) continue;
     items.push({ text, reference, plain: reference !== null && !affectsPrice(noticeText(notice.text)) });
   }
-  const special = (shop.news ?? []).filter((notice) => notice?.kind === 'special-hours' && notice.text);
   const { undated, spans, hedgeTexts } = noticeSpans(items, readDay);
   if (undated) return { reason: 'period_undatable', detail: `notice-undated ${norm(undated)}` };
-  const specialSpans = [];
-  for (const notice of special) {
-    const found = noticeSpans([{ text: notice.text, reference: null }], readDay);
-    const clean = noticeText(notice.text);
-    // 特別営業時間の欄に日付が無ければ、いつのことか分からない
-    if (!yearRules(readDay, null).some((yearOf) => spansOf(clean, dateItems(clean), yearOf).length)) {
-      return { reason: 'notice_unclear', detail: `special-hours ${norm(notice.text)}` };
-    }
-    specialSpans.push(...found.spans);
-  }
   const periods = [];
   const notices = [];
   const inCalendar = [];
-  for (const span of [...spans, ...specialSpans]) {
+  for (const span of spans) {
     // カレンダーの範囲に掛かる告知は捨てずに残す（料金・休業の語があれば、その日を rowFromCalendar が "?" にする）
     if (calendar && span.start <= calendar.last && span.end >= calendar.first) {
       if (span.tag === 'pattern') continue; // パターンの表の注記（readPatternTable が知らない文を notice_unclear にする）
@@ -3355,8 +3345,10 @@ export function convertShop(id, record, { today, readDate = readDateOf(record, {
   const day = dayNumber(readDate);
   const blocked = recordRow(id, record, looks);
   if (blocked) return blocked;
-  const shop = (record.news ?? []).some((notice) => NEWS_ADS.has(norm(notice?.text)))
-    ? { ...record, news: record.news.filter((notice) => !NEWS_ADS.has(norm(notice?.text))) } : record;
+  // 特別営業時間・定休日の欄は、ほかの読み手に渡さず、special.mjs が日ごとに読む。読めなければ店ごと不明
+  const isSpecial = (notice) => notice?.kind === 'special-hours' && Boolean(notice.text);
+  const special = specialDays((record.news ?? []).filter(isSpecial), readDate);
+  const shop = Array.isArray(record.news) ? { ...record, news: record.news.filter((notice) => !isSpecial(notice) && !NEWS_ADS.has(norm(notice?.text))) } : record;
   const found = settleTimes(rowOfShop(id, shop, day, looks, cautions), shop); // 公式の文字で日・列ごとに決まる時間の "?" を金額にする
   // 日付の無い表の PDF の名前が「年末年始料金」など: 通常の料金として使わない（適用日も決まらないので、店ごと不明）
   const limited = limitedByName(found, record.pdf);
@@ -3364,7 +3356,8 @@ export function convertShop(id, record, { today, readDate = readDateOf(record, {
   const read = withNews(found, shop);
   const row = seasonal ? boundSeasonal(read, shop, readDate, cautions) : read;
   if (row.undatable) return unknown(id, 'period_undatable', row.undatable);
-  const open = narrowHours(row, shop, storeHoursIn(shop) ?? storeHours); // 公式の別の記録で営業していない時間は "?"
+  if (row.status === 'priced' && special?.unread) return unknown(id, 'notice_unclear', `special-hours ${norm(special.unread)}`);
+  const open = narrowHours(row, special ? { ...shop, special } : shop, storeHoursIn(shop) ?? storeHours); // 公式の別の記録で営業していない時間は "?"
   return open.undatable ? unknown(id, 'notice_unclear', open.undatable) : open;
 }
 

@@ -45,8 +45,10 @@ KEEP = 0.6  # 表の数がこの割合を下回ったら「大量欠落」
 _PAREN = r"(?:\(([月火水木金土日祝・]{1,5})\))?"
 _MONTH_DAY = r"(?:(20[0-9]{2})年)?([0-9]{1,2})月([0-9]{1,2})日|(?:(20[0-9]{2})/)?([0-9]{1,2})/([0-9]{1,2})"
 _NEXT = r"(?=$|[\s・,、~〜\-ー)\]】」(【]|迄|まで|から)"
-_START = re.compile(rf"(?<![0-9/.:])(?:{_MONTH_DAY}){_PAREN}{_NEXT}")
-_ONLY = re.compile(rf"(?<![0-9/.:])([0-9]{{1,2}})日?{_PAREN}{_NEXT}")
+_NOT_NUMBER = r"(?:(?<=[0-9]:[0-9][0-9]:)|(?<![0-9])(?<![0-9][/.:]))"  # 数・時刻の続きでない所
+_FREE = re.compile(rf"{_NOT_NUMBER}[0-9]")
+_START = re.compile(rf"{_NOT_NUMBER}(?:{_MONTH_DAY}){_PAREN}{_NEXT}")
+_ONLY = re.compile(rf"{_NOT_NUMBER}([0-9]{{1,2}})日?{_PAREN}{_NEXT}")
 _RANGE = re.compile(r"\s?(?:[~〜\-ー]|から)\s?")
 _MARK = re.compile(r"\s?[・,、]\s?")
 _SPACE = re.compile(r"\s")
@@ -118,7 +120,7 @@ def date_lists(text) -> dict:
     s = _flat(text)
     lists, rest, until, i = [], [], False, 0
     while i < len(s):
-        found = _date_list_at(s, i) if s[i] in "0123456789" and (i == 0 or s[i - 1] not in "0123456789/.:") else None
+        found = _date_list_at(s, i) if _FREE.match(s, i) else None
         if found:
             items, i, ends, bad = found
             lists.append((items, bad))

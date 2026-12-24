@@ -175,7 +175,7 @@ function agrees(edge, week) {
 
 // 時刻のある注記の文 1 つから端を読む。読んでよい形でなければ null。range: その表の時間帯（無ければ null）。week: 営業時間の欄
 function noteEdges(sentence, range, week) {
-  const z = clocks(sentence).replace(EARLY, '').replace(/^[・※]+/, '');
+  const z = evenClocks(clocks(sentence)).replace(EARLY, '').replace(/^[・※]+/, '');
   if (!CLOCK.test(z) || MINOR.test(z) || AGE_CHECK.test(z) || ENTRY.test(z)) return [];
   const hours = SHOP_HOURS.exec(z);
   if (hours) {
@@ -295,7 +295,7 @@ function saidWhole(z, week) {
 const wideClocks = (text) => evenClocks(clocks(kanjiClocks(text)));
 // 帯の時刻を変えないと決まる文（noteEdges と同じ形）
 const minorClock = (z) => !CLOCK.test(z.replace(EARLY, '')) || MINOR.test(z) || AGE_CHECK.test(z) || ENTRY.test(z);
-const HOURS_TITLE = /営業時間(?:変更)?(?:の(?:お知らせ|ご?案内))?[はが:】]*$/;
+const HOURS_TITLE = /(?:営業時間(?:変更|短縮)*|(?:短縮|時短)営業)(?:の(?:お知らせ|ご?案内))?[はが:】]*$/;
 const TO_CLOSING = /\d{1,2}:\d{2}(?:~|から|の)?閉店時?(?:まで)?|(?:~|から)閉店時?(?:まで)?/g; // 「23時~閉店まで」はプランの終わり
 // 表の外の時刻の行 1 つの、店の開店・閉店の端。店の時刻でなければ []、どちらとも言えなければ null（帯を使わない）。
 // before: 前の行（近い順）。names: 表の時間帯（料金欄の見出しが、その名前かを見る）
@@ -346,6 +346,8 @@ function cellEdges(hours, week) {
 const ANY_DAY = `(?:平日|週末|全日|毎日|${DAY_WORD})`;
 const WEEKLY = new RegExp(`(${ANY_DAY}(?:[~・、/]?${ANY_DAY})*)(?:のみ)?(?:[、・~]*\u0000)*[、・~]*は?、?(~?(?:翌朝?|朝)?\\d{1,2}:\\d{2}(?:~|から|より|まで|迄)?(?:の?営業|に?閉店|に?(?:オープン|OPEN|開店))?)(${ENDING})?(?=$|[・${SIDE}])`, 'gi');
 const WEEKDAY = /[月火水木金土日]曜|土日|金土|平日|週末|全日|毎日|祝前|祝日|[月火水木金土日][・~][月火水木金土日]/;
+// 1 字の曜日と、区切りの無い並び（「水は」「火水:」「月火水木12:00～」）。「本日は」「元日は」「2日は」は曜日ではない
+const DAY_RUN = /(?:^|[^\p{Script=Han}\d]|時間|案内|知らせ)[月火水木金土日祝]+(?=は|も|の|に|のみ|だけ|[^\p{L}]|$|OPEN|CLOSE|オープン|翌|朝|夜|昼)/iu;
 const AFTER_END = /(?<=です|ます|ました|ません|開催|実施中)/;
 function datedEdges(sentence, range, week, inSlot) {
   const edges = [];
@@ -433,7 +435,7 @@ export function bandEdges(shop, unitsFor = plainUnits, stopsDays = () => false) 
       const times = shopTimes(z, week, place, { before: units.slice(0, at).reverse().map(B.norm), after: B.norm(units[at + 1]), names, read: talk.has(unit) });
       if (!times?.length) return times && own;
       // 「12/31~1/3は短縮営業」の下の「CLOSE 24:00」: その日はもう止まっている。休みの日の下の時刻（「1/1は店休日です」の下の「23時閉店」）と、曜日・全日の付いた時刻は店のふだんの時刻
-      if (heading === 'day' && !WEEKDAY.test(z) && !/全日|毎日|平日|週末/.test(z)) return own;
+      if (heading === 'day' && !WEEKDAY.test(z) && !DAY_RUN.test(z)) return own;
       return heading === 'season' || (heading === 'plan' && !SHOP_WORD.test(z)) ? null : [...own, ...times];
     });
     return found.includes(null) ? null : found.flat();
