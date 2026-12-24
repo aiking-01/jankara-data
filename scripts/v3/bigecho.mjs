@@ -566,7 +566,18 @@ function rowsOf(days, customers, fillerNull, fillers = fillerFlags(days)) {
     else prices = pricesArray(row.prices, customers);
     rows.push({ label, days: parsed, prices });
   });
-  return rows;
+  return withEve(rows, fillers.some(Boolean));
+}
+
+// 公式の列に金曜も祝前日も無く、月〜木のどれかがあるプラン（「月～木」「土・日・祝日」など）は、「金・祝前日」の分が表に書かれていない
+// （ほかの表や注記にある）。平日の祝前日を曜日の列で月〜木の金額にしないように、祝前日の行を "?" で足す。
+// 金曜の列があって祝前日だけ書いていない表は、書いてあるとおり曜日の列で読む
+function withEve(rows, partial) {
+  const covered = new Set(rows.flatMap((row) => row.days));
+  if (!partial || covered.has('fri') || covered.has('pre_hol') || !['mon', 'tue', 'wed', 'thu'].some((day) => covered.has(day))) return rows;
+  const eve = { label: '祝前', days: ['pre_hol'], prices: rows[0].prices.map(() => '?') };
+  const at = rows.findIndex((row) => row.days.includes('rest'));
+  return at < 0 ? [...rows, eve] : [...rows.slice(0, at), eve, ...rows.slice(at)];
 }
 
 function drinkParts(plan, customers) {
