@@ -32,6 +32,7 @@ import { commonLooks, convertManeki, EXTRACT_VERSION } from '../web/maneki.js';
 import { parseDays } from '../web/bigecho.js';
 import { implausiblePrice } from '../plausible.mjs';
 import { loadCautions, nationalHolidays } from './common.mjs';
+import { boundSeasonal } from './maneki/season.mjs';
 import {
   addCautionPeriods, addDays, cautionWordsOf, dateAttrs, dayNumber, dedupeTables, fromDayNumber, isDate, jstDate, mergePeriods, parseLastEntry, parseWindow, periodsFromDays,
   pickRows, presentCustomers, rowsFromV2, unknownOrder, validateRow, WEEK, writeLines,
@@ -3214,14 +3215,16 @@ function withNews(row, shop) {
 }
 
 // 1 店を v3 の行にする。readDate は店を読んだ日（"YYYY-MM-DD"。readDateOf）、省略すれば店の checked_at、無ければ today（変換する日）。
-// looks は looksAsRead の結果
-export function convertShop(id, record, { today, readDate = readDateOf(record, { today }), looks, cautions = loadCautions() }) {
+// looks は looksAsRead の結果。seasonal が false なら、季節の時期に差し替わった表を短い期間にする前の行（表の読み取りの試験用）
+export function convertShop(id, record, { today, readDate = readDateOf(record, { today }), looks, cautions = loadCautions(), seasonal = true }) {
   const day = dayNumber(readDate);
   const blocked = recordRow(id, record, looks);
   if (blocked) return blocked;
   const shop = (record.news ?? []).some((notice) => NEWS_ADS.has(norm(notice?.text)))
     ? { ...record, news: record.news.filter((notice) => !NEWS_ADS.has(norm(notice?.text))) } : record;
-  return withNews(rowOfShop(id, shop, day, looks, cautions), shop);
+  const read = withNews(rowOfShop(id, shop, day, looks, cautions), shop);
+  const row = seasonal ? boundSeasonal(read, shop, readDate, cautions) : read;
+  return row.undatable ? unknown(id, 'period_undatable', row.undatable) : row;
 }
 
 function rowOfShop(id, shop, day, looks, cautions) {

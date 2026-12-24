@@ -30,7 +30,7 @@ const GOTEMBA = 'mn-gotemba-store'; // カレンダー（文字の並び）＋�
 const ASAKUSABASHI = 'mn-asakusabashi-higashiguchi-store'; // 古い形の表。PDF の日付は 2026-11-21（日本時間）
 
 const shopOf = (id) => structuredClone(fixture.shops[id]);
-const convert = (id, shop = shopOf(id), { today = TODAY, looks = LOOKS } = {}) => convertShop(id, shop, { today, looks });
+const convert = (id, shop = shopOf(id), { today = TODAY, looks = LOOKS } = {}) => convertShop(id, shop, { today, looks, seasonal: false }); // 表の読み取りを見る。季節の時期の表の期間は v3_maneki_s.test.mjs
 const assertValid = (row) => assert.deepEqual(validateRow(row, { name: 'maneki', idType: 'str' }), []);
 const periodOn = (row, date, part = 'regular') => row.schedule[part].periods
   .find((period) => period.from <= date && (period.to === null || date <= period.to));
@@ -920,6 +920,7 @@ const LOOKS2 = new Set(fixture2.looks);
 const shop2 = (id) => structuredClone(fixture2.shops[id]);
 // 変換と同じく、読んだ日は記録の日（readDateOf）
 const convert2 = (id, shop = shop2(id)) => convertShop(id, shop, {
+  seasonal: false,
   today: fixture2.today, readDate: readDateOf(shop, { updatedAt: fixture2.updated_at, today: fixture2.today }), looks: LOOKS2,
 });
 const D2 = '2026-12-07'; // 月曜

@@ -151,8 +151,10 @@ test('題が「2名様~用」と「1名様用」の 2 ページ: 1 名様のペ�
   assert.equal(row.status, 'priced', row.detail);
   const prices = (at) => row.tables[at].plans.map((plan) => Object.fromEntries(plan.rows.map((item) => [item.days.join(','), item.prices])));
   const [WD, WE, MT, FS] = ['mon,tue,wed,thu,fri,pre_hol', 'sat,sun,hol', 'mon,tue,wed,thu', 'fri,sat,sun,hol,pre_hol'];
-  assert.deepEqual(prices(row.schedule.regular.base), [{ [WE]: [300, 450], [WD]: [200, 350] }, { [FS]: [740, 1110], [MT]: [650, 975] }]);
-  assert.deepEqual(prices(row.schedule.solo.base), [{ [WE]: [350, 525], [WD]: [200, 350] }, { [FS]: [960, 1440], [MT]: [650, 975] }]);
+  // 12/17 に差し替わった日付の無い表なので、確かめた日の前後だけの期間になる（v3_maneki_s.test.mjs）
+  assert.deepEqual([row.schedule.regular.base, row.schedule.solo.base], ['?', '?']);
+  assert.deepEqual(prices(row.schedule.regular.periods[0].table), [{ [WE]: [300, 450], [WD]: [200, 350] }, { [FS]: [740, 1110], [MT]: [650, 975] }]);
+  assert.deepEqual(prices(row.schedule.solo.periods[0].table), [{ [WE]: [350, 525], [WD]: [200, 350] }, { [FS]: [960, 1440], [MT]: [650, 975] }]);
 });
 
 test('2 ページの題が決まらなければ読まない（題が無い・同じ題・3 ページ・題が時刻より下）', () => {
