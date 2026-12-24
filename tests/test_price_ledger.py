@@ -118,6 +118,45 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(item["groups"]["読めていない・未収集"], 4)
         self.assertEqual(item["reasons"], {"implausible": 1, "tax_excluded": 1, "理由なし": 2})
 
+    def test_checked_absence_is_counted_as_official_absence_only_in_the_fixed_form(self):
+        mark = ledger.ABSENCE_MARK
+        rows = [("period_no_table", mark + "2026-12-01〜2027-01-03: 年末年始料金となります"), ("period_undatable", mark + "ただいまの期間は"),
+                ("period_no_table", "no-slot-table; 12/1~1/3は年末年始料金"), ("period_no_table", "x " + mark), ("period_no_table", mark.strip()[:-1]),
+                ("period_no_table", None), ("notice_unclear", mark + "文"), ("unreadable", mark + "文"), ("contact_only", "店ページの告知")]
+        self.files["jankara"] = write(self.dist, "jankara", 12, [
+            {"id": i, "status": "unknown", "reason": reason, **({} if detail is None else {"detail": detail})}
+            for i, (reason, detail) in enumerate(rows, start=1)])
+        self.save()
+        item = self.chains()["ジャンカラ"]
+        self.assertEqual(item["groups"], {"数字あり": 0, "公式に数字なし": 3, "期間の告知で不明": 5, "読めていない・未収集": 1})
+        self.assertEqual(item["reasons"]["period_no_table（数字なしを確認）"], 1)
+        self.assertEqual(item["reasons"]["period_undatable（数字なしを確認）"], 1)
+        # 確認日が古ければ「無い」と言えないので、期間の告知で不明に戻る
+        old = self.chains(TODAY + timedelta(days=15))["ジャンカラ"]
+        self.assertEqual((old["groups"]["公式に数字なし"], old["groups"]["期間の告知で不明"]), (1, 7))
+
+    def test_priced_rows_whose_periods_are_over_are_not_counted_as_numbers(self):
+        def row(ident, base, *periods, **parts):
+            regular = {"base": base, "periods": [{"from": a, "to": b, "table": table} for a, b, table in periods]}
+            return {"id": ident, "status": "priced", "schedule": {"regular": regular, **parts}}
+        rows = [row(1, "?", ("2026-12-01", "2026-12-09", 0)),  # きのうで終わった
+                row(2, "?", ("2026-12-01", "2026-12-10", 0)),  # 今日まで
+                row(3, "?", ("2026-12-01", "2026-12-09", 0), ("2026-12-10", "2026-12-20", "?")),  # 先の日は不明だけ
+                row(4, "?", ("2026-12-01", None, 0)), row(5, 0, ("2026-12-01", "2026-12-20", "?")),  # 終わりが無い・通常の表がある
+                row(6, "?", ("2026-12-20", "2026-12-25", 1)),  # これから
+                {"id": 7, "status": "priced"}]
+        self.files["jankara"] = write(self.dist, "jankara", 13, rows)
+        self.save()
+        item = self.chains()["ジャンカラ"]
+        self.assertEqual(item["groups"], {"数字あり": 5, "公式に数字なし": 0, "期間の告知で不明": 2, "読めていない・未収集": 0})
+        self.assertEqual(item["reasons"], {"priced": 5, ledger.PAST_ONLY: 2})
+        # 日が進めば、期間の終わった店が移る
+        self.assertEqual(self.chains(TODAY + timedelta(days=1))["ジャンカラ"]["reasons"][ledger.PAST_ONLY], 3)
+
+    def test_absence_mark_is_the_same_text_as_the_converter(self):
+        code = (Path(ledger.__file__).parent / "v3" / "bigecho" / "absence.mjs").read_text(encoding="utf-8")
+        self.assertIn(f"export const ABSENCE_MARK = '{ledger.ABSENCE_MARK}';", code)
+
     def test_missing_list_or_body_is_an_error_not_a_smaller_count(self):
         (self.dist / "f" / "bigecho.7.jsonl.xz").unlink()
         with self.assertRaises(OSError):

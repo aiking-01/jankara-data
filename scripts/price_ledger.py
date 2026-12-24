@@ -5,8 +5,12 @@
 
 読むもの: v3 の配信（dist/v3/manifest.json と dist/v3/f/<名前>.<番号>.jsonl.xz）。数えるのは「端末に数字が出る店」:
 
-- 数字あり: status が priced で、確認日が古くない店（店の中の一部のプラン・期間が不明のものを含む）
-- 公式に数字なし: 公式が数字を出していないと記録した店（contact_only・price_hint_only・closed）
+- 数字あり: status が priced で、確認日が古くない店（店の中の一部のプラン・期間が不明のものを含む）。
+  ただし、通常の表が無く（base が "?"）、金額のある期間が全部きのうまでに終わった店は、今日から先の数字が出ないので
+  「期間の告知で不明」に数える（理由は PAST_ONLY。変換は今日の日付で status を変えないので、ここで見る）
+- 公式に数字なし: 公式が数字を出していないと記録した店（contact_only・price_hint_only・closed）。
+  期間の告知の理由（period_no_table・period_undatable）の行も、変換が「店ページに料金表・室料の数字・ほかの場所への案内が無い」と
+  確かめた形（detail が ABSENCE_MARK で始まる。scripts/v3/bigecho/absence.mjs）ならここに数え、理由に「（数字なしを確認）」を付ける
 - 期間の告知で不明: 期間料金の告知があって、その期間の数字を出せていない店（period_no_table・period_undatable・
   notice_unclear）。公式に数字が無い店と、数字はあるのに取れていない店が混ざる
 - 読めていない・未収集: それ以外の全部。unreadable・not_collected・conversion_error・implausible（金額が範囲の外）・
@@ -32,9 +36,13 @@ ROOT = Path(__file__).resolve().parents[1]
 GROUPS = ("数字あり", "公式に数字なし", "期間の告知で不明", "読めていない・未収集")
 NO_NUMBERS = {"contact_only", "price_hint_only", "closed"}
 PERIOD = {"period_no_table", "period_undatable", "notice_unclear"}
+# 公式に数字が無いと変換が確かめた行の detail の始まり（scripts/v3/bigecho/absence.mjs の ABSENCE_MARK と同じ文字。先頭が一致する行だけ数える）
+ABSENCE_MARK = "公式に数字なし（店ページに料金表・室料の数字・ほかの場所への案内が無い）; "
+ABSENCE_REASONS = {"period_no_table", "period_undatable"}
 STALE_DAYS = 14  # schema/v3/SPEC.md 6.1 の stale_days・publish.py の STALE_DAYS と同じ
 JANKARA = "ジャンカラ"
 NO_ROW = "料金の行が無い"
+PAST_ONLY = "priced（金額のある期間が終わった）"
 # 店の一覧（chains）のチェーン名 → 料金の本体の名前
 CHAIN_FILES = {"ビッグエコー": "bigecho", "まねきねこ": "maneki", "カラオケ館": "kan", "コート・ダジュール": "cotedazur",
                "歌広場": "utahiro", "メガビッグ": "megabig", "JOYJOY": "joyjoy", "JOYSOUND": "joysound",
@@ -42,14 +50,30 @@ CHAIN_FILES = {"ビッグエコー": "bigecho", "まねきねこ": "maneki", "�
 _JST = timezone(timedelta(hours=9))
 
 
-def group_of(row: dict, stale: bool = False) -> tuple[str, str]:
+def has_price_from(row: dict, today: date) -> bool:
+    """今日から先に金額の表が当たる日があるか。schedule の無い行は、期間で分けていない店なので「ある」。"""
+    schedule = row.get("schedule")
+    parts = [part for part in schedule.values() if isinstance(part, dict) and "base" in part] if isinstance(schedule, dict) else []
+    if not parts:
+        return True
+    return any(part["base"] != "?" or any(period.get("table") != "?" and (period.get("to") is None or period["to"] >= today.isoformat())
+                                          for period in part.get("periods") or []) for part in parts)
+
+
+def group_of(row: dict, stale: bool = False, today: date | None = None) -> tuple[str, str]:
     """(組, 理由)。"""
     if row.get("status") == "priced":
-        return (GROUPS[3], "stale") if stale else (GROUPS[0], "priced")
+        if stale:
+            return GROUPS[3], "stale"
+        return (GROUPS[0], "priced") if today is None or has_price_from(row, today) else (GROUPS[2], PAST_ONLY)
     reason = row.get("reason")
     reason = reason if isinstance(reason, str) and reason else "理由なし"
     if reason in NO_NUMBERS:
         return GROUPS[1], reason
+    detail = row.get("detail")
+    # 確認日が古い行の「無い」は今も無いとは言えないので、数えない
+    if reason in ABSENCE_REASONS and not stale and isinstance(detail, str) and detail.startswith(ABSENCE_MARK):
+        return GROUPS[1], f"{reason}（数字なしを確認）"
     if reason in PERIOD:
         return GROUPS[2], reason
     return GROUPS[3], reason
@@ -97,7 +121,7 @@ def ledger(dist: Path, today: date) -> dict:
         flags = stale_flags(manifest["files"][name], len(rows), today) if rows else []
         by_id = {}
         for row, stale in zip(rows, flags):
-            by_id[row.get("id")] = group_of(row, stale)  # 同じ ID が 2 行あれば後の行（下で数を出す）
+            by_id[row.get("id")] = group_of(row, stale, today)  # 同じ ID が 2 行あれば後の行（下で数を出す）
         ids = set(by_id) if chain == JANKARA else listed[chain]
         groups, reasons = Counter(), Counter()
         for ident in ids:

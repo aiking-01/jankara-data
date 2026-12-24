@@ -458,6 +458,23 @@ class ValidateV3Tests(unittest.TestCase):
         self.assertNotIn("崩れ", v._v3_collapse_cause(now, before), "POLICY-04: 期間・告知のときに崩れと書かない")
         self.assertIn("主な理由は壊れによる不明", v._v3_collapse_cause(now))
 
+    def test_contact_notices_are_not_reported_as_breakage_and_do_not_hide_breakage(self):
+        # 期間の始まりに、金額のある店がまとめて「料金は店舗に問い合わせ」（contact_only）に変わるのは告知。壊れと書かない
+        def rows(start, **counts):
+            reasons = [reason for reason, count in counts.items() for _ in range(count)]
+            return [{"id": start + i, "status": "unknown", "reason": reason} for i, reason in enumerate(reasons)]
+        before = [{"id": i, "status": "priced"} for i in range(40)]
+        swing = (["v3/bigecho: 金額のある店が大きく減りました"], True)
+        for lost, kind in ((rows(0, contact_only=30), "period"), (rows(0, contact_only=14, unreadable=16), "broken")):
+            now = lost + before[30:]
+            report = v.V3Report()
+            state = v._v3_watch_name(report, "bigecho", now, before, swing[0], swing, None, date(2026, 12, 1))
+            self.assertEqual(state["collapse"]["cause"], kind)
+            self.assertEqual("主な理由は壊れ" in " ".join(report.alerts), kind == "broken", report.alerts)
+            self.assertTrue(report.alerts, "1 回目はどちらも ::error:: で知らせる")
+        # contact_only は壊れの理由に数えない（続く回の「壊れのまま」に入らない）
+        self.assertEqual(v._v3_broken_excess(rows(0, contact_only=5, closed=1, unreadable=2), None), 2)
+
     def test_price_alerts_compare_with_v2_not_only_the_previous_day(self):
         rows = [{"status": "priced"}] * 3 + [{"status": "unknown", "reason": "unreadable"}] * 7
         self.assertEqual(v._v3_price_alerts("x", rows, None), [])

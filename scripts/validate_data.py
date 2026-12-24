@@ -1718,6 +1718,9 @@ V3_EXPECTED_UNKNOWN = frozenset({"period_no_table", "contact_only", "price_hint_
 # それ以外の理由（conversion_error・unreadable・not_collected・implausible・理由なし など）は壊れによる不明。
 # どちらでも新しい本体をそのまま公開する（前回の項目に差し替えない）。分け方は知らせの文だけに使う。
 V3_PERIOD_UNKNOWN = frozenset({"period_undatable", "notice_unclear", "period_no_table"})
+# 崩れの主な理由を数えるときだけ、期間・告知に入れる理由。contact_only は、まねきねこ・カラオケ館・ビッグエコーでは「期間の料金は
+# 店舗に問い合わせ」の告知で付き、期間の始まりに金額のある店がまとめてこれに変わる。壊れと数えると、告知のたびに ::error:: になる
+V3_PERIOD_CAUSE = V3_PERIOD_UNKNOWN | {"contact_only"}
 # 端末が店の金額を古い（stale）とみなす日数（SPEC 6.1 の stale_days の初期値）。前回の項目を残すときの知らせに書く
 V3_STALE_DAYS = 14
 # 規則・祝日の一覧の根拠の期限がこの日数以内なら知らせる
@@ -1942,12 +1945,12 @@ def _v3_unpriced_pool(rows: list, before: list | None = None, baseline: dict | N
 
 def _v3_collapse_by_period(rows: list, before: list | None = None,
                            baseline: dict | None = None) -> tuple[bool, int, int]:
-    """金額なしへの崩れの主な理由が、期間・告知による不明（V3_PERIOD_UNKNOWN）か。知らせの文と、知らせを ::error:: に
+    """金額なしへの崩れの主な理由が、期間・告知による不明（V3_PERIOD_CAUSE）か。知らせの文と、知らせを ::error:: に
     するか ::warning:: に下げるか（_v3_watch_name）に使う（前回の項目を残すかの判断には使わない。SPEC 2.4 の P2）。
     (主な理由が期間・告知か, 期間・告知の理由の店の数, 数えた店の数) を返す。数える店は _v3_unpriced_pool。
     その半分以上が期間・告知の理由なら、主な理由は期間・告知。"""
     pool, _ = _v3_unpriced_pool(rows, before, baseline)
-    period = sum(1 for row in pool if row.get("reason") in V3_PERIOD_UNKNOWN)
+    period = sum(1 for row in pool if row.get("reason") in V3_PERIOD_CAUSE)
     return bool(pool) and period * 2 >= len(pool), period, len(pool)
 
 
@@ -1957,7 +1960,7 @@ def _v3_collapse_cause(rows: list, before: list | None = None, baseline: dict | 
     pool, group = _v3_unpriced_pool(rows, before, baseline)
     shown = "、".join(f"{reason} {count}" for reason, count in
                      Counter(str(row.get("reason")) for row in pool).most_common(4))
-    detail = f"{group}のうち期間・告知の理由（{'・'.join(sorted(V3_PERIOD_UNKNOWN))}）が {period} 店。内訳: {shown}"
+    detail = f"{group}のうち期間・告知の理由（{'・'.join(sorted(V3_PERIOD_CAUSE))}）が {period} 店。内訳: {shown}"
     if by_period:
         return f"主な理由は期間・告知による不明（{detail}）。特別期間の告知で料金を決められない店です"
     return f"主な理由は壊れによる不明（{detail}）。変換か元データの崩れを疑ってください"
