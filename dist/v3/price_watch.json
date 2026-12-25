@@ -3,37 +3,64 @@
  "names": {
   "bigecho": {
    "good": {
-    "day": "2026-12-23",
-    "priced": 64,
+    "broken_ids": [
+     "be-0577",
+     "be-0619",
+     "be-0791",
+     "be-0853",
+     "be-0970",
+     "be-1390",
+     "be-1397",
+     "be-1428",
+     "be-1449"
+    ],
+    "day": "2026-12-25",
+    "priced": 165,
     "unknown": {
-     "period_no_table": 325,
-     "period_undatable": 19,
-     "unreadable": 15
+     "closed": 1,
+     "contact_only": 112,
+     "period_no_table": 127,
+     "period_undatable": 9,
+     "unreadable": 9
     }
    },
    "peak": {
-    "day": "2026-12-21",
-    "priced": 67
+    "day": "2026-12-25",
+    "priced": 165
    }
   },
   "cotedazur": {
    "good": {
-    "day": "2026-12-21",
-    "priced": 61,
+    "broken_ids": [
+     "cd-10102",
+     "cd-10105",
+     "cd-10221",
+     "cd-10301",
+     "cd-10308",
+     "cd-10457",
+     "cd-10504"
+    ],
+    "day": "2026-12-25",
+    "priced": 71,
     "unknown": {
-     "not_collected": 17
+     "not_collected": 7
     }
    },
    "peak": {
-    "day": "2026-12-19",
-    "priced": 66
+    "day": "2026-12-25",
+    "priced": 71
    }
   },
   "jankara": {
    "good": {
-    "day": "2026-12-24",
-    "priced": 214,
-    "unknown": {}
+    "broken_ids": [
+     96
+    ],
+    "day": "2026-12-25",
+    "priced": 213,
+    "unknown": {
+     "unreadable": 1
+    }
    },
    "peak": {
     "day": "2026-12-11",
@@ -42,6 +69,9 @@
   },
   "joyjoy": {
    "good": {
+    "broken_ids": [
+     "jj-Meiekisasashima-Minami"
+    ],
     "day": "2026-12-02",
     "priced": 0,
     "unknown": {
@@ -53,23 +83,29 @@
   },
   "joysound": {
    "good": {
-    "day": "2026-12-02",
+    "broken_ids": [],
+    "day": "2026-12-25",
     "priced": 0,
     "unknown": {
-     "contact_only": 46,
-     "period_no_table": 15
+     "contact_only": 58,
+     "period_no_table": 3
     }
    }
   },
   "kan": {
    "collapse": {
-    "broken": 0,
-    "cause": "broken",
-    "last": "2026-12-24",
-    "runs": 18,
+    "cause": "period",
+    "last": "2026-12-25",
+    "runs": 19,
     "since": "2026-12-11"
    },
    "good": {
+    "broken_ids": [
+     "kan-114",
+     "kan-178",
+     "kan-75",
+     "kan-76"
+    ],
     "day": "2026-12-05",
     "priced": 172,
     "unknown": {
@@ -79,31 +115,245 @@
   },
   "maneki": {
    "good": {
-    "day": "2026-12-24",
-    "priced": 405,
+    "broken_ids": [
+     "mn-ageo-higashiguchi-store",
+     "mn-ageo-nakazuma-store",
+     "mn-ageo-nishiguchi-store",
+     "mn-akabane-minamiguchi-store",
+     "mn-akasaka-store",
+     "mn-aqeru-maebashi-store",
+     "mn-arai-store",
+     "mn-asaka-ekimae-store",
+     "mn-asakusa-store",
+     "mn-ashikaga-asakura-store",
+     "mn-ayabe-store",
+     "mn-ayase-ekimae-store",
+     "mn-chayamachi-store",
+     "mn-chitose-ekimae-store",
+     "mn-chitose-hinode-store",
+     "mn-chitosekarasuyama-store",
+     "mn-ebisu-higashiguchi-store",
+     "mn-ebisu-nishiguchi-store",
+     "mn-fukui-daiganji-store",
+     "mn-fukui-owada-store",
+     "mn-fukuoka-fukutsu-store",
+     "mn-fuse-ekimae-store",
+     "mn-fushimi-momoyama-store",
+     "mn-goko-store",
+     "mn-gosen-store",
+     "mn-gotanda-higashiguchi-store",
+     "mn-hachinohe-nagayokocho-store",
+     "mn-hakodate-goryokaku-store",
+     "mn-hakodate-nakamichi-store",
+     "mn-hakodate-yamanote-store",
+     "mn-higashimatsuyama-shinjukucho-store",
+     "mn-higashiomiya-ekimae-store",
+     "mn-higashitokorozawa-ekimae-store",
+     "mn-hino-ekimae-store",
+     "mn-hitachi-store",
+     "mn-honjo-store",
+     "mn-honkawagoe-ekimae-store",
+     "mn-hyotanyama-ekimae-store",
+     "mn-ibaraki-sonoda-store",
+     "mn-iizuka-store",
+     "mn-inadazutsumi-store",
+     "mn-ishinomaki-motokura-store",
+     "mn-iwase-store",
+     "mn-kaga-store",
+     "mn-kaizuka-store",
+     "mn-kamata-nishiguchi-store",
+     "mn-kameari-kitaguchi-store",
+     "mn-kamo-store",
+     "mn-kanamachi-ekimae-store",
+     "mn-kanonji-store",
+     "mn-kashimada-store",
+     "mn-kashiwa-ekimae-store",
+     "mn-kashiwa-higashiguchi-store",
+     "mn-kashiwa-nishiguchi-store",
+     "mn-kashiwazaki-2nd-store",
+     "mn-kashiwazaki-store",
+     "mn-kawaramachi-honten-store",
+     "mn-kawaramachi-store",
+     "mn-kazo-store",
+     "mn-kichijoji-kitaguchi-store",
+     "mn-kintetsu-yokkaichi-store",
+     "mn-kintetsuyao-ekimae-store",
+     "mn-kiryu-ekimae-store",
+     "mn-kitaageo-papa-store",
+     "mn-kitaasaka-store",
+     "mn-kitasenju-nishiguchi-2nd-store",
+     "mn-kitasenju-nishiguchi-store",
+     "mn-kiyose-minamiguchi-store",
+     "mn-kochi-harimayabashi-store",
+     "mn-kofu-alps-dori-store",
+     "mn-kokura-uomachi-store",
+     "mn-komatsushima-store",
+     "mn-komoro-store",
+     "mn-korien-store",
+     "mn-kumagaya-bypass-store",
+     "mn-kushiro-harutori-store",
+     "mn-kushiro-kiba-store",
+     "mn-kushiro-tottoriodori-store",
+     "mn-kyodo-nodaidori-store",
+     "mn-maebashi-honten-store",
+     "mn-maebashi-kamikoide-store",
+     "mn-matsudo-higashiguchi-2nd-store",
+     "mn-matsudo-higashiguchi-store",
+     "mn-matsudo-nishiguchi-store",
+     "mn-matsumoto-ekimae-store",
+     "mn-meieki-3chome-store",
+     "mn-minamikashiwa-ekimae-store",
+     "mn-minamikoshigaya-ekimae-2nd-store",
+     "mn-minamikoshigaya-ekimae-store",
+     "mn-minamiosawa-store",
+     "mn-miyamaedaira-store",
+     "mn-mizonokuchi-store",
+     "mn-mizuhodai-higashiguchi-store",
+     "mn-mizusawa-store",
+     "mn-nagaoka-ekimae-2nd-store",
+     "mn-nagaoka-ekimae-store",
+     "mn-nagaoka-koshoji-store",
+     "mn-nagaoka-nishi-plaza-store",
+     "mn-nagasaki-ekimae-store",
+     "mn-nakano-kitaguchi-store",
+     "mn-namba-hips-store",
+     "mn-nankaidori-2nd-store",
+     "mn-nankaidori-store",
+     "mn-naoetsu-store",
+     "mn-nara-hokkeji-store",
+     "mn-nara-sanjodori-store",
+     "mn-niigata-daigakumae-store",
+     "mn-niigata-ekimae-2nd-store",
+     "mn-niigata-ekimae-store",
+     "mn-niigata-furumachi-7bancho-store",
+     "mn-niigata-meike-store",
+     "mn-niigata-monomiyama-store",
+     "mn-niigata-nakanoshima-store",
+     "mn-niitsu-store",
+     "mn-nippori-store",
+     "mn-nishikawaguchi-higashiguchi-store",
+     "mn-nishitetsukurume-ekimae-store",
+     "mn-nishitetsuohashi-higashiguchi-store",
+     "mn-nishitetsuohashi-nishiguchi-store",
+     "mn-noborito-store",
+     "mn-numata-nakamachi-store",
+     "mn-numata-zaimokucho-store",
+     "mn-obihiro-ekimae-store",
+     "mn-obihiro-harukomadori-store",
+     "mn-obihiro-shirakaba-store",
+     "mn-oji-ekimae-store",
+     "mn-omama-store",
+     "mn-omihachiman-store",
+     "mn-omiya-higashiguchi-chuo-store",
+     "mn-omiya-higashiguchi-store",
+     "mn-omiya-nangindori-store",
+     "mn-omiya-nishiguchi-store",
+     "mn-omori-higashiguchi-store",
+     "mn-omuta-store",
+     "mn-otorii-store",
+     "mn-oyama-ekimae-store",
+     "mn-saiin-ekimae-store",
+     "mn-saku-store",
+     "mn-sakuranamiki-store",
+     "mn-sanjo-honcho-store",
+     "mn-sanjo-kiyamachi-store",
+     "mn-sapporo-ekimae-store",
+     "mn-sapporo-kita-2jo-store",
+     "mn-sapporo-minami-3jo-store",
+     "mn-sapporo-minami-4jo-store",
+     "mn-sapporo-susukino-minami-5jo-store",
+     "mn-sapporo-susukino-minami-6jo-store",
+     "mn-sapporoeki-minamiguchi-store",
+     "mn-sapporoeki-nishiguchi-store",
+     "mn-sayamashi-ekimae-store",
+     "mn-sendai-ichibancho-vlandome-store",
+     "mn-sendai-minamiyoshinari-store",
+     "mn-sennichimae-store",
+     "mn-shibata-tomitsukacho-store",
+     "mn-shibukawa-store",
+     "mn-shijo-omiya-ekimae-store",
+     "mn-shiki-store",
+     "mn-shimizu-ejiridai-store",
+     "mn-shinakitsu-ekimae-store",
+     "mn-shinishikiri-store",
+     "mn-shinkoshigaya-ekimae-store",
+     "mn-shinomiya-ekimae-store",
+     "mn-shinsaibashi-1st-store",
+     "mn-shinsaibashi-2nd-store",
+     "mn-shizuoka-honten-store",
+     "mn-shizuoka-ryogaecho-store",
+     "mn-shizuoka-yahata-store",
+     "mn-suminoekoen-store",
+     "mn-susukino-dai-3-green-building-store",
+     "mn-tachikawa-kitaguchi-odori-store",
+     "mn-tachikawa-minamiguchi-2nd-store",
+     "mn-tachikawa-minamiguchi-store",
+     "mn-tagajo-store",
+     "mn-takamatsu-higashiyamazaki-store",
+     "mn-tanukikoji-3chome-store",
+     "mn-tanukikoji-4chome-store",
+     "mn-tatebayashi-misonocho-store",
+     "mn-tatikawa-kitaguchi-store",
+     "mn-teradacho-ekimae-store",
+     "mn-togoshiginza-store",
+     "mn-tokiwadaira-store",
+     "mn-tokushima-ekimae-store",
+     "mn-tokushima-konyamachi-store",
+     "mn-tokushima-minamisuehiro-store",
+     "mn-tokushima-ryogokubashi-store",
+     "mn-tokyo-skytree-ekimae-store",
+     "mn-tomakomai-ekimae-store",
+     "mn-tomakomai-kasuga-store",
+     "mn-tomakomai-koyo-store",
+     "mn-tomakomai-numanohata-store",
+     "mn-torideeki-higashiguchi-2nd-store",
+     "mn-torideeki-higashiguchi-store",
+     "mn-tsubamesanjo-store",
+     "mn-tsuruhashi-store",
+     "mn-ueno-chuodori-2nd-store",
+     "mn-ueno-chuodori-store",
+     "mn-ueno-hirokoji-store",
+     "mn-utazu-hamakaido-store",
+     "mn-wakayama-burakuricho-store",
+     "mn-warabieki-higashiguchi-store",
+     "mn-yaenosato-store",
+     "mn-yamatoyagi-ekimae-store",
+     "mn-yotsukaido-store",
+     "mn-zentsuji-store"
+    ],
+    "day": "2026-12-25",
+    "priced": 471,
     "unknown": {
-     "contact_only": 14,
-     "not_collected": 2,
-     "notice_unclear": 70,
+     "contact_only": 16,
+     "not_collected": 3,
+     "notice_unclear": 27,
      "period_no_table": 4,
      "period_undatable": 10,
-     "unreadable": 227
+     "unreadable": 201
     }
    },
    "peak": {
-    "day": "2026-12-24",
-    "priced": 405
+    "day": "2026-12-25",
+    "priced": 471
    }
   },
   "megabig": {
    "collapse": {
     "broken": 3,
     "cause": "broken",
-    "last": "2026-12-24",
-    "runs": 28,
+    "last": "2026-12-25",
+    "runs": 29,
     "since": "2026-12-04"
    },
    "good": {
+    "broken_ids": [
+     "mb-0907",
+     "mb-1101",
+     "mb-1380",
+     "mb-1383",
+     "mb-1406",
+     "mb-1434"
+    ],
     "day": "2026-12-03",
     "priced": 1,
     "unknown": {
@@ -115,13 +365,18 @@
   },
   "utahiro": {
    "good": {
-    "day": "2026-12-19",
+    "broken_ids": [],
+    "day": "2026-12-25",
     "priced": 8,
     "unknown": {
-     "period_no_table": 51,
-     "period_undatable": 2,
-     "unreadable": 7
+     "period_no_table": 58,
+     "period_undatable": 2
     }
+   },
+   "peak": {
+    "broken_ids": [],
+    "day": "2026-12-25",
+    "priced": 8
    }
   }
  }
