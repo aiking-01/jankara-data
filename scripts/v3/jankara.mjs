@@ -350,11 +350,13 @@ const orderCustomers = (labels) => {
 
 // 行: v2 の「平日」「土日祝」などを days にする。全区分が null の行は公式の「－」（提供なし）、
 // 一部だけ null の行は、読めないセルを "?" にする（元データは「－」と読めないを区別していない）
+const UNREAD_DAY_LABEL = '不明: 曜日の表記を読めない: ';
+const unreadDays = (plan) => short(`曜日の表記を読めない: ${plan.days.map((day) => day.day).join('・')}`);
 function planRows(plan, customers) {
   // 時間の欄だけあって金額の行が無いプラン（CONVA-07）は表にできない
   if (!Array.isArray(plan.days) || !plan.days.length) throw new Problem('unreadable', short(`金額の行が無いプラン: ${plan.name}`));
   const rows = rowsFromV2(plan.days, customers, { nullAs: '?' });
-  if (!rows) throw new Problem('unreadable', short(`曜日の表記を読めない: ${plan.days.map((day) => day.day).join('・')}`));
+  if (!rows) throw new Problem('unreadable', unreadDays(plan));
   plan.days.forEach((day, i) => {
     const values = customers.map((customer) => day.prices?.[customer]);
     if (values.every((value) => value === null)) rows[i].prices = customers.map(() => null);
@@ -364,6 +366,9 @@ function planRows(plan, customers) {
 
 // 読めないプラン（全部のセルを "?" にしたもの）。表の注記（applyNote）は、行を足さずに素通りする
 const UNKNOWN_PLANS = new WeakSet();
+
+// 曜日の表記を読めないので不明にしたプラン。表の全部のプランが不明になるときは、店ごと不明にする（buildTable）
+const UNREAD_DAY_PLANS = new WeakSet();
 
 // 読めないプランの行（SPEC 5.8・9.6 のセル "?"）。曜日を推測せず、1 行の rest に全区分 "?"。label に理由を残す（表示用）
 function unknownRows(reason, customers) {
@@ -424,6 +429,7 @@ function variantWindow(v2table, v2plan) {
 
 function buildPlan(v2table, v2plan, customers, { variants = null, part = null } = {}) {
   const band = v2table.band;
+  let unreadDay = false;
   let unknown = v2plan.unread_days ? '曜日の欄が空の行があり読めない' : null; // 全セルを "?" にする理由
   if (v2table[SOLO_UNPROVEN]) unknown ??= '1 名様の欄に無い時間帯（通常の表と同じかを確かめ直していない）';
   const unit = /^(\d+)分$/.exec(compact(v2plan.name));
@@ -477,9 +483,15 @@ function buildPlan(v2table, v2plan, customers, { variants = null, part = null } 
     } else {
       kind = 'free';
     }
+    // 曜日の表記を読めない行が 1 つでもあれば、読めた行も使わず、このプランだけを不明にする（単位料金の表記は今までどおり店ごと不明）
+    if (Array.isArray(v2plan.days) && v2plan.days.length && !rowsFromV2(v2plan.days, customers, { nullAs: '?' })) {
+      unreadDay = true;
+      unknown ??= unreadDays(v2plan);
+    }
   }
   const plan = { kind, name, category: categoryOf(name, kind === 'unit' ? 'unit' : 'free'), group: band, ...extra, rows: unknown ? unknownRows(unknown, customers) : planRows(v2plan, customers) };
   if (unknown) UNKNOWN_PLANS.add(plan);
+  if (unreadDay) UNREAD_DAY_PLANS.add(plan);
   if (kind !== 'unit') plan.window = window;
   const lastEntry = parseLastEntry(v2plan.last_entry, window);
   if (lastEntry === undefined) plan.last_entry = '?';
@@ -571,6 +583,9 @@ export function buildTable(v2tables, { variants = null, part = null } = {}) {
     built.push(...group);
   });
   if (!built.length) throw new Problem('unreadable', 'プランが 1 つも無い');
+  // 曜日の表記を読めないプランがあり、金額を読めたプランが 1 つも無い表は、金額ありにしない
+  const unread = built.find(({ plan }) => UNREAD_DAY_PLANS.has(plan));
+  if (unread && !built.some(({ plan }) => plan.rows.some((row) => row.prices.some((price) => typeof price === 'number')))) throw new Problem('unreadable', short(`金額を読めたプランが無い: ${unread.plan.name}`));
   // 同じ窓・同じ名前のプランが 2 つ以上あれば、どちらが正しいか決められない
   const seen = new Set();
   for (const { plan, window } of built) {
@@ -874,7 +889,7 @@ function collectVariants(shop) {
 
 function pricedRow(shop, readDate, soloRule, seenDate) {
   const proven = soloCopyProven(soloRule, seenDate && seenDate > readDate ? seenDate : readDate);
-  // 曜日の欄が空の行を読まなかったプラン（取得の unread_days）と、窓が曜日で変わるプラン（variantWindow）は、店ごと不明にせず、
+  // 曜日の欄が空の行を読まなかったプラン（取得の unread_days）、曜日の表記を読めないプラン（単位料金は除く）と、窓が曜日で変わるプラン（variantWindow）は、店ごと不明にせず、
   // そのプランの全セルを "?" にする（buildPlan）。残りの行だけで表を作ると、読めなかった曜日にほかの行の金額・通常の金額を
   // 確定で出すので、行は読まずに全部 "?"。入店がそのプランの窓・最終受付に入る見積りでは、エンジンが不明の選択肢を出し、「最安」の印を
   // 付けない（SPEC 9.12 の A43b）。店の要約（一覧の金額）は、不明のプランを除いた確定の金額になる（SPEC 9.11。一覧に「?」を付けるかは
@@ -1048,6 +1063,25 @@ export function convertJankara(source, { today, seen = {}, ...options }) {
   return { rows, skipped, counts };
 }
 
+// 曜日の表記を読めないので不明にしたプラン（buildPlan）の、表記ごとの店の番号。店は priced のままなので counts には出ない
+export function unreadDayShops(rows) {
+  const shops = new Map();
+  for (const row of rows) {
+    for (const table of row.tables ?? []) {
+      if (table === '?') continue;
+      for (const plan of table.plans) {
+        const label = plan.rows[0]?.label ?? '';
+        if (!label.startsWith(UNREAD_DAY_LABEL)) continue;
+        if (!shops.has(label)) shops.set(label, new Set());
+        shops.get(label).add(row.id);
+      }
+    }
+  }
+  return new Map([...shops].map(([label, ids]) => [label, [...ids]]));
+}
+// この数以上の店で読めなければ、公式が表記をまとめて変えたか取得の崩れを疑う（::error::。公開は止めない）
+const UNREAD_DAY_ALERT = 5;
+
 // ---- コマンド ----
 
 function main(argv) {
@@ -1069,6 +1103,14 @@ function main(argv) {
   const details = {};
   for (const row of rows) if (row.status === 'unknown' && row.detail) details[row.detail] = (details[row.detail] ?? 0) + 1;
   for (const [detail, n] of Object.entries(details).sort((a, b) => b[1] - a[1]).slice(0, 10)) console.error(`  ${n} 店 ${detail}`);
+  // 最後に出す（convert_v3.mjs は、変換の標準エラーの終わりの 1500 字だけを公開の記録に写す）
+  const unreadDay = unreadDayShops(rows);
+  if (unreadDay.size) {
+    const ids = [...new Set([...unreadDay.values()].flat())];
+    const level = ids.length >= UNREAD_DAY_ALERT ? 'error' : 'warning';
+    const texts = [...unreadDay].map(([label, shops]) => `${label.slice(UNREAD_DAY_LABEL.length)}（${shops.length} 店）`);
+    console.error(`::${level}::v3/jankara: 曜日の表記を読めないプランを不明にした店が ${ids.length} 店あります: ${ids.slice(0, 20).join(',')}（${texts.slice(0, 5).join('、')}）`);
+  }
   return 0;
 }
 

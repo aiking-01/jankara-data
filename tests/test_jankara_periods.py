@@ -495,6 +495,29 @@ class UnreadDayRowsTest(unittest.TestCase):
         self.assertEqual([plan["name"] for plan in out["regular"][0]["plans"]], ["30分", "夕方フリータイム"])
         self.assertEqual([plan["name"] for plan in out["solo"][0]["plans"]], ["30分"])
 
+    def test_v2_drops_the_plan_with_an_unreadable_day_label(self):
+        # 2026-12-25 のなんば本店: 1 名様の 2 行目が「金日祝前祝通」。アプリの v2 は、読めない表記の日に平日の金額を推定として出す
+        shop = self.shop(solo_label="金日祝前祝通")
+        self.assertNotIn("unread_days", json.dumps(shop))
+        out = jankara_periods.without_unread_plans(shop)
+        self.assertEqual([[plan["name"] for plan in table["plans"]] for table in out["regular"]], [["30分"]])
+        self.assertEqual([[plan["name"] for plan in table["plans"]] for table in out["solo"]], [["30分"]])
+        self.assertEqual(out["alerts"], ["一部のプラン未掲載", "年末年始"])
+        self.assertEqual(len(shop["solo"][0]["plans"]), 2)
+        # アプリが読める表記の店は、渡した記録のまま
+        for label in ("金日祝祝前", "金土日祝祝前", "日祝", "土"):
+            with self.subTest(label=label):
+                same = self.shop(solo_label=label)
+                self.assertIs(jankara_periods.without_unread_plans(same), same)
+        # 曜日の欄の無い表（全日同じ料金）は 1 行だけの「全日」。アプリが読めるので残す。ほかの行と並ぶ「全日」は決められないので外す
+        every = self.shop(solo_label="金日祝祝前")
+        for kind in ("regular", "solo"):
+            for plan in every[kind][0]["plans"]:
+                plan["days"] = [{**plan["days"][0], "day": "全日"}]
+        self.assertIs(jankara_periods.without_unread_plans(every), every)
+        mixed = self.shop(solo_label="全日")
+        self.assertEqual([plan["name"] for plan in jankara_periods.without_unread_plans(mixed)["solo"][0]["plans"]], ["30分"])
+
     def test_position_compare_skips_marked_plans(self):
         # r12 の B-1: 1 行目の曜日の欄が空だと、後ろの行が前に詰まる。位置ごとの比べが平日と休日の金額を比べて店を外さないこと
         def shop_with(days, unread=None, other=1000):

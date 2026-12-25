@@ -698,6 +698,43 @@ test('CJ-04: 1 名様のタブを読めていない（solo_unread）期間は、
   assert.equal(tableFor(unread.schedule.solo, '2026-12-02'), '?');
 });
 
+test('曜日の表記を読めないプランは、そのプランの全セルを "?"（店は priced）。単位料金の表記を読めない店は、今までどおり店ごと不明', () => {
+  // 2026-12-25 のなんば本店: 1 名様の夕方フリータイムの行だけが「金日祝前祝通」（通常の表は「金日祝祝前」）
+  for (const part of ['regular', 'solo']) {
+    const shop = clone(sourceShops.get(106));
+    const before = priced(clone(shop), '2026-12-02');
+    const free = shop[part].flatMap((table) => table.plans).find((plan) => !/^\d+分$/.test(plan.name));
+    free.days.at(-1).day = '金日祝前祝通';
+    const row = priced(shop, '2026-12-02');
+    let changed = 0;
+    row.tables.forEach((table, ti) => table.plans.forEach((plan, pi) => {
+      if (JSON.stringify(plan) === JSON.stringify(before.tables[ti]?.plans[pi])) return;
+      changed += 1;
+      assert.equal(plan.rows.length, 1, part);
+      assert.deepEqual(plan.rows[0].days, ['rest'], part);
+      assert.ok(plan.rows[0].prices.every((cell) => cell === '?'), part);
+      assert.match(plan.rows[0].label, /曜日の表記を読めない/, part);
+    }));
+    assert.equal(changed, 1, part);
+    // 店は priced なので、変換の記録に表記ごとの店を出す（main が知らせる）
+    assert.deepEqual([...J.unreadDayShops([row, before]).values()], [[106]], part);
+    assert.match([...J.unreadDayShops([row]).keys()][0], /金日祝前祝通/, part);
+    // 残りのプランに数字が 1 つも無ければ（全部「－」）、金額ありにしない
+    const blank = clone(shop);
+    for (const plan of blank[part].flatMap((table) => table.plans)) {
+      if (/^\d+分$/.test(plan.name)) for (const day of plan.days) for (const who of Object.keys(day.prices)) day.prices[who] = null;
+      else plan.days.at(-1).day = '金日祝前祝通';
+    }
+    const none = J.convertShop(blank, { today: '2026-12-02' });
+    assert.deepEqual([none.status, none.reason], ['unknown', 'unreadable'], part);
+    const unit = clone(sourceShops.get(106));
+    unit[part].flatMap((table) => table.plans).find((plan) => /^\d+分$/.test(plan.name)).days.at(-1).day = '金日祝前祝通';
+    const bad = J.convertShop(unit, { today: '2026-12-02' });
+    assert.equal(bad.status, 'unknown', part);
+    assert.equal(bad.reason, 'unreadable', part);
+  }
+});
+
 test('曜日の欄が空の行があったプラン（unread_days）は、そのプランの全セルを "?"（店は priced）。残りの行だけで表を作らず、ほかのプランは今のまま', () => {
   // 2026-12-05 のなんば本店・四条大宮駅前店: 1 名様の表の 1 行の曜日の欄が空だった。取得は行を読まずにプランに印を付ける
   const mark = (tables) => { tables[0].plans[0].unread_days = 1; };

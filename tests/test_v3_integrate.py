@@ -1624,6 +1624,7 @@ class PushDataRunTests(unittest.TestCase):
         # M1SILENT-01・IFAIL-04: 検査の知らせ（::error::。金額なしへの崩れ・規則の期限）も partial にする
         # PIPE2-08: 理由を出力 v3_reasons に書く（通知の本文に入れる）
         for stubs, reason in (({"STUB_V3_PUBLISH": "partial"}, "公開の知らせ"), ({"STUB_V3_CONVERT": "partial"}, "変換の失敗"),
+                              ({"STUB_V3_CONVERT_ERROR": "v3/jankara: 曜日の表記を読めない"}, "変換の知らせ"),
                               ({"STUB_V3_REAL": "fail"}, "実データの試験"), ({"STUB_V3_VALIDATE": "alert"}, "検査の知らせ")):
             with self.subTest(stubs=stubs):
                 self.output.unlink(missing_ok=True)

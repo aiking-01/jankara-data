@@ -120,8 +120,8 @@ def with_todays_periods(document: dict, now: int) -> dict:
     """ジャンカラの期間タブの店は、公開する日（日本時間）を含む期間の表を regular / solo に入れ直す。
 
     店は 3 日に 1 回しか取り直さないので、取得した日の表のままだと期間の切り替わりから最大 2 日、前の期間の表を配る。
-    その日の表に、曜日の欄が空の行があったプラン（取得の unread_days）があれば、そのプランを通常・1 名様の両方から外す
-    （jankara_periods.without_unread_plans。期間タブの無い店も同じ。印の無い店の記録は変えない）。
+    その日の表に、曜日の欄が空の行（取得の unread_days）・曜日の表記を読めない行があったプランがあれば、そのプランを通常・1 名様の両方から外す
+    （jankara_periods.without_unread_plans。期間タブの無い店も同じ。そういうプランの無い店の記録は変えない）。
     """
     day = datetime.fromtimestamp(now, JST).date()
     shops = document["shops"]
@@ -139,8 +139,8 @@ def with_todays_periods(document: dict, now: int) -> dict:
     else:
         fixed = [fix(shop) for shop in shops]
     if unread:
-        # 公式の表の側の書き方（曜日の欄が空）。直るまで毎回知らせる。多くの店で出たら、表の型が変わった疑いがある
-        print(f"::warning::jankara: 曜日の欄が空の行があったプランを配っていない店が {len(unread)} 店あります: "
+        # 公式の表の側の書き方（曜日の欄が空・読めない表記）。直るまで毎回知らせる。多くの店で出たら、表の型が変わった疑いがある
+        print(f"::warning::jankara: 曜日の欄が空か、曜日の表記を読めない行があったプランを配っていない店が {len(unread)} 店あります: "
               f"{sorted(unread, key=str)[:20]}（そのプランだけ載らない。README）", flush=True)
     return {**document, "shops": fixed}
 

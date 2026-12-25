@@ -2,6 +2,7 @@
 ある日の表を選ぶ。取得（update_prices.py）と公開（publish.py）の両方が使う。"""
 from __future__ import annotations
 
+import re
 from datetime import date
 
 SOLO_MISSING_ALERT = "1名様料金未掲載の期間"
@@ -9,6 +10,9 @@ OUT_OF_PERIOD_ALERT = "料金の期間外"
 # 曜日の欄が空の行があったプランの印（取得 update_prices.parse_table が、読まなかった行の数を入れる）と、v2 に足す告知の語
 UNREAD_DAYS = "unread_days"
 UNREAD_PLAN_ALERT = "一部のプラン未掲載"
+# アプリの v2（engine.js の labelMatches）が読める曜日の表記。行が 2 つ以上あって
+# ほかの表記の行があると、アプリはその日に「平日」の行の金額を推定として出す
+READABLE_DAY = re.compile(r"平日|(?:祝前|[月火水木金土日祝])+")
 
 
 def tables_for_day(periods: list[dict], unperiod: dict, day: date) -> tuple[list, list, list[str]]:
@@ -48,14 +52,22 @@ def for_publish(shop: dict, day: date) -> dict:
 
 
 def unread_plan_keys(shop: dict) -> set:
-    """曜日の欄が空の行があったプラン（UNREAD_DAYS の印）の (名前, 時間帯) の組。通常・1 名様のどちらの表にあっても数える"""
+    """曜日の欄が空の行があったプラン（UNREAD_DAYS の印）と、曜日の表記を読めない行のあるプラン（2026-12-25 のなんば本店の
+    「金日祝前祝通」）の (名前, 時間帯) の組。通常・1 名様のどちらの表にあっても数える"""
+    def unread(plan: dict) -> bool:
+        days = [str(row.get("day") or "") for row in plan.get("days") or [] if isinstance(row, dict)]
+        if plan.get(UNREAD_DAYS):
+            return True
+        # 「全日」の 1 行だけ（曜日の欄の無い表に取得が付ける）は、アプリも全部の日の金額として読む
+        return days != ["全日"] and any(not READABLE_DAY.fullmatch(day) for day in days)
+
     return {(plan.get("name"), plan.get("hours"))
             for kind in ("regular", "solo") for table in shop.get(kind) or [] if isinstance(table, dict)
-            for plan in table.get("plans") or [] if isinstance(plan, dict) and plan.get(UNREAD_DAYS)}
+            for plan in table.get("plans") or [] if isinstance(plan, dict) and unread(plan)}
 
 
 def without_unread_plans(shop: dict) -> dict:
-    """曜日の欄が空の行があったプランを、通常・1 名様の両方の表から外した v2 の記録。印が無ければ、渡された記録をそのまま返す。
+    """曜日の欄が空の行・曜日の表記を読めない行があったプランを、通常・1 名様の両方の表から外した v2 の記録。そういうプランが無ければ、渡された記録をそのまま返す。
 
     配信 v2 は「このプランの、この曜日だけ不明」を表せない。読めなかった行だけを外すと、アプリはその曜日に残りの行（平日）の
     金額を出す。1 名様の表のプランだけを外すと、1 名様に通常の金額を出す。名前と時間帯が同じプランを両方の表から外せば、

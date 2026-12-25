@@ -50,7 +50,7 @@ v3 の変換は `scripts/v3/<チェーン>.mjs`（か `.py`）に置き、`build
     当てた期間と注記が外れる。この 1 回だけで、その後 `seen.json` が何度進んでも本体は変わらない（試験 ILIFE2-03）。
     当てた期間は、期間が終わっても外さない（変換する日に依らない）。
 - 試験: `tests/v3_others.test.mjs` の「実データ: 全チェーンの変換は、today を 30 日進めても・確認日時…」が、実データの写しで
-  `convert_v3.mjs` を動かして確かめる（変わった店と欄を diagnostic に出す）。ビッグエコーは `tests/v3_bigecho.test.mjs` の IFAIL2-01。
+  `convert_v3.mjs` を動かして確かめる（変わった店と欄を diagnostic に出す）。ビッグエコーは `tests/v3_bigecho.test.mjs` の IFAIL2-01（見本）と `tests/v3_bigecho_real_checked.test.mjs`（実データ）。
 
 元データの癖（lib で今の元データ全体を読んでみて見つけたもの）:
 

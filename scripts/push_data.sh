@@ -163,7 +163,9 @@ build_v3() {
     fi
     rm -rf "$sandbox"
     # 実データの試験（知らせるだけ）。固定データの試験は上の写しで通ったので、ここで落ちるのは主に実データに左右される試験
-    if ! node --test --test-timeout=120000 "${tests[@]}"; then
+    # 全店を何度も変換するので、上限（1 ファイルごと）は関門より長くする（2026-12-25 に 120 秒を超えて、正しいデータで知らせが出た）
+    # 段の全体の上限（V3_TIME_LIMIT）を使い切って公開が止まらないように、この試験だけの上限も付ける
+    if ! timeout -k 10 420 node --test --test-timeout=240000 "${tests[@]}"; then
       echo "::warning::v3: 実データの試験に通りません。データの検査を通った分は公開を続けます（試験か変換を直してください）"
       v3_reason 実データの試験
       alert=1
@@ -173,6 +175,11 @@ build_v3() {
   local convert=0
   log=$(mktemp)
   v3_step "$log" node scripts/v3/convert_v3.mjs || convert=$?
+  # 変換は終わったが知らせがある（ジャンカラの曜日の表記を多くの店で読めない、など）
+  if [ "$convert" = 0 ] && grep -q '^::error::' "$log"; then
+    v3_reason 変換の知らせ
+    alert=1
+  fi
   rm -f "$log"
   case "$convert" in
     0) ;;
