@@ -7,6 +7,7 @@
      "be-0577",
      "be-0619",
      "be-0791",
+     "be-0845",
      "be-0853",
      "be-0970",
      "be-1390",
@@ -14,14 +15,14 @@
      "be-1428",
      "be-1449"
     ],
-    "day": "2026-12-26",
-    "priced": 162,
+    "day": "2026-12-27",
+    "priced": 155,
     "unknown": {
      "closed": 1,
-     "contact_only": 113,
+     "contact_only": 119,
      "period_no_table": 129,
      "period_undatable": 9,
-     "unreadable": 9
+     "unreadable": 10
     }
    },
    "peak": {
@@ -33,21 +34,18 @@
    "good": {
     "broken_ids": [
      "cd-10105",
-     "cd-10301",
-     "cd-10308",
      "cd-10457",
      "cd-10504"
     ],
-    "day": "2026-12-26",
-    "priced": 72,
+    "day": "2026-12-27",
+    "priced": 75,
     "unknown": {
-     "not_collected": 5,
-     "notice_unclear": 1
+     "not_collected": 3
     }
    },
    "peak": {
-    "day": "2026-12-26",
-    "priced": 72
+    "day": "2026-12-27",
+    "priced": 75
    }
   },
   "jankara": {
@@ -64,15 +62,12 @@
   },
   "joyjoy": {
    "good": {
-    "broken_ids": [
-     "jj-Meiekisasashima-Minami"
-    ],
-    "day": "2026-12-02",
+    "broken_ids": [],
+    "day": "2026-12-27",
     "priced": 0,
     "unknown": {
      "closed": 2,
-     "price_hint_only": 104,
-     "unreadable": 1
+     "price_hint_only": 105
     }
    }
   },
@@ -90,8 +85,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-26",
-    "runs": 21,
+    "last": "2026-12-27",
+    "runs": 22,
     "since": "2026-12-11"
    },
    "good": {
@@ -132,6 +127,10 @@
      "mn-fukui-daiganji-store",
      "mn-fukui-owada-store",
      "mn-fukuoka-fukutsu-store",
+     "mn-fukuroi-store",
+     "mn-funabashi-ekimae-2nd-store",
+     "mn-funabashi-ekimae-store",
+     "mn-funabashi-honten-store",
      "mn-fuse-ekimae-store",
      "mn-fushimi-momoyama-store",
      "mn-goko-store",
@@ -141,6 +140,7 @@
      "mn-hakodate-goryokaku-store",
      "mn-hakodate-nakamichi-store",
      "mn-hakodate-yamanote-store",
+     "mn-hashimoto-kitaguchi-2nd-store",
      "mn-higashimatsuyama-shinjukucho-store",
      "mn-higashiomiya-ekimae-store",
      "mn-higashitokorozawa-ekimae-store",
@@ -254,6 +254,7 @@
      "mn-sapporo-kita-2jo-store",
      "mn-sapporo-minami-3jo-store",
      "mn-sapporo-minami-4jo-store",
+     "mn-sapporo-shiroishi-store",
      "mn-sapporo-susukino-minami-5jo-store",
      "mn-sapporo-susukino-minami-6jo-store",
      "mn-sapporoeki-minamiguchi-store",
@@ -266,15 +267,12 @@
      "mn-shibukawa-store",
      "mn-shijo-omiya-ekimae-store",
      "mn-shiki-store",
-     "mn-shimizu-ejiridai-store",
      "mn-shinakitsu-ekimae-store",
      "mn-shinishikiri-store",
      "mn-shinkoshigaya-ekimae-store",
      "mn-shinomiya-ekimae-store",
      "mn-shinsaibashi-1st-store",
      "mn-shinsaibashi-2nd-store",
-     "mn-shizuoka-honten-store",
-     "mn-shizuoka-ryogaecho-store",
      "mn-shizuoka-yahata-store",
      "mn-suminoekoen-store",
      "mn-susukino-dai-3-green-building-store",
@@ -314,15 +312,15 @@
      "mn-yotsukaido-store",
      "mn-zentsuji-store"
     ],
-    "day": "2026-12-26",
-    "priced": 463,
+    "day": "2026-12-27",
+    "priced": 451,
     "unknown": {
-     "contact_only": 21,
-     "not_collected": 1,
-     "notice_unclear": 31,
-     "period_no_table": 5,
-     "period_undatable": 10,
-     "unreadable": 201
+     "contact_only": 16,
+     "not_collected": 2,
+     "notice_unclear": 45,
+     "period_no_table": 7,
+     "period_undatable": 8,
+     "unreadable": 203
     }
    },
    "peak": {
@@ -332,10 +330,9 @@
   },
   "megabig": {
    "collapse": {
-    "broken": 3,
-    "cause": "broken",
-    "last": "2026-12-26",
-    "runs": 31,
+    "cause": "period",
+    "last": "2026-12-27",
+    "runs": 32,
     "since": "2026-12-04"
    },
    "good": {
