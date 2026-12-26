@@ -67,6 +67,18 @@ test('期間の境目をまたいでいないのに、不明・通常の表が�
   assert.equal(why(priced('?', [period('2027-01-04', '2027-01-08', 0)]), priced('?', [period('2027-01-05', '2027-01-08', 0)])), null); // 確認日より前の日
 });
 
+test('確認日で切った期間の端は、期間の境目に数えない。季節の後に同じ表が通常の表に戻る形は挙げない', () => {
+  // ジャンカラの行の形: 取得した日より前は "?"、取得した日から期間の終わりまでがその表
+  const cut = (from, to) => priced('?', [{ from: null, to: L.addDays(from, -1), table: '?', label: '1/20まで の料金（取得した日より前の料金は確かめていない）', reason: 'period_unknown' }, period(from, to, 0)]);
+  assert.equal(why(cut('2027-01-04', '2027-01-20'), cut('2027-01-05', '2027-01-20')), null);
+  assert.ok(why(cut('2027-01-04', '2027-01-20'), unknown('period_no_table')));
+  assert.ok(why(unknown('period_no_table'), cut('2027-01-05', '2027-01-20')));
+  assert.equal(why(cut('2027-01-04', '2027-01-04'), unknown('period_no_table')), null);
+  const season = priced('?', [{ ...period('2026-12-20', '2027-01-06', 1), label: '季節の時期の、日付の無い料金表（確かめた日の前後だけ）' }]);
+  assert.equal(why(season, priced(1)), null);
+  assert.ok(why(season, priced(0))); // 別の表
+});
+
 test('金額・条件・表の中身が変わる、変換に失敗する、理由なく金額が現れる・消える形は挙げる', () => {
   const other = (row) => ({ ...row, tables: [table(310), table(500)] });
   assert.ok(why(priced(0), other(priced(0))));

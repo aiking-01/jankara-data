@@ -1374,7 +1374,7 @@ export function dateSentence(text, refDay) {
   const change = /^(?:現在、?)?\u0000(?:の期間)?は(?:全日)?(土曜|週末|祝日|日祝|日曜|平日)日?(?:料金|扱い)(?:(?:と|に)なります|です|となる為、?.*)?$/.exec(z);
   if (change) return { kind: 'change', dates: dates(), as: CHANGED_KIND[change[1]] };
   if (new RegExp(String.raw`^\u0000[~〜]?(?:の期間)?(?:中)?(?:は|の間(?:は|、)?|、)?${YEAR_END}料金(?:で|と|を|に)(?:な(?:ります|る)|実施|ござい|のご案内|させて|変更).*$`).test(z)) return { kind: 'period', dates: dates() };
-  if (/^現在の料金表は\u0000(?:に|と)なります$/.test(z)) return { kind: 'period', dates: dates() };
+  if (/^現在の料金表は\u0000(?:に|と)なります$/.test(z)) return { kind: 'period', dates: dates(), table: true };
   // 昼と夜の期間を並べた告知（表の日がどちらかに入っていることだけを確かめる）
   if (/^年末年始料金期間のご案内~*昼\u0000夜\u0000上記期間中につきまして年末年始料金となります$/.test(z)) return { kind: 'period', dates: dates() };
   // 「(日付)は17時で夜料金になります」: その日は表の時間帯のとおりではない
@@ -2356,12 +2356,12 @@ function tableDays(shop) {
   }
   return [...seen.values()];
 }
-// 「現在の料金表は12/6～12/17になります」「表示の料金は12/17まで」: ページの表そのものの期間
+// 「・現在の料金表は12/6～12/17になります」「表示の料金は12/6～12/17の料金となります」: ページの表そのものの期間
 function ownPeriods(shop, day) {
   return [shop.notice, ...(shop.price_notes ?? [])].flatMap((text) => sentenceUnits(text ?? '')).flatMap((unit) => {
     const sentence = dateSentence(unit, day);
-    if (sentence?.kind !== 'own' && !/^現在の料金表は/.test(B.norm(unit))) return [];
-    const { days, from, to } = sentence?.dates ?? {};
+    if (sentence?.kind !== 'own' && !sentence?.table) return [];
+    const { days, from, to } = sentence.dates ?? {};
     return days?.size ? [{ from: Math.min(...days), to: Math.max(...days), own: true }] : Number.isFinite(to) ? [{ from: from ?? -Infinity, to, own: true }] : [];
   });
 }

@@ -484,8 +484,8 @@ test('告知の期間が終わっても、期間の中で変わった表は通�
   assert.deepEqual(state(row(DETAIL, '2026-11-29', '2027-01-12')), kept);
   assert.equal(row(DETAIL, '2026-11-03', '2027-01-12').status, 'priced');
   // ページの表そのものの期間を書いた告知（be-1142 の形）
-  const OWN = '現在の料金表は12/6-12/17になります';
-  assert.deepEqual(state(row(OWN, '2026-12-06', '2027-01-06')), kept);
+  const OWN = '・現在の料金表は12/6-12/17になります';
+  for (const text of [OWN, OWN.slice(1), `【${OWN.slice(1)}】`, '表示の料金は12/6～12/17の料金となります']) assert.deepEqual(state(row(text, '2026-12-06', '2027-01-06')), kept, text);
   assert.notDeepEqual(state(row(OWN, '2026-12-20', '2027-01-06')), kept);
   const asks = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'bigecho', 'rest_20261224.json'), 'utf8')).shops['be-1377'];
   const ask = (checked) => V.convertShop('be-1377', { ...asks, content_at: day('2026-12-05'), checked_at: day(checked) }, { today: TODAY, precedence: PREC });

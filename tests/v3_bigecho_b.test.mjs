@@ -143,7 +143,10 @@ test('表が残る店: 期間の始まりより前から変わっていない表
   season.sections[0].note += ' ※特別期間の料金です';
   assert.equal(reasonOf(convert(season)), 'period_no_table');
   // 期間の外で取れば今までどおり通常の表を読む（終わりの翌日も）
-  for (const day of ['2026-12-03', '2027-02-10']) assert.equal(reasonOf(read('be-0680', { checked_at: noonOf(day) })), 'priced', day);
+  for (const day of ['2026-12-03', '2027-02-10']) assert.equal(reasonOf(read('be-0680', { checked_at: noonOf(day), content_at: noonOf('2026-11-03') })), 'priced', day);
+  // 始まりの数日前（11/27。期間は 12/4 から）に出た表は、期間の後は使わない（be-1231 の形。POLICIES 2.6）
+  assert.equal(reasonOf(read('be-0680', { checked_at: noonOf('2026-12-03') })), 'priced');
+  assert.equal(reasonOf(read('be-0680', { checked_at: noonOf('2027-02-10') })), 'period_no_table');
 });
 
 test('閉店: 決まった文と過ぎた日だけ。先の日・曜日の違い・年なし・休業・改装・移転・営業時間の「閉店」は閉店にしない', () => {

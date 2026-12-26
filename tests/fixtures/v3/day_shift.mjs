@@ -21,10 +21,16 @@ function tablesOn(row, part, date) {
 }
 
 // その店の確認日（shopDay）が、前後の行に見える期間（日付つきの表・"?" の日・告知）の境目をまたいだか。期間が 1 つも見えない行どうしは true
-// （まねきねこ以外の、表の無い不明の行には期間が載らない）
+// （まねきねこ以外の、表の無い不明の行には期間が載らない）。変換が確認日で切った所（ジャンカラの「取得した日より前…」の終わり）は境目に数えない。
+// 終わった告知を翌年の期間と読み直すのは、確認日が期間から半年離れた日
+const HALF_YEAR = 365 / 2;
 function crossed(rows, shopDay) {
   const spans = rows.flatMap((row) => [...Object.values(row.schedule ?? {}).flatMap((part) => part.periods), ...(row.notices ?? [])]).filter(({ from, to }) => from || to);
-  const near = (date, shift) => date && Math.abs(L.dayNumber(date) + shift - shopDay) <= 1;
+  const cuts = new Set(spans.filter(({ label, to }) => to && label?.includes('取得した日より前')).map(({ to }) => L.dayNumber(to) + 1));
+  const near = (date, shift) => {
+    const day = date ? L.dayNumber(date) + shift : null;
+    return day !== null && !cuts.has(day) && (Math.abs(day - shopDay) <= 1 || Math.abs(Math.abs(day - shopDay) - HALF_YEAR) <= 3);
+  };
   return !spans.length || spans.some(({ from, to }) => near(from, 0) || near(to, 1));
 }
 // day が、前の行の、その日に始まった（か続いている）期間の中か。期間は、金額の決まらない予定か告知
@@ -35,6 +41,14 @@ function entered(row, day) {
 
 // まねきねこの、季節の間に日付の無い表を使う日（確かめた日の 2 日後まで。POLICIES 4.2）。確認日が進むと、この前後の日だけ "?" と入れ替わる
 const seasonal = (row, part) => row.schedule[part].periods.some((p) => p.label?.startsWith('季節の'));
+
+// 季節の後もしばらく（POLICIES 4.2。14 日）同じ表が出ていた店は、その表が通常の表に戻る。境目は行の期間に出ない
+function seasonOver(before, after, part) {
+  const [a, b] = [before.schedule[part], after.schedule[part]];
+  if (a?.base !== '?' || !b || b.base === '?') return false;
+  const used = a.periods.filter((p) => p.label?.startsWith('季節の') && p.table !== '?').flatMap((p) => [p.table].flat()).map((n) => JSON.stringify(before.tables[n]));
+  return [b.base].flat().every((n) => used.includes(JSON.stringify(after.tables[n])));
+}
 
 // 説明できないときの理由（文字列）。説明できれば null。day は進めた後のいちばん新しい確認日（日の番号）。
 // shopDay は進めた後のその店の確認日（無ければ day）。opened: 不明 → 数字あり になってよいと、呼ぶ側が別に確かめた店（期間が終わって、もともと読めない表が残った unreadable も）
@@ -60,7 +74,7 @@ export function unexplained(before, after, day, { opened = false, shopDay = day 
   const parts = [...new Set([before, after].flatMap((row) => Object.keys(row.schedule)))];
   const empty = (row, part) => !row.schedule[part] || [row.schedule[part].base, ...row.schedule[part].periods.map((p) => p.table)].flat().every((n) => n === '?');
   if (parts.some((part) => [before, after].some((row) => !row.schedule[part]) && ![before, after].every((row) => empty(row, part)))) return '1 名様の表の有無が違う';
-  if (parts.some((part) => (before.schedule[part]?.base === '?') !== (after.schedule[part]?.base === '?')) && !crossed([before, after], shopDay)) return '通常の表が理由なく変わった';
+  if (parts.some((part) => (before.schedule[part]?.base === '?') !== (after.schedule[part]?.base === '?') && !seasonOver(before, after, part)) && !crossed([before, after], shopDay)) return '通常の表が理由なく変わった';
   const known = new Set(before.tables.map((table) => JSON.stringify(table)));
   // 期間を出て通常の表が "?" から決まった店は、その表だけが加わる
   const opens = new Set(parts.filter((part) => before.schedule[part]?.base === '?').flatMap((part) => [after.schedule[part]?.base].flat()));
