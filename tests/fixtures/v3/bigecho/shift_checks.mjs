@@ -34,6 +34,40 @@ export const datedCurrent = (shop, day) => {
     return false;
   }
 };
+// 取った日が年をまたぐと、日付の無い注意（「お盆・特別期間は特別料金」）に付ける "?" の期間の範囲と、期間の終わった告知の書き方（理由・label）が変わる。
+// 金額の見え方が同じなら説明がつく: どちらも不明の店か、どちらも priced で、取り直した日の前日から 1 年の、どの日も同じ表（または同じ "?"）に当たる店
+const PART_DAYS = 365;
+export const sameAcrossYears = (before, after, day) => {
+  if (before.status !== after.status) return false;
+  if (before.status !== 'priced') return true;
+  const seen = (row, part, date) => {
+    const { periods } = row.schedule[part];
+    const choice = periods.find((p) => (p.from === null || p.from <= date) && (p.to === null || date <= p.to))?.table;
+    if (Array.isArray(choice)) return choice.map((n) => row.tables[n]);
+    const { table } = V.tableFor(row.schedule[part], date);
+    return table === null ? null : row.tables[table];
+  };
+  const parts = Object.keys(before.schedule);
+  if (JSON.stringify([parts, before.hours]) !== JSON.stringify([Object.keys(after.schedule), after.hours])) return false;
+  for (const part of parts) {
+    for (let i = -1; i < PART_DAYS; i += 1) {
+      const date = L.fromDayNumber(day + i);
+      if (JSON.stringify(seen(before, part, date)) !== JSON.stringify(seen(after, part, date))) return false;
+    }
+  }
+  return true;
+};
+// 取り直した日 day に日付つきの表の日が全部過ぎた店が、店ごと不明になってよいか。日付つきの表の読み方（datedCurrent）は確かめる相手の変換なので、
+// それだけに頼らず、元の行に、取り直した日の前日から先の金額の日（通常の表の日を含む）が 1 日も残っていないことを見る。
+// 不明だった店に金額が出る向き・変換の失敗（conversion_error）は、説明がつくとしない
+export const endedAsUnknown = (before, after, day) => {
+  if (after.status === 'priced' || !['period_no_table', 'period_undatable', 'unreadable'].includes(after.reason)) return false;
+  if (before.status !== 'priced') return true;
+  return Object.values(before.schedule).every((part) => {
+    for (let i = -1; i < PART_DAYS; i += 1) if (V.tableFor(part, L.fromDayNumber(day + i)).reason === null) return false;
+    return true;
+  });
+};
 // checked_at だけを days 日進めて、行が変わった店のうち、取った日が期間に入った・出たことで説明できないもの
 export function unexplainedShifts(source, days, options) {
   const bad = [];
@@ -53,10 +87,11 @@ export function unexplainedShifts(source, days, options) {
     const crossed = (fetchedInside(shop, day0) !== fetchedInside(shop, day1, day0) || fetchedInside(shop, day0) !== fetchedInside(moved, day1))
       && [before, after].some(baseless);
     // 通常の表の無い店は、取った日の前日より後に日付つきの表の日が無くなったら period_no_table（コート・ダジュールと同じ）
-    // 表が日付つきの表だけの店（be-1197: 表はどれも 11/27〜12/5）は、日付がすべて過ぎると使える表が無くなる（unreadable・no-slot-table）
-    const noTable = (r) => r.reason === 'period_no_table' || (r.reason === 'unreadable' && r.detail === 'no-slot-table');
-    const datedEnded = datedCurrent(shop, day0) !== datedCurrent(moved, day1) && [before, after].some(noTable);
+    // 表が日付つきの表だけの店（be-1197: 表はどれも 11/27〜12/5）は、日付がすべて過ぎると使える表が無くなり、店ごと不明になる
+    // （理由は残りの表しだい: no-slot-table・unreadable-table〔be-1104〕・period_undatable〔be-1177〕）
+    const datedEnded = datedCurrent(shop, day0) !== datedCurrent(moved, day1) && endedAsUnknown(before, after, day1);
     if (datedEnded) continue;
+    if (L.fromDayNumber(day0).slice(0, 4) !== L.fromDayNumber(day1).slice(0, 4) && sameAcrossYears(before, after, day1)) continue;
     if (!crossed) bad.push(`${id} +${days}日: ${before.status}/${before.reason ?? ''} -> ${after.status}/${after.reason ?? ''}`);
   }
   return bad;

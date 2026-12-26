@@ -1035,7 +1035,7 @@ def _ocr(item, old, key, issues):
             ok = (isinstance(page["tabs"], list) and 2 <= len(page["tabs"]) <= 8
                   and all(type(tab) is int and tab >= 0 for tab in page["tabs"]))
         elif ok:
-            ok = isinstance(page["error"], str) and 0 < len(page["error"]) <= 200
+            ok = isinstance(page["error"], str) and 0 < len(page["error"]) <= 600
         if not ok:
             issues.append(f"{key}: OCR の店ページの記録が不正")
 

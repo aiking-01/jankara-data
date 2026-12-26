@@ -12,7 +12,7 @@ import * as Frozen from './fixtures/v3/bigecho/bigecho_v2_frozen.mjs';
 import * as L from '../scripts/v3/lib.mjs';
 import * as V from '../scripts/v3/bigecho.mjs';
 import { plainNotes } from '../scripts/v3/bigecho/columns.mjs';
-import { DATED_PERIOD, changedElsewhere, datedShiftProblems, keepDatedSince, staleShiftProblems, unexplainedShifts } from './fixtures/v3/bigecho/shift_checks.mjs';
+import { DATED_PERIOD, changedElsewhere, datedShiftProblems, endedAsUnknown, keepDatedSince, sameAcrossYears, staleShiftProblems, unexplainedShifts } from './fixtures/v3/bigecho/shift_checks.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const { shops } = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url), 'utf8'));
@@ -707,6 +707,35 @@ test('IFAIL2-01: 料金の告知の段落にある遠い日付（21 日より先
   assert.equal(early.status, 'priced');
   assert.deepEqual(periodsOf(early), [['2026-12-28', '2026-12-28', '?']], '取った日から 21 日より先でも期間にする（特別な日に通常料金を出さない）');
   assert.deepEqual(late, early);
+});
+
+test('年をまたいで取り直した店の比べ（sameAcrossYears）: 注意の時期の範囲だけの違いは同じ、金額・不明の日・状態の違いは違うと言う', () => {
+  const day = L.dayNumber('2027-01-02');
+  const season = (from, to) => ({ from, to, table: '?', reason: 'period_unknown', label: '冬季' });
+  const row = (prices, periods) => ({ status: 'priced', tables: [{ prices }], schedule: { regular: { base: 0, periods } } });
+  const before = row([100], [season('2025-11-20', '2026-01-12'), season('2026-11-20', '2027-01-12')]);
+  const after = row([100], [season('2026-11-20', '2027-01-12'), season('2028-11-20', '2029-01-12')]);
+  assert.equal(sameAcrossYears(before, after, day), true);
+  assert.equal(sameAcrossYears(before, row([200], after.schedule.regular.periods), day), false);
+  assert.equal(sameAcrossYears(before, row([100], [season('2026-11-20', '2027-01-05')]), day), false);
+  assert.equal(sameAcrossYears(before, row([100], []), day), false);
+  assert.equal(sameAcrossYears(before, { status: 'unknown', reason: 'period_no_table' }, day), false);
+  assert.equal(sameAcrossYears({ ...before, hours: { week: 1 } }, { ...after, hours: { week: 2 } }, day), false);
+  const choice = (n) => ({ ...row([100], [{ from: '2027-01-02', to: '2027-01-03', table: [0, n] }]), tables: [{ prices: [100] }, { prices: [1] }, { prices: [2] }] });
+  assert.equal(sameAcrossYears(choice(1), choice(1), day), true);
+  assert.equal(sameAcrossYears(choice(1), choice(2), day), false);
+});
+
+test('日付つきの表の日が過ぎた店の比べ（endedAsUnknown）: 金額の日が残っていない店が不明になるときだけ説明がつく', () => {
+  const day = L.dayNumber('2027-01-02');
+  const row = (base, to) => ({ status: 'priced', tables: [{}, {}], schedule: { regular: { base, periods: [{ from: '2026-12-21', to, table: 1 }] } } });
+  const unknown = (reason) => ({ status: 'unknown', reason });
+  for (const reason of ['period_no_table', 'period_undatable', 'unreadable']) assert.equal(endedAsUnknown(row('?', '2026-12-31'), unknown(reason), day), true, reason);
+  assert.equal(endedAsUnknown(row('?', '2027-01-01'), unknown('unreadable'), day), false, '前日の営業日の表が残っている');
+  assert.equal(endedAsUnknown(row('?', '2027-01-03'), unknown('unreadable'), day), false, '日付つきの表の日が残っている');
+  assert.equal(endedAsUnknown(row(0, '2026-12-31'), unknown('unreadable'), day), false, '通常の表がある');
+  assert.equal(endedAsUnknown(row('?', '2026-12-31'), unknown('conversion_error'), day), false);
+  assert.equal(endedAsUnknown(unknown('unreadable'), row(0, '2026-12-31'), day), false, '不明だった店に金額が出る');
 });
 
 test('IFAIL2-01: 見本の全店で checked_at だけを 1・2・7 日進めても、取った日が期間に入った・出た店のほかは行が同じ', () => {

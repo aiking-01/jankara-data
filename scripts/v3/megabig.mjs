@@ -559,7 +559,20 @@ function noticeBlocks(shop) {
 export function megabigRow(id, shop, { today, others = [], lastSeen = 0 }) {
   const bad = (reason, detail, extra) => unknownRow(id, reason, { detail, ...extra });
   if (!shop || typeof shop !== 'object') return bad('not_collected', 'record');
-  if (shop.missing) return bad('unreadable', `missing: ${shop.missing}`);
+  if (shop.missing) {
+    // 表が無く、「12月1日(火)～1月3日(日)年末料金になります」とだけ書いてあるページ（2026-12 の 4 店。うち 2 店は期間の料金の別のページへの
+    // リンクがある）は、読み取りの失敗ではなく期間の告知。別の表・文字の金額・PDF や画像の料金表へのリンクがある記録と、文を切った記録は、
+    // 読めていないものが残るので unreadable のまま
+    const page = shop.page_text;
+    const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
+    if (shop.missing === 'no-slot-table' && captured && page && page.tables === 0 && page.text?.length === page.text_length
+        && Array.isArray(page.notices) && !page.sections?.length && !page.skipped?.length
+        && !/\d\s*円|[¥￥]\s*\d/.test(page.text) && !(page.links ?? []).some((href) => PRICE_FILE.test(String(href)))) {
+      const { reason, detail } = analyzeNotices(page.notices, { today, captured });
+      if (reason === 'period_no_table' || reason === 'period_undatable') return bad(reason, detail);
+    }
+    return bad('unreadable', `missing: ${shop.missing}`);
+  }
   // 表の外の文（notices）とページのリンク（links。料金の PDF・画像への誘導を見る）は、表を読めた記録に取得が必ず書く
   // （update_megabig.py。notices の無い古い記録は取り直す）。欄が無い・null・型が違う店は、告知が無いと決められないので読まない
   // （C7-07。空の配列だけが「無い」）

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as L from '../scripts/v3/lib.mjs';
-import { convertCotedazur, convertShop, officialLastDay, parseLabel, parseStudentOnly, parseTitle } from '../scripts/v3/cotedazur.mjs';
+import { convertCotedazur, convertShop, drinkBarOf, officialLastDay, parseLabel, parseStudentOnly, parseTitle } from '../scripts/v3/cotedazur.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE = join(ROOT, 'source', 'cotedazur_prices.json');
@@ -711,6 +711,8 @@ test('飲み物: 1 ドリンクオーダーは one_order と drink_bar false、�
   assert.equal(odd.plans[0].order_requirements[0].code, 'unknown');
   assert.equal(odd.plans[0].drink_bar, '?');
   // 学生会員だけドリンクバー無料（区分で違う）は "?"、ソフトクリームだけ有料のドリンクバー無料は true
+  // 全員無料の欄に「学生会員は無料」とだけあると、全員か学生だけか決まらない
+  for (const extra of ['（月〜木・祝前日は、学生会員無料）', '学生会員はドリンクバー無料']) assert.equal(drinkBarOf({ x_drink: [{ drink_type: 'ドリンクバー無料', drink_type_text: extra }] }, 'x'), '?', extra);
   const student = rowOf(shopOf([item('12月4日', { drink: [{ drink_type: '1ドリンクオーダー', drink_type_text: 'ソフトクリーム付ドリンクバー＋590円\n学生会員はドリンクバー無料', drink_type_tax: '' }] })])).tables[0];
   assert.equal(student.plans[0].drink_bar, '?');
   assert.equal(student.plans[0].order_requirements[0].code, 'one_order');

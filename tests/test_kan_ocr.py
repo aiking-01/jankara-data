@@ -570,7 +570,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(sorted(checks), sorted(f"kan-{n}" for n in range(1, 11)))
         for check in checks.values():
             self.assertEqual(set(check["page"]), {"checked_at", "error"})
-            self.assertTrue(0 < len(check["page"]["error"]) <= 200)
+            self.assertTrue(0 < len(check["page"]["error"]) <= plan.PAGE_ERROR_LIMIT)
         self.assertEqual(checks["kan-10"]["page"]["error"], plan.SHAPE_STOPPED)
         self.assertEqual(asked, 10)  # 画像は取る（ページが読めなかった店の画像は今までどおり）
         # 404・410 も形の失敗に数える
@@ -716,7 +716,7 @@ class PlanTests(unittest.TestCase):
 
     def test_the_error_text_is_cut_by_check_page_itself(self):
         pages = {}
-        with mock.patch.object(plan, "read_kan_page", side_effect=plan.PageShape("あ" * 500)):
+        with mock.patch.object(plan, "read_kan_page", side_effect=plan.PageShape("あ" * 1500)):
             self.assertFalse(plan.check_page(FakeFetcher(shop_page(9)), "kan-9", pages))
         self.assertEqual(len(pages["kan-9"]["error"]), plan.PAGE_ERROR_LIMIT)
         self.assertTrue(merge.valid_page(pages["kan-9"]))  # merge が捨てない
@@ -835,13 +835,13 @@ class PlanTests(unittest.TestCase):
         self.assertIn("2 kan shops with an image other than 0 in tab 1", line)
         self.assertIn("0 kan shops not reached", line)
 
-    def test_the_error_text_of_a_page_is_cut_at_200_characters(self):
+    def test_the_error_text_of_a_page_is_cut_at_the_limit(self):
         for text in (page_html(9, panes=[pane(1, "9" * 250, 1)] + [pane(n, 9, n) for n in (2, 3)]),
-                     page_html(9, panes=[pane(1, 9, 1).replace('<div class="mt-3">', "<p>" + "あ" * 500 + '</p><div class="mt-3">')] + [pane(n, 9, n) for n in (2, 3)])):
+                     page_html(9, panes=[pane(1, 9, 1).replace('<div class="mt-3">', "<p>" + "あ" * 1500 + '</p><div class="mt-3">')] + [pane(n, 9, n) for n in (2, 3)])):
             pages = {}
             self.assertFalse(plan.check_page(FakeFetcher(response(text.encode("utf-8"))), "kan-9", pages))
             error = pages["kan-9"]["error"]
-            self.assertTrue(0 < len(error) <= 200, len(error))
+            self.assertTrue(0 < len(error) <= plan.PAGE_ERROR_LIMIT, len(error))
             self.assertTrue(merge.valid_page(pages["kan-9"]))  # merge が捨てない（前回の成功が残らない）
 
 
@@ -1055,7 +1055,7 @@ class PageReadTests(unittest.TestCase):
             self.assertIn("文字があります", str(caught.exception))
         with self.assertRaises(plan.PageShape) as caught:
             self.read(page_html(9, panes=[self.GOOD[0].replace('<div class="mt-3">', '<div class="mt-3">あ' + "い" * 100), self.GOOD[1], self.GOOD[2]]))
-        # 文は記録の上限（200 字）に収まる長さまで残し、タブが見せている画像の番号を付ける
+        # 文は記録の上限（PAGE_ERROR_LIMIT）に収まる長さまで残し、タブが見せている画像の番号を付ける
         self.assertLessEqual(len(str(caught.exception)), plan.PAGE_ERROR_LIMIT)
         self.assertIn("い" * 100, str(caught.exception))
         self.assertTrue(str(caught.exception).endswith(" / 画像 1"), str(caught.exception))
@@ -1435,13 +1435,14 @@ class ValidateTests(unittest.TestCase):
 
         base = {"chain": "カラオケ館", "reads": ["<table><tr><td>x</td></tr></table>"] * 2,
                 "url": "https://karaokekan.net/shop2price/image/1/0"}
-        for page in ({"checked_at": NOW, "tabs": [0, 3, 6]}, {"checked_at": NOW, "tabs": [2, 5, 8]}, {"checked_at": NOW, "tabs": [1, 4]}, {"checked_at": NOW, "tabs": list(range(8))}, {"checked_at": NOW, "error": "タブがありません"}):
+        for page in ({"checked_at": NOW, "tabs": [0, 3, 6]}, {"checked_at": NOW, "tabs": [2, 5, 8]}, {"checked_at": NOW, "tabs": [1, 4]}, {"checked_at": NOW, "tabs": list(range(8))}, {"checked_at": NOW, "error": "タブがありません"},
+                     {"checked_at": NOW, "error": "x" * plan.PAGE_ERROR_LIMIT}):
             issues = []
             v._ocr({**base, "page": page}, None, "kan-1", issues)
             self.assertEqual(issues, [], page)
         for page in ("x", [], {}, {"checked_at": NOW}, {"checked_at": "now", "tabs": [0, 3, 6]}, {"checked_at": True, "tabs": [0, 3, 6]},
                      {"checked_at": NOW, "tabs": [0]}, {"checked_at": NOW, "tabs": list(range(9))}, {"checked_at": NOW, "tabs": [0, 3, "6"]}, {"checked_at": NOW, "error": ""},
-                     {"checked_at": NOW, "error": "x" * 201},
+                     {"checked_at": NOW, "error": "x" * (plan.PAGE_ERROR_LIMIT + 1)},
                      {"checked_at": NOW, "tabs": [0, 3, 6], "error": "x"}):
             issues = []
             v._ocr({**base, "page": page}, None, "kan-1", issues)

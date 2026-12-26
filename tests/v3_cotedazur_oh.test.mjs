@@ -177,7 +177,11 @@ test('実データの全店: 朝 7:00 より前に昼の金額が無い。7:00�
     if (before.status !== 'priced') continue;
     const after = guardHours(before, shop.price_plan);
     assert.deepEqual(validateRow(after, { name: 'cotedazur', idType: 'str' }), [], id);
-    const { morningFrom, nightTo } = hourEvidence(shop.price_plan);
+    const { morningFrom, nightTo, unread } = hourEvidence(shop.price_plan);
+    if (unread !== null) { // 公式に新しい書き方の文が載った店は、店ごと不明（金額を出さない）
+      assert.deepEqual([after.status, after.reason, after.tables], ['unknown', 'notice_unclear', undefined], id);
+      continue;
+    }
     assert.ok(morningFrom >= 420, id);
     for (const part of Object.keys(before.schedule)) {
       for (let i = 0; i < 45; i += 1) {
@@ -323,5 +327,9 @@ test('学生の区分と「○時まで」だけの行・ドリンクバーの�
   const unread = (key, value) => hourEvidence([{ [key]: value }]).unread;
   assert.equal(unread('drink_type_text', '平日夜は、ソフトクリーム付ドリンクバー＋590円\n学生会員はソフトクリーム付きドリンクバー無料'), null);
   for (const line of ['土日祝は、ドリンクバー＋590円', '平日は、ソフトクリーム付ドリンクバー＋590円', '平日昼は、ドリンクバー＋500円/ソフトクリーム食べ放題＋100円', '金・土・祝前日は、ドリンクバー＋590円／ソフトクリーム食べ放題＋100円', '夜は、ドリンクバー無料']) assert.equal(unread('drink_type_text', line), null, line);
+  // 2026-12-26 の cd-10102。飲み物の欄の外・時刻のある文・一般の客の話は読まない
+  assert.equal(unread('drink_type_text', 'ソフトクリーム付ドリンクバー +590円\n（月〜木・祝前日は、学生会員無料）'), null);
+  assert.notEqual(unread('all_annotation_note', '（月〜木・祝前日は、学生会員無料）'), null);
+  for (const line of ['（月〜木は、学生会員無料、18時まで）', '（月〜木は、無料）', '（月〜木は、学生会員休み）']) assert.notEqual(unread('drink_type_text', line), null, line);
   for (const line of ['土日祝は、ドリンクバー＋590円、18時まで', '平日は、休み', '土日祝は、600円', '12/31は、ドリンクバー＋590円/18時まで', '平日夜はお休み', '平日夜は、ソフトクリーム付ドリンクバー＋590円、18時まで', '日曜夜は休み']) assert.equal(unread('drink_type_text', line) !== null, true, line);
 });

@@ -32,7 +32,7 @@ verified_at に移す（画像が読んだものと同じなら verified_at を�
   visually-hidden・collapse が無い／タブ 1 に文字が無い（文字で期間の告知を出した店を配らないため）。タブが 3 つでない店は読めたことにして
   tabs の長さで残し、変換の側で配らない
 - ページが取れない・形が想定と違う・画像の URL の店番号が違うなど、読めなかった店は、page に error を書く
-  （tabs が無い記録＝読めなかった。前回の成功の記録を新しい成功として延ばさない）。ページがない（404・410）も同じ。理由の文は 200 字で切る
+  （tabs が無い記録＝読めなかった。前回の成功の記録を新しい成功として延ばさない）。ページがない（404・410）も同じ。理由の文は PAGE_ERROR_LIMIT 字で切る
 - ページの取得の通信の失敗（タイムアウトなど）は書かない。前回の記録が残り、14 日で配られなくなる
 - 「サイトの作りが変わった」の印は、保存してある page が成功の記録（tabs がある）の店が、今回は形の失敗（読めない・404・410）になったときだけ数える
   （保存してある記録が無い店・error の店の失敗は、数えもせず、数えを 0 に戻しもしない。持続して読めない店が並ぶだけで止まらないため）。
@@ -128,7 +128,7 @@ PAGE_OUTSIDE_MEDIA = re.compile(r"<(?:img|picture|source|iframe|object|embed|vid
 PAGE_OPEN_TAG = re.compile(r"<[A-Za-z]" + TAG_BODY + ">")
 PAGE_TAB_MIN, PAGE_TAB_MAX = 2, 8  # タブの数。3 つでない店は、読めたことにして変換の側で配らない
 PAGE_STALE_DAYS = 14  # 店ページの記録で配る日数（scripts/web/ocr.js の STALE_DAYS と同じ）
-PAGE_ERROR_LIMIT = 200  # error の文の長さ（merge.py の valid_page の上限）
+PAGE_ERROR_LIMIT = 600  # error の文の長さ（merge.py の valid_page の上限）
 FIRST_TAB_LABEL = "30分料金"
 THREE_TAB_LABELS = ("30分料金", "フリータイム料金", "店舗限定")  # タブがちょうど 3 つのときの見出し（順）
 SECTION_CLASS = "shop-card-tab-container"  # 料金表の区画。「料金表」の見出しとタブの入れ物を含む

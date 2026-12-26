@@ -56,7 +56,7 @@ def valid_page(page) -> bool:
         tabs = page["tabs"]
         return (isinstance(tabs, list) and 2 <= len(tabs) <= 8
                 and all(isinstance(tab, int) and not isinstance(tab, bool) and tab >= 0 for tab in tabs))
-    return isinstance(page["error"], str) and 0 < len(page["error"]) <= 200
+    return isinstance(page["error"], str) and 0 < len(page["error"]) <= 600
 
 
 def copyable(record) -> bool:

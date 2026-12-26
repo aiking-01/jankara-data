@@ -88,6 +88,29 @@ test('30 分の表の無い記録は unreadable のまま。ページの文を�
   }
 });
 
+test('30 分の表の無いページに期間の告知だけがある店は、期間の告知で不明（2026-12-26 の実文）。告知が無い・別の表がある・切った文は unreadable', () => {
+  const at = Date.parse('2026-12-25T09:00:00+09:00') / 1000;
+  const row = (lines, extra = {}, checked = at) => {
+    const text = ['料金案内', '20種類以上のアルコールとソフトドリンクの飲み放題付き', ...lines].join('\n');
+    const page_text = { text, text_length: text.length, notices: ['料金案内', '20種類以上のアルコールとソフトドリンクの飲み放題付き', lines.join(' ')], links: [], images: [], sections: [], skipped: [], tables: 0, ...extra };
+    return MB.megabigRow('mb-0907', { ...copy(sample.shops['mb-0907']), checked_at: checked, page_text }, { today: TODAY });
+  };
+  const real = [
+    ['アルコール・ソフトドリンク', '飲み放題込み料金', '12月4日(金)以降は年末年始料金を導入させていただいております。', '＜年末年始特別料金はこちら＞'],
+    ['※12月1日(火)～1月3日(日)年末料金になります。', '詳細は店舗までお問い合わせ下さい。', '※全日10時OPENになります。'],
+    ['2026年12月1日(火)～年末年始特別料金となっております。', '料金は店舗にお問い合わせください。'],
+  ];
+  for (const lines of real) {
+    const got = row(lines);
+    assert.deepEqual([got.status, got.reason, got.tables], ['unknown', 'period_no_table', undefined], lines[0]);
+    for (const extra of [{ tables: 1 }, { text_length: 9999 }, { notices: null }, { links: ['https://megakara.jp/wp-content/uploads/price.pdf'] }]) assert.equal(row(lines, extra).reason, 'unreadable', JSON.stringify(extra));
+  }
+  assert.equal(row(['料金は店舗にお問い合わせください。']).reason, 'unreadable');
+  assert.equal(row([...real[1], '30分 一般 平日 480円']).reason, 'unreadable', '文字の金額を読めていない');
+  // 期間が終わった後に取ったページなら、期間の告知のせいとは言えない
+  assert.equal(row(real[1], {}, at + 20 * 86400).reason, 'unreadable');
+});
+
 test('期間の告知の店は、金額も「数字なし」の印も出さない', () => {
   const rows = byId(MB.megabigRows(sample.shops, { today: TODAY }));
   for (const id of ['mb-0937', 'mb-1379', 'mb-1386', 'mb-1389', 'mb-1405']) {

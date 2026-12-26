@@ -298,7 +298,7 @@ export function drinkBarOf(plan, key) {
   const extra = norm(drink?.drink_type_text).replace(/\s+/g, '');
   if (!drink || (!type && !extra)) return '?';
   if (/1ドリンク|1オーダー|ワンオーダー|ワンドリンク/.test(type)) return /学生.*無料/.test(extra) ? '?' : false;
-  if (/ドリンクバー無料/.test(type)) return /ドリンクバー\+\d/.test(extra) ? '?' : true;
+  if (/ドリンクバー無料/.test(type)) return /ドリンクバー\+\d|学生.*無料/.test(extra) ? '?' : true;
   return '?';
 }
 

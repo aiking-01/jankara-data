@@ -73,6 +73,8 @@ const READ_NOTES = [
 // ソフトクリーム食べ放題+100円」）。部屋の料金・営業時間は変わらない
 const DRINK_DAYS = String.raw`(?:(?:平日|週末|祝前日?|祝日?|[月火水木金土日](?:曜日?)?)[・~、]?)+`;
 const DRINK_ITEM = String.raw`(?:(?:ソフトクリーム付き?)?ドリンクバー|ソフトクリーム食べ放題)(?:\+\d+円|無料)`;
+// 括弧つきの「（月～木・祝前日は、学生会員無料）」（2026-12-26 の cd-10102。すぐ上の行のドリンクバー +590円 の話）も、飲み物の欄でだけ読む
+const STUDENT_DRINK_LINE = new RegExp(String.raw`^\(${DRINK_DAYS}は、?学生会員は?(?:(?:ソフトクリーム付き?)?ドリンクバー)?無料\)$`);
 const DRINK_LINE = new RegExp(String.raw`^(?:${DRINK_DAYS}(?:昼|夜)?|昼|夜)は、?${DRINK_ITEM}(?:/${DRINK_ITEM})*$`);
 // 自分の読み方が別にある欄（読めなければ cotedazur.mjs が不明にする）
 const OTHER_KEY = /^(?:label_name|start_date_time|end_date_time|switching_\w+)$/;
@@ -115,7 +117,7 @@ function readLine(key, raw) {
         break;
       }
     }
-  } else if (READ_NOTES.some((re) => re.test(line)) || (key === 'drink_type_text' && DRINK_LINE.test(line))) {
+  } else if (READ_NOTES.some((re) => re.test(line)) || (key === 'drink_type_text' && (DRINK_LINE.test(line) || STUDENT_DRINK_LINE.test(line)))) {
     line = '';
   }
   return { ok: ok && !saysHours(key, line), mornings };
