@@ -14,12 +14,12 @@
      "be-1428",
      "be-1449"
     ],
-    "day": "2026-12-25",
-    "priced": 165,
+    "day": "2026-12-26",
+    "priced": 162,
     "unknown": {
      "closed": 1,
-     "contact_only": 112,
-     "period_no_table": 127,
+     "contact_only": 113,
+     "period_no_table": 129,
      "period_undatable": 9,
      "unreadable": 9
     }
@@ -32,38 +32,33 @@
   "cotedazur": {
    "good": {
     "broken_ids": [
-     "cd-10102",
      "cd-10105",
-     "cd-10221",
      "cd-10301",
      "cd-10308",
      "cd-10457",
      "cd-10504"
     ],
-    "day": "2026-12-25",
-    "priced": 71,
+    "day": "2026-12-26",
+    "priced": 72,
     "unknown": {
-     "not_collected": 7
+     "not_collected": 5,
+     "notice_unclear": 1
     }
    },
    "peak": {
-    "day": "2026-12-25",
-    "priced": 71
+    "day": "2026-12-26",
+    "priced": 72
    }
   },
   "jankara": {
    "good": {
-    "broken_ids": [
-     96
-    ],
-    "day": "2026-12-25",
-    "priced": 213,
-    "unknown": {
-     "unreadable": 1
-    }
+    "broken_ids": [],
+    "day": "2026-12-26",
+    "priced": 214,
+    "unknown": {}
    },
    "peak": {
-    "day": "2026-12-11",
+    "day": "2026-12-26",
     "priced": 214
    }
   },
@@ -95,8 +90,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-25",
-    "runs": 19,
+    "last": "2026-12-26",
+    "runs": 20,
     "since": "2026-12-11"
    },
    "good": {
@@ -155,6 +150,7 @@
      "mn-honkawagoe-ekimae-store",
      "mn-hyotanyama-ekimae-store",
      "mn-ibaraki-sonoda-store",
+     "mn-ichikawa-kitaguchi-store",
      "mn-iizuka-store",
      "mn-inadazutsumi-store",
      "mn-ishinomaki-motokura-store",
@@ -175,7 +171,6 @@
      "mn-kawaramachi-honten-store",
      "mn-kawaramachi-store",
      "mn-kazo-store",
-     "mn-kichijoji-kitaguchi-store",
      "mn-kintetsu-yokkaichi-store",
      "mn-kintetsuyao-ekimae-store",
      "mn-kiryu-ekimae-store",
@@ -186,7 +181,6 @@
      "mn-kiyose-minamiguchi-store",
      "mn-kochi-harimayabashi-store",
      "mn-kofu-alps-dori-store",
-     "mn-kokura-uomachi-store",
      "mn-komatsushima-store",
      "mn-komoro-store",
      "mn-korien-store",
@@ -201,7 +195,6 @@
      "mn-matsudo-higashiguchi-store",
      "mn-matsudo-nishiguchi-store",
      "mn-matsumoto-ekimae-store",
-     "mn-meieki-3chome-store",
      "mn-minamikashiwa-ekimae-store",
      "mn-minamikoshigaya-ekimae-2nd-store",
      "mn-minamikoshigaya-ekimae-store",
@@ -321,13 +314,13 @@
      "mn-yotsukaido-store",
      "mn-zentsuji-store"
     ],
-    "day": "2026-12-25",
-    "priced": 471,
+    "day": "2026-12-26",
+    "priced": 463,
     "unknown": {
-     "contact_only": 16,
-     "not_collected": 3,
-     "notice_unclear": 27,
-     "period_no_table": 4,
+     "contact_only": 21,
+     "not_collected": 1,
+     "notice_unclear": 31,
+     "period_no_table": 5,
      "period_undatable": 10,
      "unreadable": 201
     }
@@ -341,8 +334,8 @@
    "collapse": {
     "broken": 3,
     "cause": "broken",
-    "last": "2026-12-25",
-    "runs": 29,
+    "last": "2026-12-26",
+    "runs": 30,
     "since": "2026-12-04"
    },
    "good": {
