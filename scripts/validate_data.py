@@ -62,7 +62,7 @@ PREFIX = {
 }
 # verified_at はカラオケ館の画像を確かめた日時（料金の中身ではない）
 # content_at: ビッグエコーの「料金の内容が最後に変わった日」。内容が変われば、ほかの欄も変わるので、これだけの違いは変更に数えない
-CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since", "noted_since"}  # page.checked_at（店ページを確かめた時刻）も含む
+CLOCK = {"updated_at", "checked_at", "changed_at", "verified_at", "content_at", "dated_since", "noted_since", "table_since"}  # page.checked_at（店ページを確かめた時刻）も含む
 JAPANESE_REGION = re.compile(r"^(?:北海道|東京都|大阪府|京都府|.{2,3}県)")
 NO_HTML = re.compile(r"<(?:html|body|title|script|div|h[1-6]|!doctype)\b|(?:502 Bad Gateway|Access Denied|404 Not Found)", re.I)
 PRICE_TEXT = re.compile(r"^(?:[¥￥]?\s*)?(\d{1,3}(?:,\d{3})*|\d+)(?:\s*円)?$")

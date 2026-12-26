@@ -1186,17 +1186,20 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
       const newest = L.dayNumber(L.jstDate(Math.max(...Object.values(shops).map((shop) => shop.checked_at))));
       const manekiShops = [ROOT, work].map((root) => JSON.parse(readFileSync(join(root, 'source', 'maneki_prices.json'), 'utf8')).shops);
       const [looksBefore, looksAfter] = manekiShops.map((shopsNow) => looksAsRead(shopsNow, { today }));
+      const shopDay = (id) => { const at = (shops[id] ?? manekiShops[1][id])?.checked_at; return at ? L.dayNumber(L.jstDate(at)) : newest; };
       // 不明 → 数字あり になってよい店: ビッグエコーの期間が終わった店（同じ 1 日を v3_bigecho_real_checked.test.mjs が確かめる）と、
       // まねきねこの、特別営業時間の欄の日が過ぎた店・載り始めから日数がたって全店共通の案内とみなした画像のページだけが理由で読まなかった店
       const opened = (name, c) => (name === 'bigecho' && c.from === 'unknown/contact_only')
         || (name === 'maneki' && c.before?.detail?.startsWith('special-hours '))
+        // カラオケ館の、公式のページを確かめてから 14 日を過ぎた店（実際の時刻との差で決まる。確認日時を進めると 14 日より前に戻る）
+        || (name === 'kan' && /14 日を過ぎています/.test(c.before?.detail ?? ''))
         || (name === 'maneki' && c.before?.detail === 'image_only (image-page)'
           && manekiShops[0][c.id].pages.some((page) => looksAfter.has(page.look) && !looksBefore.has(page.look)));
       for (const [label, changes] of [['today+30日', bodyChanges(base, later)], ['確認日時+1日', bodyChanges(base, checked)]]) {
         for (const [name, list] of Object.entries(changes)) {
           // today を進めても何も変わらない。確認日時が進んで変わってよいのは、取った日が告知の期間に入った・出たことで説明できる店だけ
           // （決まりは tests/fixtures/v3/day_shift.mjs。金額そのもの・表の中身・目安の金額が変わる、変換に失敗する、は説明がつかない）
-          const unexplainedOnes = list.map((c) => ({ ...c, why: unexplained(c.before, c.after, newest, { opened: opened(name, c) }) })).filter((c) => c.why);
+          const unexplainedOnes = list.map((c) => ({ ...c, why: unexplained(c.before, c.after, newest, { opened: opened(name, c), shopDay: shopDay(c.id) }) })).filter((c) => c.why);
           const unexplainedList = label === 'today+30日' ? list : unexplainedOnes;
           t.diagnostic(`${label} ${name}: ${list.length} 店が変わった（説明のつかないもの ${unexplainedList.length}）${describe(unexplainedList.length ? unexplainedList : list)}`);
           if (STABLE_NAMES.includes(name) && unexplainedList.length) bad.push(`${label} ${name}: ${describe(unexplainedList)}`);

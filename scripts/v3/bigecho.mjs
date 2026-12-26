@@ -2328,33 +2328,47 @@ function contentDayOf(shop) {
   return Number.isInteger(content) && Number.isInteger(checked) && content > 0 && content <= checked ? dayNumber(jstDate(content)) : null;
 }
 // 告知の期間が終わった後のページに残っている表が、期間の料金表のままかもしれないか（2026-12-26）。
-// 「12/1～1/11 は特別料金」の告知を消していないページで、表が最後に変わった日（content_at）が期間の中か、始まりの直前（特別料金の表は
-// 数日前に差し替わることがある。content_at は、記録を始めた日より前の変化を知らない）なら、その表は特別料金の表かもしれないので、
-// 通常の表とみなさない。表が変わるか、告知が消えれば戻る。期間は、表が変わった日の年で読む（1 年近く後に読んでも翌年の期間と取り違えない）。
+// 「12/1～1/11 は特別料金」の告知を消していないページで、表を最初に見た日が期間の中か、始まりの直前（特別料金の表は数日前に
+// 差し替わることがある）なら、その表は特別料金の表かもしれないので、通常の表とみなさない。表が変わるか、告知が消えれば戻る。
+// 最初に見た日は表ごと（取得の table_since）。content_at は注記や別の表が変わっただけでも進むので、table_since の無い記録だけで使う。
+// いつからあるか分からない表は、読んだ日までに終わった期間があれば使わない。期間は、表を最初に見た日の年で読む（1 年近く後に読んでも
+// 翌年の期間と取り違えない）。
 // 期間の中で取っても通常の表だと言えた店（通常期の表と明記・特別料金は店舗に問い合わせと明記・問い合わせで表は期間の前から同じ）は使う
 const EARLY_TABLE_DAYS = 14;
 const ORDINARY_SAID = /（(?:店ページの表は通常[期時]の料金と明記|特別料金は店舗に問い合わせと明記|店ページの表は期間の前から同じ)）$/;
-// 表が最後に変わった日を含む（か、その直後に始まる）、もう終わった告知の期間。読めなければ null
-function endedPeriods(shop, refDay) {
-  const day = contentDayOf(shop);
-  if (day === null || day >= refDay) return [];
+// 料金の表が最後に変わった日。欄の無い古い記録は空（見ない）、使えない値は [null]（いつか分からない）
+const contentDays = (shop) => (shop.content_at === undefined ? [] : [contentDayOf(shop)]);
+// 日付つきの 30 分表のほかの表を最初に見た日（重なりなし）。分からない表があれば null を含む
+function tableDays(shop) {
+  const { table_since: since, checked_at: checked } = shop;
+  if (since === undefined) return contentDays(shop);
+  const known = since && typeof since === 'object' && !Array.isArray(since);
+  return [...new Set((Array.isArray(shop.sections) ? shop.sections : []).filter((section) => section && !isDatedSlotSection(section)).map((section) => {
+    const value = known ? since[datedSectionKey(section)] : null;
+    return Number.isInteger(value) && value > 0 && value <= checked ? dayNumber(jstDate(value)) : null;
+  }))];
+}
+// 表を最初に見た日（days）のどれかを含む（か、その直後に始まる）、もう終わった告知の期間 [{ period, day }]。読めなければ null
+function endedPeriods(shop, refDay, days) {
   try {
-    return arrangeAnnouncements(collectAnnouncements(shop, day).items, day).periods
-      .filter((period) => day <= period.to && (Number.isFinite(period.to) ? period.from - EARLY_TABLE_DAYS <= day && period.to < refDay : period.from <= day));
+    return days.filter((day) => day === null || day < refDay).flatMap((day) => {
+      const { periods } = arrangeAnnouncements(collectAnnouncements(shop, day ?? refDay).items, day ?? refDay);
+      return periods.filter((period) => (day === null ? period.to < refDay
+        : period.from - EARLY_TABLE_DAYS <= day && day <= period.to && (period.to < refDay || !Number.isFinite(period.to))))
+        .map((period) => ({ period, day: day ?? period.to }));
+    });
   } catch {
     return null;
   }
 }
 export function tableFromPeriod(id, shop, refDay, options) {
-  const ended = endedPeriods(shop, refDay);
+  const ended = endedPeriods(shop, refDay, tableDays(shop));
   if (!ended) return true; // 読めなければ、通常の表だと言えない
-  if (!ended.length) return false;
-  const day = contentDayOf(shop);
-  // 期間の中（終わりの日。終わりの無い告知は、翌年の期間と読み替わった後なので、表が変わった日）に取ったとして読み、通常の表だと言えるか。言えない期間が 1 つでもあれば使わない
-  return !ended.every((period) => {
+  // 期間の中（終わりの日。終わりの無い告知は、翌年の期間と読み替わった後なので、表を最初に見た日か始まりの日の遅いほう）に取ったとして読み、通常の表だと言えるか。言えない期間が 1 つでもあれば使わない
+  return !ended.every(({ period, day }) => {
     let inside;
     try {
-      inside = convertShop(id, { ...shop, checked_at: Date.parse(`${fromDayNumber(Number.isFinite(period.to) ? period.to : day)}T12:00:00+09:00`) / 1000 }, options);
+      inside = convertShop(id, { ...shop, checked_at: Date.parse(`${fromDayNumber(Number.isFinite(period.to) ? period.to : Math.max(day, period.from))}T12:00:00+09:00`) / 1000 }, options);
     } catch {
       return false;
     }
@@ -2464,7 +2478,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
       const reason = REASON_OF_V2[base.reason] ?? 'unreadable';
       if (asked) return asked;
       // 期間の中で取ったページに通常の表が無い（期間の表だけ・表なし）とき。期間が終わっても表が変わっていないページも同じ
-      if (base.reason === 'no-slot-table' && periods.length && (inPeriod || endedPeriods(shop, refDay)?.length)) {
+      if (base.reason === 'no-slot-table' && periods.length && (inPeriod || endedPeriods(shop, refDay, contentDays(shop))?.length)) {
         return unknownRow(id, 'period_no_table', `${base.reason}; ${periods[0].label}`, extra);
       }
       if (datedOver && ['no-slot-table', 'unreadable-table'].includes(base.reason)) return unknownRow(id, 'period_no_table', `dated-over; ${base.reason}`, extra);

@@ -117,5 +117,31 @@ class NotedSince(unittest.TestCase):
         self.assertEqual(u.month_days(None), set())
 
 
+class TableSinceTest(unittest.TestCase):
+    """表ごとに、続けて見始めた日時（table_since）"""
+    A = {"heading": "30分料金", "header": ["", "一般"], "rows": [["昼", "300円"]], "note": "a"}
+    B = {"heading": "フリータイム", "header": ["", "一般"], "rows": [["昼", "900円"]]}
+
+    def since(self, sections, previous, now=5000):
+        return u.with_content_at({"sections": sections, "checked_at": now}, previous)["table_since"]
+
+    def test_kept_while_the_table_stays(self):
+        a, b = u.section_key(self.A), u.section_key(self.B)
+        previous = {"sections": [self.A], "checked_at": 4000, "content_at": 3000, "table_since": {a: 2000}}
+        self.assertEqual(self.since([self.A, self.B], previous), {a: 2000, b: 5000})
+        self.assertEqual(self.since([{**self.A, "note": "b"}], previous), {a: 2000})  # 注記だけの変化
+        changed = {**self.A, "rows": [["昼", "400円"]]}
+        self.assertEqual(self.since([changed], previous), {u.section_key(changed): 5000})
+        self.assertEqual(self.since([self.A], {**previous, "sections": [self.B]}), {a: 5000})  # いったん消えた表
+
+    def test_unknown_stays_unknown(self):
+        a = u.section_key(self.A)
+        self.assertEqual(self.since([self.A], None), {})  # 前回の記録が無い（隔離から戻った店・新しい店）
+        for known in ({}, {a: "x"}, {a: 9000}, [], "x"):
+            self.assertEqual(self.since([self.A], {"sections": [self.A], "checked_at": 4000, "table_since": known}), {}, known)
+        # 欄が入る前の記録は、表が最後に変わった日時
+        self.assertEqual(self.since([self.A], {"sections": [self.A], "checked_at": 4000, "content_at": 3000}), {a: 3000})
+
+
 if __name__ == "__main__":
     unittest.main()

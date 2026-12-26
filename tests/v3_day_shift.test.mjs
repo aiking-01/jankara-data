@@ -24,6 +24,34 @@ test('期間の出入りで変わる形は挙げない', () => {
   assert.equal(why(priced(0, [], { notes: ['a'] }), priced(0, [], { notes: ['b'] })), null);
 });
 
+test('期間の始まりの日に「店舗に問い合わせ」になる店と、期間を出て通常の表が加わる店は挙げない', () => {
+  const ahead = priced(0, [], { notices: [{ from: '2027-01-05', to: '2027-01-10', text: 'x' }] });
+  assert.equal(why(ahead, unknown('contact_only')), null);
+  assert.equal(why(priced(0, [period('2027-01-05', '2027-01-10', '?')]), unknown('contact_only')), null);
+  assert.ok(why(priced(0, [], { notices: [{ from: '2027-01-08', to: '2027-01-10', text: 'x' }] }), unknown('contact_only'))); // まだ始まっていない
+  assert.ok(why(ahead, unknown('contact_only'), { shopDay: DAY - 1 }));
+  assert.ok(why(priced(0), unknown('notice_unclear')));
+  const inside = { ...priced('?', [period('2027-01-04', '2027-01-08', 0)]), tables: [table(500)] };
+  const outside = { ...priced(1, [period('2027-01-04', '2027-01-08', 0)]), tables: [table(500), table(300)] };
+  assert.equal(why(inside, outside), null);
+  assert.ok(why(inside, { ...outside, schedule: inside.schedule })); // 使わない表が増えた
+});
+
+test('通常の表がある店で、"?" の期間が消える・ずれる・増える形は挙げる', () => {
+  const asked = priced(0, [period('2027-01-04', '2027-01-11', '?')]);
+  assert.ok(why(asked, priced(0)));
+  assert.ok(why(asked, priced(0, [period('2028-01-04', '2028-01-11', '?')])));
+  assert.ok(why(priced(0), asked));
+  assert.ok(why(asked, priced(0, [period('2027-01-04', '2027-01-08', '?')])));
+  assert.equal(why(priced(0, [period('2027-10-01', '2027-10-05', '?')]), priced(0)), null); // 90 日より先
+  // まねきねこの季節の表の枠（確かめた日の 2 日後まで）が 1 日動く形
+  assert.equal(why(priced(0, [{ ...period('2026-12-20', '2027-01-06', 1), label: '季節の間' }, period('2027-01-07', '2027-01-12', '?')]),
+    priced(0, [{ ...period('2026-12-20', '2027-01-07', 1), label: '季節の間' }, period('2027-01-08', '2027-01-12', '?')])), null);
+  assert.ok(why(priced(0, [{ ...period('2026-12-20', '2027-01-06', 1), label: '季節の間' }, period('2027-01-07', '2027-01-12', '?')]),
+    priced(0, [{ ...period('2026-12-20', '2027-01-09', 1), label: '季節の間' }, period('2027-01-10', '2027-01-12', '?')])));
+  assert.ok(why(priced(0, [], { hours: { text: 'a' } }), priced(0, [], { hours: { text: 'b' } })));
+});
+
 test('金額・条件・表の中身が変わる、変換に失敗する、理由なく金額が現れる・消える形は挙げる', () => {
   const other = (row) => ({ ...row, tables: [table(310), table(500)] });
   assert.ok(why(priced(0), other(priced(0))));

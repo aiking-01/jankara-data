@@ -459,6 +459,21 @@ test('告知の期間が終わっても、期間の中で変わった表は通�
   // 終わりの無い告知（「12月1日より年末年始料金」）を、翌年の期間と読み替わるまで消し忘れたとき
   assert.deepEqual(state(row('12月1日より年末年始料金で一部料金が異なる場合がございます。', '2026-12-04', '2027-08-20')), kept);
   // 特別料金は店舗に問い合わせと明記した店は、ページの表が特別料金の表ではない
+  // 始まりの直前に変わった表は、終わりの無い告知でも同じ
+  assert.deepEqual(state(row('12月1日より年末年始料金で一部料金が異なる場合がございます。', '2026-11-28', '2027-08-20')), kept);
+  // 表が最後に変わった日が使えない記録は、終わった告知が残っていれば使わない
+  for (const broken of [null, '1', 0, day('2027-02-01')]) assert.deepEqual(state(row(SPECIAL, '2026-12-05', '2027-01-20', { content_at: broken })), kept, String(broken));
+  assert.equal(row('', '2026-12-05', '2027-01-20', { content_at: undefined }).status, 'priced');
+  // 表ごとに最初に見た日（table_since）があれば、注記や別の表が変わって進んだ content_at を使わない
+  const since = (iso) => Object.fromEntries(good.sections.map((section) => [V.datedSectionKey(section), day(iso)]));
+  assert.deepEqual(state(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since: since('2026-12-05') })), kept);
+  assert.equal(row(SPECIAL, '2026-12-05', '2027-01-20', { table_since: since('2026-11-03') }).status, 'priced');
+  assert.equal(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since: since('2027-01-15') }).status, 'priced');
+  // 1 つでも期間の中で出た表・いつからあるか分からない表があれば使わない（隔離から戻った店は、全部の表が分からない）
+  const [first] = Object.keys(since('2026-11-03'));
+  assert.deepEqual(state(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since: { ...since('2026-11-03'), [first]: day('2026-12-05') } })), kept);
+  for (const table_since of [{}, null, 'x', [], since('2027-02-01')]) assert.deepEqual(state(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since })), kept, JSON.stringify(table_since));
+  assert.equal(row('', '2027-01-15', '2027-01-20', { table_since: {} }).status, 'priced');
   const asks = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'bigecho', 'rest_20261224.json'), 'utf8')).shops['be-1377'];
   const ask = (checked) => V.convertShop('be-1377', { ...asks, content_at: day('2026-12-05'), checked_at: day(checked) }, { today: TODAY, precedence: PREC });
   assert.equal(ask('2026-12-20').reason, 'contact_only');
