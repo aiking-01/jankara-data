@@ -34,10 +34,11 @@ export const datedCurrent = (shop, day) => {
     return false;
   }
 };
-// 取った日が年をまたぐと、日付の無い注意（「お盆・特別期間は特別料金」）に付ける "?" の期間の範囲と、期間の終わった告知の書き方（理由・label）が変わる。
-// 金額の見え方が同じなら説明がつく: どちらも不明の店か、どちらも priced で、取り直した日の前日から 1 年の、どの日も同じ表（または同じ "?"）に当たる店
+// 金額の見え方が同じか: どちらも不明の店か、どちらも priced で、取り直した日の前日から 1 年の、どの日も同じ表（または同じ "?"）に当たる店。
+// 実データの試験で使う。取った日が年をまたぐと、日付の無い注意（「お盆・特別期間は特別料金」）に付ける "?" の期間の範囲が変わり、
+// 期間の終わりの後に古い告知が残っていると、不明の理由（contact_only・notice_unclear など）が変わる。どちらも見える金額は同じ
 const PART_DAYS = 365;
-export const sameAcrossYears = (before, after, day) => {
+export const samePrices = (before, after, day) => {
   if (before.status !== after.status) return false;
   if (before.status !== 'priced') return true;
   const seen = (row, part, date) => {
@@ -68,8 +69,9 @@ export const endedAsUnknown = (before, after, day) => {
     return true;
   });
 };
-// checked_at だけを days 日進めて、行が変わった店のうち、取った日が期間に入った・出たことで説明できないもの
-export function unexplainedShifts(source, days, options) {
+// checked_at だけを days 日進めて、行が変わった店のうち、取った日が期間に入った・出たことで説明できないもの。
+// pricesOnly: 注記・不明の理由だけの違いは数えない（日付の決まっていない実データ用。日付の決まった見本では行の全部を比べる）
+export function unexplainedShifts(source, days, options, { pricesOnly = false } = {}) {
   const bad = [];
   for (const [id, shop] of Object.entries(source)) {
     if (!Number.isInteger(shop.checked_at)) continue;
@@ -77,6 +79,11 @@ export function unexplainedShifts(source, days, options) {
     const moved = { ...shop, checked_at: shop.checked_at + days * 86400 };
     const after = V.convertShop(id, moved, options);
     if (JSON.stringify(after) === JSON.stringify(before)) continue;
+    const say = () => bad.push(`${id} +${days}日: ${before.status}/${before.reason ?? ''} -> ${after.status}/${after.reason ?? ''}`);
+    if (after.reason === 'conversion_error') { // 変換の失敗は、どの日に取っても説明がつかない
+      if (before.reason !== 'conversion_error') say();
+      continue;
+    }
     // 変わってよいのは、取り直した日が告知の期間に入った（または出た）ときだけ（期間の中で取った表は通常の表とみなさない）
     // （元の取った日で読んだ期間でも、取り直した日で読んだ期間でも、入った・出たなら説明がつく。時制のある告知の日付を
     // 過ぎてから取った表は period_undatable になる）
@@ -91,8 +98,8 @@ export function unexplainedShifts(source, days, options) {
     // （理由は残りの表しだい: no-slot-table・unreadable-table〔be-1104〕・period_undatable〔be-1177〕）
     const datedEnded = datedCurrent(shop, day0) !== datedCurrent(moved, day1) && endedAsUnknown(before, after, day1);
     if (datedEnded) continue;
-    if (L.fromDayNumber(day0).slice(0, 4) !== L.fromDayNumber(day1).slice(0, 4) && sameAcrossYears(before, after, day1)) continue;
-    if (!crossed) bad.push(`${id} +${days}日: ${before.status}/${before.reason ?? ''} -> ${after.status}/${after.reason ?? ''}`);
+    if (pricesOnly && samePrices(before, after, day1)) continue;
+    if (!crossed) say();
   }
   return bad;
 }

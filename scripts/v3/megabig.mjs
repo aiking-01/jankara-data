@@ -567,7 +567,7 @@ export function megabigRow(id, shop, { today, others = [], lastSeen = 0 }) {
     const captured = Number.isInteger(shop.checked_at) ? jstDate(shop.checked_at) : null;
     if (shop.missing === 'no-slot-table' && captured && page && page.tables === 0 && page.text?.length === page.text_length
         && Array.isArray(page.notices) && !page.sections?.length && !page.skipped?.length
-        && !/\d\s*円|[¥￥]\s*\d/.test(page.text) && !(page.links ?? []).some((href) => PRICE_FILE.test(String(href)))) {
+        && !/\d\s*(?:円|\(税)|[¥\\]\s*\d/.test(page.text.normalize('NFKC')) && !(page.links ?? []).some((href) => PRICE_FILE.test(String(href)))) {
       const { reason, detail } = analyzeNotices(page.notices, { today, captured });
       if (reason === 'period_no_table' || reason === 'period_undatable') return bad(reason, detail);
     }
@@ -578,6 +578,12 @@ export function megabigRow(id, shop, { today, others = [], lastSeen = 0 }) {
   // （C7-07。空の配列だけが「無い」）
   const unread = ['notices', 'links'].filter((key) => !Array.isArray(shop[key]) || shop[key].some((text) => typeof text !== 'string'));
   if (unread.length) return bad('not_collected', `fields-missing ${unread.join(',')}`);
+  // 表の欄（見出し・時間帯・題・注記・列・行）も取得が必ず書く。欠けた・型の違う表は、「土日祝の1名様利用は+100円」のような注意が
+  // 消えているかもしれないので使わない（注記の無い表は空の文字列）
+  const text = (value) => typeof value === 'string';
+  const whole = (s) => s && typeof s === 'object' && [s.heading, s.time, s.title, s.note].every(text) && Array.isArray(s.header) && s.header.every(text)
+    && Array.isArray(s.rows) && s.rows.every((row) => Array.isArray(row) && row.every(text));
+  if (!Array.isArray(shop.sections) || !shop.sections.every(whole)) return bad('not_collected', 'fields-missing sections');
   if (shop.unread_tables) return bad('unreadable', 'unread-table');
   const skipped = shop.skipped ?? [];
   if (skipped.some((item) => item.reason === 'price-cell' || item.reason === 'shape')) return bad('unreadable', 'unread-table');

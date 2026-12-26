@@ -1126,6 +1126,9 @@ function corruptShop(r, shop) {
   const last = path.at(-1);
   const old = node[last];
   const kind = r.pick(['delete', 'type']);
+  // 並びの 1 つ（告知の 1 文・表の 1 つ）が消えた記録は、公式にはじめから無いページと見分けられない。止まらないことと、ほかの店に
+  // 響かないことだけを見る（elementGone）
+  const elementGone = kind === 'delete' && Array.isArray(node);
   if (kind === 'delete') {
     if (Array.isArray(node)) node.splice(Number(last), 1);
     else delete node[last];
@@ -1136,7 +1139,7 @@ function corruptShop(r, shop) {
           : old && typeof old === 'object' ? r.pick([[], 'x', null, 0])
             : r.pick(['x', 1, [], {}]);
   }
-  return { shop: copy, where: `${kind} ${path.join('.')}` };
+  return { shop: copy, where: `${kind} ${path.join('.')}`, elementGone };
 }
 
 // 行に出てくる金額（セル・初回・料金・注文の最低額・目安の金額）
@@ -1230,7 +1233,7 @@ test('変換の性質（実データ）: 1 店の元データを壊しても（�
         const target = entries.findIndex((entry) => entry === all[at]);
         const [id, shop] = entries[target];
         const before = rowMap(name, a.convert(a.make(doc, entries), TODAY));
-        const { shop: broken, where } = corruptShop(r, shop);
+        const { shop: broken, where, elementGone } = corruptShop(r, shop);
         const changed = entries.map((entry, i) => (i === target ? [entry[0], broken] : entry));
         const key = keyOf(name, id);
         let after;
@@ -1256,7 +1259,7 @@ test('変換の性質（実データ）: 1 店の元データを壊しても（�
         else if (JSON.parse(mine).status === 'unknown') tally[name].unknown += 1;
         else {
           const newAmounts = [...amountsOf(mine)].filter((v) => !amountsOf(was ?? '{}').has(v));
-          if (newAmounts.length) {
+          if (newAmounts.length && !elementGone) {
             tally[name].invented += 1;
             invented.push(`${name} ${key} を ${where}: 元の行に無い金額 ${newAmounts.slice(0, 5).join(', ')} を出しました\n    ${firstDifference(was, mine)}`);
           } else if (JSON.parse(was ?? '{}').status === 'priced' && L.canonicalJson([...amountsOf(mine)].sort()) === L.canonicalJson([...amountsOf(was)].sort())) tally[name].notesOnly += 1;

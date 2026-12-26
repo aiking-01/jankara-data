@@ -12,7 +12,7 @@ import * as Frozen from './fixtures/v3/bigecho/bigecho_v2_frozen.mjs';
 import * as L from '../scripts/v3/lib.mjs';
 import * as V from '../scripts/v3/bigecho.mjs';
 import { plainNotes } from '../scripts/v3/bigecho/columns.mjs';
-import { DATED_PERIOD, changedElsewhere, datedShiftProblems, endedAsUnknown, keepDatedSince, sameAcrossYears, staleShiftProblems, unexplainedShifts } from './fixtures/v3/bigecho/shift_checks.mjs';
+import { DATED_PERIOD, changedElsewhere, datedShiftProblems, endedAsUnknown, keepDatedSince, samePrices, staleShiftProblems, unexplainedShifts } from './fixtures/v3/bigecho/shift_checks.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const { shops } = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url), 'utf8'));
@@ -444,6 +444,20 @@ test('コマンド: 元データから build の本体を書き、lib の検査�
   }
 });
 
+test('表の欄（見出し・時間帯・題・注記・列・行）や確認日時の型が崩れた記録は、金額を出さない', () => {
+  const good = shops['be-0117'];
+  const row = (shop) => V.convertAll({ shops: { 'be-0117': shop } }, { today: TODAY })[0];
+  assert.equal(row(good).status, 'priced');
+  for (const key of ['heading', 'time', 'title', 'note', 'header', 'rows']) {
+    for (const change of [(s) => { delete s[key]; }, (s) => { s[key] = null; }, (s) => { s[key] = 0; }]) {
+      const shop = structuredClone(good);
+      change(shop.sections[0]);
+      assert.deepEqual([row(shop).status, row(shop).reason, row(shop).tables], ['unknown', 'not_collected', undefined], key);
+    }
+  }
+  for (const value of [null, 'x', -1, 1.5]) assert.equal(row({ ...structuredClone(good), checked_at: value }).reason, 'not_collected', String(value));
+});
+
 test('壊れた店 1 つで全店を止めない（conversion_error の行にする）', () => {
   const bad = { ...structuredClone(shops['be-0117']), sections: [{ heading: 1, time: {}, title: null, note: null, header: 'x', rows: 7 }] };
   const result = V.convertAll({ shops: { 'be-bad': bad, 'be-0117': shops['be-0117'] } }, { today: TODAY });
@@ -709,21 +723,21 @@ test('IFAIL2-01: 料金の告知の段落にある遠い日付（21 日より先
   assert.deepEqual(late, early);
 });
 
-test('年をまたいで取り直した店の比べ（sameAcrossYears）: 注意の時期の範囲だけの違いは同じ、金額・不明の日・状態の違いは違うと言う', () => {
+test('金額の見え方の比べ（samePrices）: 注意の時期の範囲だけの違いは同じ、金額・不明の日・状態の違いは違うと言う', () => {
   const day = L.dayNumber('2027-01-02');
   const season = (from, to) => ({ from, to, table: '?', reason: 'period_unknown', label: '冬季' });
   const row = (prices, periods) => ({ status: 'priced', tables: [{ prices }], schedule: { regular: { base: 0, periods } } });
   const before = row([100], [season('2025-11-20', '2026-01-12'), season('2026-11-20', '2027-01-12')]);
   const after = row([100], [season('2026-11-20', '2027-01-12'), season('2028-11-20', '2029-01-12')]);
-  assert.equal(sameAcrossYears(before, after, day), true);
-  assert.equal(sameAcrossYears(before, row([200], after.schedule.regular.periods), day), false);
-  assert.equal(sameAcrossYears(before, row([100], [season('2026-11-20', '2027-01-05')]), day), false);
-  assert.equal(sameAcrossYears(before, row([100], []), day), false);
-  assert.equal(sameAcrossYears(before, { status: 'unknown', reason: 'period_no_table' }, day), false);
-  assert.equal(sameAcrossYears({ ...before, hours: { week: 1 } }, { ...after, hours: { week: 2 } }, day), false);
+  assert.equal(samePrices(before, after, day), true);
+  assert.equal(samePrices(before, row([200], after.schedule.regular.periods), day), false);
+  assert.equal(samePrices(before, row([100], [season('2026-11-20', '2027-01-05')]), day), false);
+  assert.equal(samePrices(before, row([100], []), day), false);
+  assert.equal(samePrices(before, { status: 'unknown', reason: 'period_no_table' }, day), false);
+  assert.equal(samePrices({ ...before, hours: { week: 1 } }, { ...after, hours: { week: 2 } }, day), false);
   const choice = (n) => ({ ...row([100], [{ from: '2027-01-02', to: '2027-01-03', table: [0, n] }]), tables: [{ prices: [100] }, { prices: [1] }, { prices: [2] }] });
-  assert.equal(sameAcrossYears(choice(1), choice(1), day), true);
-  assert.equal(sameAcrossYears(choice(1), choice(2), day), false);
+  assert.equal(samePrices(choice(1), choice(1), day), true);
+  assert.equal(samePrices(choice(1), choice(2), day), false);
 });
 
 test('日付つきの表の日が過ぎた店の比べ（endedAsUnknown）: 金額の日が残っていない店が不明になるときだけ説明がつく', () => {

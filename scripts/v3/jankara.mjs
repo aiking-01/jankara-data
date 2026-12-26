@@ -1030,6 +1030,10 @@ function changedDateOf(shop) {
 export function convertShop(shop, { today, updatedAt = null, soloRule = jankaraSoloRule(), seenAt = 0 }) {
   if (!isDate(today)) throw new RangeError(`today は YYYY-MM-DD です: ${today}`);
   if (shop.closed) return unknownRow(shop, 'closed');
+  // 読んだ日と表が変わった日は、告知の期間の表かどうか（staleNoticeTable・noticeTab）を決める。取得が必ず整数で書くので、型の違う記録は
+  // 使わない（2026-12-26。欄の無い記録は readDateOf・changedDateOf の決まりのまま）
+  const broken = ['checked_at', 'changed_at'].filter((key) => shop[key] !== undefined && !(Number.isInteger(shop[key]) && shop[key] >= 0));
+  if (broken.length) return unknownRow(shop, 'not_collected', `fields-missing ${broken.join(',')}`);
   let row;
   try {
     row = pricedRow(shop, readDateOf(shop, { updatedAt, today }), soloRule, Number.isInteger(seenAt) && seenAt > 0 ? jstDate(seenAt) : null);
@@ -1049,8 +1053,8 @@ export function convertJankara(source, { today, seen = {}, ...options }) {
   const rows = [];
   const skipped = [];
   for (const shop of source.shops) {
-    if (!Number.isInteger(shop.id) || typeof shop.lat !== 'number' || typeof shop.lng !== 'number' || !shop.name || !shop.url) {
-      skipped.push(shop.id);
+    if (!Number.isInteger(shop?.id) || typeof shop.lat !== 'number' || typeof shop.lng !== 'number' || !shop.name || !shop.url) {
+      skipped.push(shop?.id);
       continue;
     }
     rows.push(convertShop(shop, { ...options, today, updatedAt: source.updated_at ?? null, seenAt: seen[shop.id] }));

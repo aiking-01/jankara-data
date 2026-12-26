@@ -18,6 +18,7 @@ import * as MB from '../scripts/v3/megabig.mjs';
 import * as JJ from '../scripts/v3/joyjoy.mjs';
 import * as JS from '../scripts/v3/joysound.mjs';
 import * as UH from '../scripts/v3/utahiro.mjs';
+import { samePrices } from './fixtures/v3/bigecho/shift_checks.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const fixture = (name) => JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', `${name}.json`), 'utf8')).shops;
@@ -1142,7 +1143,7 @@ function bodyChanges(a, b) {
       const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])]
         .filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
       list.push({
-        id, from: `${before.status}/${before.reason ?? ''}`, to: `${after.status}/${after.reason ?? ''}`, keys,
+        id, before, after, from: `${before.status}/${before.reason ?? ''}`, to: `${after.status}/${after.reason ?? ''}`, keys,
         // 通常の表が "?"（期間の中で取った店。日付つきの表の日だけ金額がある）か、使える表が無い行か
         baseUnknown: [before, after].some((row) => row.schedule?.regular?.base === '?'),
         noTable: [before, after].some((row) => row.reason === 'unreadable' && row.detail === 'no-slot-table'),
@@ -1183,6 +1184,8 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
       shiftChecked(work, 86400);
       const checked = convertCopy(work, today);
       const bad = [];
+      const { shops } = JSON.parse(readFileSync(join(work, 'source', 'chain_prices.json'), 'utf8')); // 1 日進めた後の確認日時
+      const newest = L.dayNumber(L.jstDate(Math.max(...Object.values(shops).map((shop) => shop.checked_at))));
       for (const [label, changes] of [['today+30日', bodyChanges(base, later)], ['確認日時+1日', bodyChanges(base, checked)]]) {
         for (const [name, list] of Object.entries(changes)) {
           // 確認日時が進んで、取った日が告知の期間に入った（出た）店は、設計どおり period_no_table（期間の中で取った表は通常の表に
@@ -1199,8 +1202,15 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
           // 決まるので、確認日時が進むと変わる。金額を持たない unknown の行どうしで、変わったのが理由と detail だけなら設計どおり
           const kanNotice = (c) => name === 'kan' && [c.from, c.to].every((state) => /^unknown\/(contact_only|notice_unclear|period_no_table)$/.test(state))
             && c.keys.every((key) => ['detail', 'reason'].includes(key));
-          const unexplained = label === 'today+30日' ? list : list.filter((c) => !sameUnknown(c) && !crossedDated(c) && !kanNotice(c) && (c.from === c.to
-            || ![c.from, c.to].some((state) => /\/period_(no_table|undatable)$/.test(state))));
+          // 期間の終わりの後に古い告知が残っていると、不明の理由だけが変わる（contact_only → notice_unclear。2027-01-04 ごろから）。取った日が
+          // 年をまたぐと、日付の無い注意に付ける "?" の範囲が変わる。どちらも見える金額は同じ（samePrices）。変換の失敗は説明がつくとしない
+          const failed = (c) => c.after.reason === 'conversion_error' && c.before.reason !== 'conversion_error';
+          const same = (c) => c.after.status !== undefined && samePrices(c.before, c.after, newest);
+          // ビッグエコーで、期間の中は「問い合わせ」だけの店が、期間が終わって通常の表に戻る（be-1007）。取った日が期間を出たことは
+          // v3_bigecho_real_checked.test.mjs が同じ 1 日で確かめる
+          const reopened = (c) => name === 'bigecho' && c.from === 'unknown/contact_only' && c.after.status === 'priced';
+          const unexplained = label === 'today+30日' ? list : list.filter((c) => failed(c) || (!same(c) && !reopened(c) && !sameUnknown(c) && !crossedDated(c) && !kanNotice(c) && (c.from === c.to
+            || ![c.from, c.to].some((state) => /\/period_(no_table|undatable)$/.test(state)))));
           t.diagnostic(`${label} ${name}: ${list.length} 店が変わった（説明のつかないもの ${unexplained.length}）${describe(unexplained.length ? unexplained : list)}`);
           if (STABLE_NAMES.includes(name) && unexplained.length) bad.push(`${label} ${name}: ${describe(unexplained)}`);
         }

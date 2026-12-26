@@ -2350,9 +2350,17 @@ function scheduleOf(base, periods) {
 // datedTables: 日付つきの 30 分表を読むか（既定は DATED_TABLES。false は 770a8c6 より前の動き: 日付つきの表を使わず、その日付は期間 "?"）
 export function convertShop(id, shop, { today, precedence, datedTables = DATED_TABLES, cautions = loadCautions(), updatedAt = null }) {
   // 告知を読む欄（店舗からのお知らせ notice・料金欄の見出し price_notes）は取得が必ず書く（update_chain_prices.py）。
-  // 欄が無い・null・型が違う店は、告知が無いと決められないので読まない（C7-07。空の文字列・空の配列だけが「告知なし」）
+  // 欄が無い・null・型が違う店は、告知が無いと決められないので読まない（C7-07。空の文字列・空の配列だけが「告知なし」）。
+  // 表の欄（見出し・時間帯・題・注記・列・行）と確認日時も同じ: 時間帯の「12/11、12/13～」や注記の「特別料金となります」が消えた表を、
+  // 通常の表と読まない（2026-12-26）。checked_at は、欄が無いときだけ代わりの日（下の fetchDate）を使う
+  const text = (value) => typeof value === 'string';
+  const whole = (section) => section && typeof section === 'object' && [section.heading, section.time, section.title, section.note].every(text)
+    && Array.isArray(section.header) && section.header.every(text)
+    && Array.isArray(section.rows) && section.rows.every((row) => Array.isArray(row) && row.every(text));
   const unread = [['notice', typeof shop?.notice === 'string'],
-    ['price_notes', Array.isArray(shop?.price_notes) && shop.price_notes.every((text) => typeof text === 'string')]]
+    ['price_notes', Array.isArray(shop?.price_notes) && shop.price_notes.every(text)],
+    ['sections', shop?.sections === undefined || (Array.isArray(shop.sections) && shop.sections.every(whole))],
+    ['checked_at', shop?.checked_at === undefined || (Number.isInteger(shop.checked_at) && shop.checked_at >= 0)]]
     .filter(([, ok]) => !ok).map(([key]) => key);
   if (unread.length) return unknownRow(id, 'not_collected', `fields-missing ${unread.join(',')}`);
   // 読んだ日: 店の checked_at、無ければ元データの updated_at、どちらも無ければ today（変換した日。まねきねこの readDateOf と同じ順）

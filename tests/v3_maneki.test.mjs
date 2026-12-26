@@ -547,6 +547,13 @@ test('読まない店: 画像のページ（料金表かもしれない）は un
   assert.deepEqual(reasonOf(convert(ASAKUSABASHI, several)), ['unknown', 'unreadable', 'several-pdfs']);
   const none = { ...shopOf(ASAKUSABASHI), pdfs: 0 };
   assert.deepEqual(reasonOf(convert(ASAKUSABASHI, none)), ['unknown', 'not_collected', 'no-pdf']);
+  // 表の 1 語の形が崩れた記録（文字が数・位置が文字列）は読まない
+  assert.equal(convert(ASAKUSABASHI).status, 'priced');
+  for (const change of [(w) => { w[0] = 123; }, (w) => { w[0] = null; }, (w) => { w[1] = '10'; }, (w) => { w.length = 4; }]) {
+    const shop = structuredClone(shopOf(ASAKUSABASHI));
+    change(shop.tables.find((page) => page.length)[0]);
+    assert.deepEqual(reasonOf(convert(ASAKUSABASHI, shop)), ['unknown', 'not_collected', 'fields-missing tables']);
+  }
   const closed = { ...shopOf(ASAKUSABASHI), status: 'closed' };
   assert.deepEqual(reasonOf(convert(ASAKUSABASHI, closed)), ['unknown', 'closed', 'closed']);
 });

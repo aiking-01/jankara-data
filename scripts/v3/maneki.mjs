@@ -1673,8 +1673,12 @@ const STATUS_REASON = {
 // 決められないので読まない（C7-07。空の配列だけが「無い」）。要素も、告知は text が文字列のオブジェクト、ページはオブジェクトだけ
 const isNoticeList = (list) => Array.isArray(list) && list.every((notice) => notice && typeof notice === 'object' && typeof notice.text === 'string');
 const isPageList = (list) => Array.isArray(list) && list.every((page) => page && typeof page === 'object' && !Array.isArray(page));
+// 表のページは、[文字, 左, 上, 右, 下] の並び（取得の extract_pdf）。文字が文字列でない・位置が数でない記録は、元の PDF に無い値を
+// 金額と読むかもしれないので使わない（2026-12-26）
+const isWord = (word) => Array.isArray(word) && typeof word[0] === 'string' && word.length >= 5 && word.slice(1, 5).every(Number.isFinite);
+const isTableList = (list) => Array.isArray(list) && list.every((page) => Array.isArray(page) && page.every(isWord));
 function missingFields(shop) {
-  return [['notices', isNoticeList], ['news', isNoticeList], ['pages', isPageList], ['tables', Array.isArray]]
+  return [['notices', isNoticeList], ['news', isNoticeList], ['pages', isPageList], ['tables', isTableList]]
     .filter(([key, ok]) => !ok(shop[key])).map(([key]) => key);
 }
 

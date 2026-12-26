@@ -106,9 +106,24 @@ test('30 分の表の無いページに期間の告知だけがある店は、�
     for (const extra of [{ tables: 1 }, { text_length: 9999 }, { notices: null }, { links: ['https://megakara.jp/wp-content/uploads/price.pdf'] }]) assert.equal(row(lines, extra).reason, 'unreadable', JSON.stringify(extra));
   }
   assert.equal(row(['料金は店舗にお問い合わせください。']).reason, 'unreadable');
-  assert.equal(row([...real[1], '30分 一般 平日 480円']).reason, 'unreadable', '文字の金額を読めていない');
+  for (const line of ['30分 一般 平日 480円', '30分 ４８０円', '平日 480（税込）', '￥480']) assert.equal(row([...real[1], line]).reason, 'unreadable', `文字の金額を読めていない: ${line}`);
   // 期間が終わった後に取ったページなら、期間の告知のせいとは言えない
   assert.equal(row(real[1], {}, at + 20 * 86400).reason, 'unreadable');
+});
+
+test('表の欄（見出し・時間帯・題・注記・列・行）が欠けた・型の違う記録は、金額を出さない', () => {
+  const good = copy(sample.shops['mb-1386']);
+  good.checked_at = Date.parse('2027-01-20T09:00:00+09:00') / 1000; // 告知の期間が終わった後
+  const row = (shop) => MB.megabigRow('mb-1386', shop, { today: TODAY });
+  assert.equal(row(good).status, 'priced');
+  for (const key of ['heading', 'time', 'title', 'note', 'header', 'rows']) {
+    for (const change of [(s) => { delete s[key]; }, (s) => { s[key] = null; }, (s) => { s[key] = 0; }]) {
+      const shop = copy(good);
+      change(shop.sections[2]);
+      assert.deepEqual([row(shop).status, row(shop).reason, row(shop).tables], ['unknown', 'not_collected', undefined], key);
+    }
+  }
+  assert.equal(row({ ...copy(good), sections: null }).reason, 'not_collected');
 });
 
 test('期間の告知の店は、金額も「数字なし」の印も出さない', () => {

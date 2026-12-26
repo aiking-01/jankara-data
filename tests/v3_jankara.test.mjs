@@ -1151,6 +1151,17 @@ test('変換した日に依らない: 告知の文のある店（4・226 番と 
   assert.deepEqual(changed, []);
 });
 
+test('読んだ日・表が変わった日の型が崩れた記録は、金額を出さない。店の記録が null でも全店を止めない', () => {
+  assert.equal(J.convertShop(baseShop(), { today: TODAY }).status, 'priced');
+  for (const key of ['checked_at', 'changed_at']) {
+    for (const value of [null, '1795912347', -1, 1.5, {}]) {
+      const row = J.convertShop({ ...baseShop(), [key]: value }, { today: TODAY });
+      assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'not_collected', `fields-missing ${key}`], String(value));
+    }
+  }
+  for (const broken of [null, 'x', 0, []]) assert.equal(J.convertJankara({ shops: [broken, baseShop()] }, { today: TODAY }).rows.length, 1);
+});
+
 test('出力は元データの店の情報（名前・住所・位置）を丸めて持つ。lat・lng は 5 桁、changed_at は 0 なら書かない', () => {
   const row = convert({ ...baseShop(), lat: 35.04390165, lng: 135.7740151 });
   assert.equal(row.lat, 35.0439);
