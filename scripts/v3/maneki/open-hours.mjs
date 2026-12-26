@@ -317,7 +317,7 @@ export function pageHours(raw) {
 // 金曜の 24 時までと土曜の 0 時からのように、日をまたいで続く時間はつなぐ。朝 5 時をまたぐ時間は始まった日のもので、close はその終わり
 // （翌 6 時なら 30 時）。次の日の開店がそれより後なら、間は閉まっている。続いたまま次の日も開いている日は through
 const WEEK_SPAN = S`\d{1,2}:\d{2}~翌?\d{1,2}:\d{2}`;
-const WEEK_ROW = new RegExp(S`([月火水木金土日])(24時間営業|${WEEK_SPAN}(?:[、,]?${WEEK_SPAN})*)`, 'g');
+const WEEK_ROW = new RegExp(S`([月火水木金土日])(24時間営業|${WEEK_SPAN}(?:[、,&]?${WEEK_SPAN})*)`, 'g'); // 「月 00:00ｰ05:00&09:00-05:00」も「,」と同じ区切り
 // 「月  火 09:00～翌05:00 水 …」: 時刻の無い曜日の行（休みかもしれない）が混ざる曜日ごとの欄。つなぐと「月・火の両方」と読めてしまう
 const DAY_WORD = /^[月火水木金土日](?:曜日?)?$/;
 function emptyRow(raw) {
@@ -326,7 +326,7 @@ function emptyRow(raw) {
   return (rows >= 3 || (rows && words.filter((word) => DAY_WORD.test(word)).length >= 5)) && words.some((word, i) => DAY_WORD.test(word) && (i === words.length - 1 || DAY_WORD.test(words[i + 1])));
 }
 export function weekHours(raw) {
-  const text = flat(raw);
+  const text = flat(raw).replace(/(?<=:\d{2})[-‐‑−–—―ー](?=翌?\d{1,2}:)/g, '~');
   if (!new RegExp(`^(?:${WEEK_ROW.source}){7}$`).test(text)) return emptyRow(raw) ? { unclear: true } : null;
   const spans = [];
   const seen = new Set();
