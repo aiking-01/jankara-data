@@ -211,19 +211,20 @@ test('多くの店にある同じ画像のページ（飲み放題の案内な�
   assert.equal(manekiConverter(few, { today: TODAY })(few['mn-0']).reason, 'image-page');
 });
 
-test('新しく多くの店に入った画像のページは、30 日たつまで共通の案内とみなさない（年末年始の告知の画像など）', () => {
+test('新しく多くの店に入った画像のページは、90 日たつまで共通の案内とみなさない（年末年始の告知の画像など）', () => {
   const recent = Date.UTC(2026, 10, 20) / 1000; // 11/20 に載り始めた
   const many = {};
   for (let i = 0; i < 12; i += 1) {
     many[`mn-${i}`] = withPages('mn-yachimata-store', [flyerPage(i % 3 ? 'f00ff00ff00ff00f' : 'f00ff00ff00ff00e', recent)]);
   }
-  assert.equal(manekiConverter(many, { today: '2026-12-19' })(many['mn-0']).reason, 'image-page');
+  // 年末年始の最中（1/3 まで）と、その後しばらくも
+  for (const today of ['2026-12-19', '2026-12-30', '2027-01-03', '2027-02-17']) assert.equal(manekiConverter(many, { today })(many['mn-0']).reason, 'image-page', today);
   // 載り始めた日時のない画像も、前からあったとはみなさない
   for (const info of Object.values(many)) delete info.pages[1].since;
-  assert.equal(manekiConverter(many, { today: '2026-12-19' })(many['mn-0']).reason, 'image-page');
-  // 30 日たてば、多くの店に前からある案内として読む
+  assert.equal(manekiConverter(many, { today: '2027-02-18' })(many['mn-0']).reason, 'image-page');
+  // 90 日たてば、多くの店に前からある案内として読む
   for (const info of Object.values(many)) info.pages[1].since = recent;
-  assert.equal(manekiConverter(many, { today: '2026-12-20' })(many['mn-0']).reason, undefined);
+  assert.equal(manekiConverter(many, { today: '2027-02-18' })(many['mn-0']).reason, undefined);
   // 前からある画像の店が 10 店以上あれば、新しく PDF を上げ直した店の同じ画像も読む
   const mixed = {};
   for (let i = 0; i < 12; i += 1) mixed[`mn-${i}`] = withPages('mn-yachimata-store', [flyerPage(FLYER, i ? YEAR_AGO : recent)]);

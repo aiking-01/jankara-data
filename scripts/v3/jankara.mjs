@@ -1033,6 +1033,9 @@ export function convertShop(shop, { today, updatedAt = null, soloRule = jankaraS
   // 読んだ日と表が変わった日は、告知の期間の表かどうか（staleNoticeTable・noticeTab）を決める。取得が必ず整数で書くので、型の違う記録は
   // 使わない（2026-12-26。欄の無い記録は readDateOf・changedDateOf の決まりのまま）
   const broken = ['checked_at', 'changed_at'].filter((key) => shop[key] !== undefined && !(Number.isInteger(shop[key]) && shop[key] >= 0));
+  // 期間タブの表の欄も同じ。1 名様の欄（solo）が消えると「1 名様の表なし」と読み、通常の金額を当ててしまう（読めなかった欄は solo_unread）
+  const tabs = shop.period_tables;
+  if (tabs !== undefined && tabs !== null && !(Array.isArray(tabs) && tabs.every((tab) => tab && Array.isArray(tab.regular) && Array.isArray(tab.solo)))) broken.push('period_tables');
   if (broken.length) return unknownRow(shop, 'not_collected', `fields-missing ${broken.join(',')}`);
   let row;
   try {

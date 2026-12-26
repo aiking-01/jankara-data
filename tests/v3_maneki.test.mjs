@@ -503,22 +503,22 @@ test('変換した日に依らない: 年の無い日付は、変換する日で
   assert.deepEqual(convert(ASAKUSABASHI, shop).schedule.regular.periods.map((p) => [p.from, p.to]), [['2027-06-04', '2027-06-04']]);
 });
 
-test('looksAsRead: 共通の画像は、その店を読んだ日（checked_at）から SETTLED_DAYS（30 日）前より前から載っている画像だけで数える（変換する日に依らない）', () => {
+test('looksAsRead: 共通の画像は、その店を読んだ日（checked_at）から SETTLED_DAYS（90 日）前より前から載っている画像だけで数える（変換する日に依らない）', () => {
   const look = 'd4f8f272b0b38cb2';
   const shopsWith = (daysBefore, checked = (i) => Date.UTC(2026, 10, 27 + (i % 4), 3) / 1000) => Object.fromEntries(
     Array.from({ length: 12 }, (_, i) => [`mn-${i}`, {
       extract: EXTRACT_VERSION, checked_at: checked(i),
       pages: [{ table: false, chars: 0, paths: 2, images: 2, image_area: 0.7, look, since: checked(i) - daysBefore * 86400 }],
     }]));
-  // 店ごとに読んだ日（11/27〜11/30）が違っても、それぞれ読んだ日の 30 日前から載っていれば共通、29 日前からなら共通にしない
+  // 店ごとに読んだ日（11/27〜11/30）が違っても、それぞれ読んだ日の 90 日前から載っていれば共通、89 日前からなら共通にしない
   for (const today of [TODAY, '2026-12-31', '2027-03-01']) {
-    assert.ok(looksAsRead(shopsWith(30), { today }).has(look), today);
-    assert.ok(!looksAsRead(shopsWith(29), { today }).has(look), today);
+    assert.ok(looksAsRead(shopsWith(90), { today }).has(look), today);
+    assert.ok(!looksAsRead(shopsWith(89), { today }).has(look), today);
   }
-  // v2 の commonLooks は変換する日で数える（v2 は変えない）。30 日後に変換すれば 29 日前からの画像も共通になる
-  assert.ok(commonLooks(shopsWith(29), dayNumber('2026-12-31')).has(look));
+  // v2 の commonLooks は変換する日で数える（v2 は変えない）。30 日後に変換すれば 89 日前からの画像も共通になる
+  assert.ok(commonLooks(shopsWith(89), dayNumber('2026-12-31')).has(look));
   // 読んだ日の無い店は、元データの updated_at で数える
-  const noChecked = shopsWith(30, () => Date.UTC(2026, 10, 30, 3) / 1000);
+  const noChecked = shopsWith(90, () => Date.UTC(2026, 10, 30, 3) / 1000);
   for (const shop of Object.values(noChecked)) delete shop.checked_at;
   assert.ok(looksAsRead(noChecked, { updatedAt: Date.UTC(2026, 10, 30, 3) / 1000, today: '2026-11-01' }).has(look));
   assert.ok(!looksAsRead(noChecked, { updatedAt: Date.UTC(2026, 10, 29, 3) / 1000, today: '2027-01-01' }).has(look));
@@ -554,6 +554,7 @@ test('読まない店: 画像のページ（料金表かもしれない）は un
     change(shop.tables.find((page) => page.length)[0]);
     assert.deepEqual(reasonOf(convert(ASAKUSABASHI, shop)), ['unknown', 'not_collected', 'fields-missing tables']);
   }
+  assert.deepEqual(reasonOf(convert(ASAKUSABASHI, { ...shopOf(ASAKUSABASHI), last_modified: 123 })), ['unknown', 'not_collected', 'fields-missing last_modified']);
   const closed = { ...shopOf(ASAKUSABASHI), status: 'closed' };
   assert.deepEqual(reasonOf(convert(ASAKUSABASHI, closed)), ['unknown', 'closed', 'closed']);
 });

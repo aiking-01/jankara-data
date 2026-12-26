@@ -1678,7 +1678,9 @@ const isPageList = (list) => Array.isArray(list) && list.every((page) => page &&
 const isWord = (word) => Array.isArray(word) && typeof word[0] === 'string' && word.length >= 5 && word.slice(1, 5).every(Number.isFinite);
 const isTableList = (list) => Array.isArray(list) && list.every((page) => Array.isArray(page) && page.every(isWord));
 function missingFields(shop) {
-  return [['notices', isNoticeList], ['news', isNoticeList], ['pages', isPageList], ['tables', isTableList]]
+  return [['notices', isNoticeList], ['news', isNoticeList], ['pages', isPageList], ['tables', isTableList],
+    // PDF の更新日時。無いことはある（null・空）が、数なら日付と読み違える
+    ['last_modified', (value) => value === undefined || value === null || typeof value === 'string']]
     .filter(([key, ok]) => !ok(shop[key])).map(([key]) => key);
 }
 

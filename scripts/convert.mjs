@@ -11,6 +11,8 @@ import { convertJoysoundShop, jstDate } from './web/joysound.js';
 import { convertUtahiroShops, todayJst } from './web/utahiro.js';
 import { convertDay, convertJoyjoyShops } from './web/joyjoy.js';
 import { implausiblePrice } from './plausible.mjs';
+import { tableFromPeriod } from './v3/bigecho.mjs';
+import { DEFAULT_PRECEDENCE, dayNumber } from './v3/lib.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FIELDS = ['regular', 'solo', 'week', 'flat', 'minStay', 'alerts', 'source_rates'];
@@ -20,8 +22,13 @@ const JOYSOUND_TODAY = /^\d{4}-\d{2}-\d{2}$/.test(process.env.CONVERT_DATE ?? ''
 // カラオケ館は料金表が画像なので、ocr.yml が読んだ結果から作る。ocr.json には他のチェーンの店も入っている
 const TARGETS = {
   joysound: ['joysound_prices.json', (shop) => convertJoysoundShop(shop, { today: JOYSOUND_TODAY })],
-  bigecho: ['chain_prices.json', (shop) => convertBigEcho(shop.sections, shop.hours,
-    { notice: shop.notice, priceNotes: shop.price_notes, today: process.env.CONVERT_TODAY })],
+  // 告知の期間が終わっても、期間の中で差し替わった表が残っている店は、期間の料金かもしれないので配らない（v3 と同じ決まり）
+  bigecho: ['chain_prices.json', (shop, id) => {
+    const today = process.env.CONVERT_TODAY || todayJst();
+    const converted = convertBigEcho(shop.sections, shop.hours, { notice: shop.notice, priceNotes: shop.price_notes, today });
+    if (converted.reason || !tableFromPeriod(id, shop, dayNumber(today), { today, precedence: DEFAULT_PRECEDENCE })) return converted;
+    return { reason: 'table-from-period' };
+  }],
   // まねきねこは全店の記録から共通の画像（飲み放題の案内など）を数えてから、告知と料金表を店ごとに確かめる
   maneki: ['maneki_prices.json', manekiConverter(JSON.parse(readFileSync(join(ROOT, 'source', 'maneki_prices.json'), 'utf8')).shops)],
   // メガビッグは表の外の告知・リンク・読めなかった表も渡す
@@ -114,7 +121,7 @@ for (const [name, [file, convert]] of Object.entries(TARGETS)) {
     // 1 店の変換で思わぬ例外が出ても、その店を配らないだけにして、ほかの店とほかのチェーンの変換は止めない
     let converted;
     try {
-      converted = convert(shop);
+      converted = convert(shop, id);
     } catch (error) {
       console.warn(`::warning::${name}/${id}: 変換できないので配りません (${error?.message ?? error})`);
       converted = { reason: 'error' };

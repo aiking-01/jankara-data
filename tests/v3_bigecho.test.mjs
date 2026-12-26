@@ -444,6 +444,27 @@ test('コマンド: 元データから build の本体を書き、lib の検査�
   }
 });
 
+test('告知の期間が終わっても、期間の中で変わった表は通常の表にしない。期間の外で変わった・告知が消えた・通常の表と言える店は使う', () => {
+  const day = (iso) => Date.parse(`${iso}T09:00:00+09:00`) / 1000;
+  const good = shops['be-0117'];
+  const row = (notice, content, checked, extra = {}) => V.convertShop('be-0117', { ...structuredClone(good), notice, content_at: day(content), checked_at: day(checked), ...extra }, { today: TODAY, precedence: PREC });
+  const SPECIAL = '12/1(火)～1/11(月)まで冬季特別料金期間となります。';
+  const state = (r) => [r.status, r.reason ?? r.schedule.regular.base, (r.detail ?? '').split(';')[0]];
+  const kept = ['unknown', 'period_no_table', 'table-from-period'];
+  assert.equal(row('', '2026-12-05', '2027-01-20').status, 'priced');
+  // 期間の中・始まりの直前に変わった表。いつ読んでも（翌年の期間と読み替わる夏でも）使わない
+  for (const content of ['2026-11-20', '2026-12-05', '2027-01-11']) for (const checked of ['2027-01-12', '2027-01-20', '2027-03-01', '2027-08-20']) assert.deepEqual(state(row(SPECIAL, content, checked)), kept, `${content} ${checked}`);
+  // 期間が終わってから変わった表・期間よりずっと前からの表は、通常の表
+  for (const content of ['2027-01-12', '2026-10-01']) assert.equal(row(SPECIAL, content, '2027-01-20').status, 'priced', content);
+  // 終わりの無い告知（「12月1日より年末年始料金」）を、翌年の期間と読み替わるまで消し忘れたとき
+  assert.deepEqual(state(row('12月1日より年末年始料金で一部料金が異なる場合がございます。', '2026-12-04', '2027-08-20')), kept);
+  // 特別料金は店舗に問い合わせと明記した店は、ページの表が特別料金の表ではない
+  const asks = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'bigecho', 'rest_20261224.json'), 'utf8')).shops['be-1377'];
+  const ask = (checked) => V.convertShop('be-1377', { ...asks, content_at: day('2026-12-05'), checked_at: day(checked) }, { today: TODAY, precedence: PREC });
+  assert.equal(ask('2026-12-20').reason, 'contact_only');
+  assert.equal(ask('2027-01-20').status, 'priced');
+});
+
 test('表の欄（見出し・時間帯・題・注記・列・行）や確認日時の型が崩れた記録は、金額を出さない', () => {
   const good = shops['be-0117'];
   const row = (shop) => V.convertAll({ shops: { 'be-0117': shop } }, { today: TODAY })[0];
@@ -458,7 +479,7 @@ test('表の欄（見出し・時間帯・題・注記・列・行）や確認�
   for (const value of [null, 'x', -1, 1.5]) assert.equal(row({ ...structuredClone(good), checked_at: value }).reason, 'not_collected', String(value));
 });
 
-test('壊れた店 1 つで全店を止めない（conversion_error の行にする）', () => {
+test('壊れた店 1 つで全店を止めない（その店だけ不明の行にする）', () => {
   const bad = { ...structuredClone(shops['be-0117']), sections: [{ heading: 1, time: {}, title: null, note: null, header: 'x', rows: 7 }] };
   const result = V.convertAll({ shops: { 'be-bad': bad, 'be-0117': shops['be-0117'] } }, { today: TODAY });
   assert.equal(result.length, 2);

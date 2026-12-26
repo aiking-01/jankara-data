@@ -1,6 +1,10 @@
 // ビッグエコーの変換（scripts/web/bigecho.js）。tests/fixtures の固定の見本だけを読む。今日の日付は必ず引数で渡す
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { convertBigEcho, dayOf, specialPeriod, WINDOW_DAYS } from '../scripts/web/bigecho.js';
 
@@ -348,4 +352,24 @@ test('既定（v2）は、ドリンクバー付の表から 1ドリンク別と�
   const bar = slot(v3).find((plan) => plan.drink === 'ドリンクバー付');
   assert.deepEqual(bar.days.map((row) => [row.day, row.columnDays ?? null, row.prices]),
     [['土日祝', null, { 会員: 340, 一般: 410 }], ['平日', '月火水木金祝前', { 会員: 300, 一般: 350 }]]);
+});
+
+test('convert.mjs（配信 v2）: 期間が終わっても、期間の中で変わった表が残る店は配らない。期間の後で変わった表は配る', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bigecho-convert-'));
+  try {
+    for (const part of ['scripts', 'data']) cpSync(fileURLToPath(new URL(`../${part}`, import.meta.url)), join(root, part), { recursive: true });
+    mkdirSync(join(root, 'source'));
+    for (const name of ['cotedazur_prices', 'joysound_prices', 'utahiro_prices', 'maneki_prices', 'megabig_prices', 'ocr', 'joyjoy_prices']) {
+      writeFileSync(join(root, 'source', `${name}.json`), JSON.stringify({ updated_at: 0, shops: {} }));
+    }
+    const at = (iso) => Date.parse(`${iso}T09:00:00+09:00`) / 1000;
+    const { shops: samples } = JSON.parse(readFileSync(new URL('./fixtures/v3/bigecho/shops.json', import.meta.url), 'utf8'));
+    const shop = { ...samples['be-0117'], notice: '12/1(火)～1/11(月)まで冬季特別料金期間となります。', checked_at: at('2027-01-20') };
+    writeFileSync(join(root, 'source', 'chain_prices.json'), JSON.stringify({ updated_at: at('2027-01-20'),
+      shops: { 'be-a': { ...shop, content_at: at('2026-12-05') }, 'be-b': { ...shop, content_at: at('2027-01-13') }, 'be-c': { ...shop, notice: '', content_at: at('2026-12-05') } } }));
+    execFileSync(process.execPath, [join(root, 'scripts', 'convert.mjs')], { env: { ...process.env, CONVERT_TODAY: '2027-01-20' }, stdio: 'pipe' });
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(root, 'build', 'bigecho.json'), 'utf8')).shops).sort(), ['be-b', 'be-c']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

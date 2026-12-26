@@ -2327,6 +2327,40 @@ function contentDayOf(shop) {
   const { content_at: content, checked_at: checked } = shop;
   return Number.isInteger(content) && Number.isInteger(checked) && content > 0 && content <= checked ? dayNumber(jstDate(content)) : null;
 }
+// 告知の期間が終わった後のページに残っている表が、期間の料金表のままかもしれないか（2026-12-26）。
+// 「12/1～1/11 は特別料金」の告知を消していないページで、表が最後に変わった日（content_at）が期間の中か、始まりの直前（特別料金の表は
+// 数日前に差し替わることがある。content_at は、記録を始めた日より前の変化を知らない）なら、その表は特別料金の表かもしれないので、
+// 通常の表とみなさない。表が変わるか、告知が消えれば戻る。期間は、表が変わった日の年で読む（1 年近く後に読んでも翌年の期間と取り違えない）。
+// 期間の中で取っても通常の表だと言えた店（通常期の表と明記・特別料金は店舗に問い合わせと明記・問い合わせで表は期間の前から同じ）は使う
+const EARLY_TABLE_DAYS = 14;
+const ORDINARY_SAID = /（(?:店ページの表は通常[期時]の料金と明記|特別料金は店舗に問い合わせと明記|店ページの表は期間の前から同じ)）$/;
+// 表が最後に変わった日を含む（か、その直後に始まる）、もう終わった告知の期間。読めなければ null
+function endedPeriods(shop, refDay) {
+  const day = contentDayOf(shop);
+  if (day === null || day >= refDay) return [];
+  try {
+    return arrangeAnnouncements(collectAnnouncements(shop, day).items, day).periods
+      .filter((period) => day <= period.to && (Number.isFinite(period.to) ? period.from - EARLY_TABLE_DAYS <= day && period.to < refDay : period.from <= day));
+  } catch {
+    return null;
+  }
+}
+export function tableFromPeriod(id, shop, refDay, options) {
+  const ended = endedPeriods(shop, refDay);
+  if (!ended) return true; // 読めなければ、通常の表だと言えない
+  if (!ended.length) return false;
+  const day = contentDayOf(shop);
+  // 期間の中（終わりの日。終わりの無い告知は、翌年の期間と読み替わった後なので、表が変わった日）に取ったとして読み、通常の表だと言えるか。言えない期間が 1 つでもあれば使わない
+  return !ended.every((period) => {
+    let inside;
+    try {
+      inside = convertShop(id, { ...shop, checked_at: Date.parse(`${fromDayNumber(Number.isFinite(period.to) ? period.to : day)}T12:00:00+09:00`) / 1000 }, options);
+    } catch {
+      return false;
+    }
+    return inside.status === 'priced' ? inside.schedule.regular.base !== '?' : inside.reason === 'contact_only' && ORDINARY_SAID.test(inside.detail ?? '');
+  });
+}
 function absenceRow(shop, announcements, refDay) {
   const closed = closedDay(shop, refDay, { dayOf: (y, m, d) => {
     const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
@@ -2429,10 +2463,11 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
     if (base.reason) {
       const reason = REASON_OF_V2[base.reason] ?? 'unreadable';
       if (asked) return asked;
-      // 期間の中で取ったページに通常の表が無い（期間の表だけ・表なし）とき
-      if (base.reason === 'no-slot-table' && periods.length && inPeriod) {
+      // 期間の中で取ったページに通常の表が無い（期間の表だけ・表なし）とき。期間が終わっても表が変わっていないページも同じ
+      if (base.reason === 'no-slot-table' && periods.length && (inPeriod || endedPeriods(shop, refDay)?.length)) {
         return unknownRow(id, 'period_no_table', `${base.reason}; ${periods[0].label}`, extra);
       }
+      if (datedOver && ['no-slot-table', 'unreadable-table'].includes(base.reason)) return unknownRow(id, 'period_no_table', `dated-over; ${base.reason}`, extra);
       return unknownRow(id, reason, base.reason, extra);
     }
     if (seasonal) return unknownRow(id, 'period_no_table', 'seasonal table', extra);
@@ -2440,6 +2475,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
     const contact = absenceWithTables(shop, announcements, refDay, { joinLines: joinDateLines, isoOf, resolveRange: rangeIn(refDay), contentDay: contentDayOf(shop) });
     if (contact) return unknownRow(id, contact.reason, contact.detail, extra);
     if (asked) return asked;
+    if (leftover) return unknownRow(id, 'period_no_table', `table-from-period; ${periods.map((p) => p.label).join(' | ')}`, extra);
     // 1 名様の注記を外して読んだ店は、最初の期間だけを書く（「12/26以降」のような日付の年が取った日で変わり、label の並びが変わる店がある。be-0707）
     if (soloUnread) return unknownRow(id, 'period_no_table', `inside; ${periods[0].label}`, extra);
     // 期間の中で取った日付のない表は、通常の表とみなさない（R4(b) は採らない）。
@@ -2447,6 +2483,7 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
     return unknownRow(id, 'period_no_table', `inside; ${periods.map((p) => p.label).join(' | ')}`, extra);
   };
   const seasonal = !base.reason && !inPeriod && seasonalBase(shop, datedBaseDay(shop, refDay));
+  const leftover = !base.reason && !undatable && !inPeriod && !seasonal && tableFromPeriod(id, shop, refDay, { today, precedence, datedTables, cautions, updatedAt });
   // 期間の中で取った表でも、通常の料金と公式に明記された表は、期間の外の日の通常の表に使う（期間の日は "?"。bigecho/rest.mjs）。
   // 期間の料金を店舗に聞く店（今までの contact_only）も、通常期の表と明記されていれば同じ
   const rest = { joinLines: joinDateLines, resolveRange: rangeIn(refDay) };
@@ -2462,10 +2499,11 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
   }
   const askedAt = undatable ? null : askedOutside(shop, refDay, rest);
   const asked = askedAt && unknownRow(id, 'contact_only', `店ページの告知: ${isoOf(askedAt.span[0])}〜${isoOf(askedAt.span[1])} の料金は店舗に問い合わせ（${askedAt.why}）`, extra);
-  const baseUsable = !base.reason && !undatable && ((!inPeriod && !seasonal) || normal);
+  const baseUsable = !base.reason && !undatable && ((!inPeriod && !seasonal && !leftover) || normal);
   // 日付つきの 30 分表（期間の表）。読めない店は使わない（今までどおり期間は "?"）。
   // 年は取った日ではなく、料金の内容が最後に変わった日（content_at）で決める（datedBaseDay）
   let dated = null;
+  let datedOver = false;
   try {
     dated = datedTables ? readDatedTables(shop, datedBaseDay(shop, refDay), week) : null;
   } catch {
@@ -2487,7 +2525,11 @@ export function convertShop(id, shop, { today, precedence, datedTables = DATED_T
     dated = null;
   }
   // 通常の表が無い店は、読んだ日の前日より後に日付つきの表の日が無ければ使えない（SPEC 5.8 のコート・ダジュールと同じ）
-  if (dated && !baseUsable && ![...dated.days.keys()].some((day) => day >= refDay - 1)) dated = null;
+  // 日付つきの表が読めていて、日が全部過ぎただけなら、壊れ（unreadable）ではなく期間の表が終わったこと（period_no_table）にする
+  if (dated && !baseUsable && ![...dated.days.keys()].some((day) => day >= refDay - 1)) {
+    datedOver = dated.days.size > 0;
+    dated = null;
+  }
   if (!baseUsable && !dated) return withoutBase();
   // 見出しの曜日つきの端（「17:00～CLOSE(金・土・祝前は翌8：00）」）が営業時間の欄と食い違う時間は "?"（bigecho/edges.mjs）
   const edges = bandEdges(shop, sentenceUnits, stopsOwnDays);

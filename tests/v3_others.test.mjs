@@ -18,7 +18,8 @@ import * as MB from '../scripts/v3/megabig.mjs';
 import * as JJ from '../scripts/v3/joyjoy.mjs';
 import * as JS from '../scripts/v3/joysound.mjs';
 import * as UH from '../scripts/v3/utahiro.mjs';
-import { samePrices } from './fixtures/v3/bigecho/shift_checks.mjs';
+import { looksAsRead } from '../scripts/v3/maneki.mjs';
+import { unexplained } from './fixtures/v3/day_shift.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const fixture = (name) => JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', `${name}.json`), 'utf8')).shops;
@@ -1144,9 +1145,6 @@ function bodyChanges(a, b) {
         .filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
       list.push({
         id, before, after, from: `${before.status}/${before.reason ?? ''}`, to: `${after.status}/${after.reason ?? ''}`, keys,
-        // 通常の表が "?"（期間の中で取った店。日付つきの表の日だけ金額がある）か、使える表が無い行か
-        baseUnknown: [before, after].some((row) => row.schedule?.regular?.base === '?'),
-        noTable: [before, after].some((row) => row.reason === 'unreadable' && row.detail === 'no-slot-table'),
       });
     }
     if (list.length) out[name] = list;
@@ -1171,7 +1169,7 @@ function shiftChecked(work, seconds) {
   }
 }
 
-const describe = (list) => list.slice(0, 20).map((c) => `${c.id}[${c.from}->${c.to}: ${c.keys.join(',')}]`).join(' ');
+const describe = (list) => list.slice(0, 20).map((c) => `${c.id}[${c.from}->${c.to}: ${c.keys.join(',')}${c.why ? ` ${c.why}` : ''}]`).join(' ');
 
 test('実データ: 全チェーンの変換は、today を 30 日進めても・確認日時（checked_at・seen.json）を 1 日進めても本体を変えない（担当外の名前は報告だけ）',
   { skip: !SOURCE_EXISTS, timeout: 300000 }, (t) => {
@@ -1186,33 +1184,22 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
       const bad = [];
       const { shops } = JSON.parse(readFileSync(join(work, 'source', 'chain_prices.json'), 'utf8')); // 1 日進めた後の確認日時
       const newest = L.dayNumber(L.jstDate(Math.max(...Object.values(shops).map((shop) => shop.checked_at))));
+      const manekiShops = [ROOT, work].map((root) => JSON.parse(readFileSync(join(root, 'source', 'maneki_prices.json'), 'utf8')).shops);
+      const [looksBefore, looksAfter] = manekiShops.map((shopsNow) => looksAsRead(shopsNow, { today }));
+      // 不明 → 数字あり になってよい店: ビッグエコーの期間が終わった店（同じ 1 日を v3_bigecho_real_checked.test.mjs が確かめる）と、
+      // まねきねこの、特別営業時間の欄の日が過ぎた店・載り始めから日数がたって全店共通の案内とみなした画像のページだけが理由で読まなかった店
+      const opened = (name, c) => (name === 'bigecho' && c.from === 'unknown/contact_only')
+        || (name === 'maneki' && c.before?.detail?.startsWith('special-hours '))
+        || (name === 'maneki' && c.before?.detail === 'image_only (image-page)'
+          && manekiShops[0][c.id].pages.some((page) => looksAfter.has(page.look) && !looksBefore.has(page.look)));
       for (const [label, changes] of [['today+30日', bodyChanges(base, later)], ['確認日時+1日', bodyChanges(base, checked)]]) {
         for (const [name, list] of Object.entries(changes)) {
-          // 確認日時が進んで、取った日が告知の期間に入った（出た）店は、設計どおり period_no_table（期間の中で取った表は通常の表に
-          // しない）か period_undatable（未来形の告知の日付を過ぎてから取った表）に変わる。それ以外の変化は説明がつかない
-          // 両方とも period_no_table（または period_undatable）のままで、変わったのが理由の説明（detail）と告知の表示（notices・notes）
-          // だけの店も同じ理由（2026-12-01 の mb-1383: ほかの店から借りた期間の中 → 確認日時が 1 日進んで自分の告知の期間の中。
-          // 金額を持たない unknown の行なので、配る金額は変わらない）
-          const sameUnknown = (c) => c.from === c.to && /^unknown\/period_(no_table|undatable)$/.test(c.from)
-            && c.keys.every((key) => ['detail', 'notices', 'notes'].includes(key));
-          // 取った日が期間に入ると、通常の表が base 0 から "?" に変わる（be-1193。日付つきの表の日だけ金額が残る）。日付つきの表の日が
-          // すべて過ぎると、使える表が無くなる（be-1197。unreadable・no-slot-table）。どちらも設計どおり
-          const crossedDated = (c) => c.baseUnknown && (c.from === c.to || c.noTable);
-          // カラオケ館の告知の画像の行（2026-12-20）: detail の「確かめた日」と、期間の中・前・後は、画像を確かめた日（checked_at を含む）で
-          // 決まるので、確認日時が進むと変わる。金額を持たない unknown の行どうしで、変わったのが理由と detail だけなら設計どおり
-          const kanNotice = (c) => name === 'kan' && [c.from, c.to].every((state) => /^unknown\/(contact_only|notice_unclear|period_no_table)$/.test(state))
-            && c.keys.every((key) => ['detail', 'reason'].includes(key));
-          // 期間の終わりの後に古い告知が残っていると、不明の理由だけが変わる（contact_only → notice_unclear。2027-01-04 ごろから）。取った日が
-          // 年をまたぐと、日付の無い注意に付ける "?" の範囲が変わる。どちらも見える金額は同じ（samePrices）。変換の失敗は説明がつくとしない
-          const failed = (c) => c.after.reason === 'conversion_error' && c.before.reason !== 'conversion_error';
-          const same = (c) => c.after.status !== undefined && samePrices(c.before, c.after, newest);
-          // ビッグエコーで、期間の中は「問い合わせ」だけの店が、期間が終わって通常の表に戻る（be-1007）。取った日が期間を出たことは
-          // v3_bigecho_real_checked.test.mjs が同じ 1 日で確かめる
-          const reopened = (c) => name === 'bigecho' && c.from === 'unknown/contact_only' && c.after.status === 'priced';
-          const unexplained = label === 'today+30日' ? list : list.filter((c) => failed(c) || (!same(c) && !reopened(c) && !sameUnknown(c) && !crossedDated(c) && !kanNotice(c) && (c.from === c.to
-            || ![c.from, c.to].some((state) => /\/period_(no_table|undatable)$/.test(state)))));
-          t.diagnostic(`${label} ${name}: ${list.length} 店が変わった（説明のつかないもの ${unexplained.length}）${describe(unexplained.length ? unexplained : list)}`);
-          if (STABLE_NAMES.includes(name) && unexplained.length) bad.push(`${label} ${name}: ${describe(unexplained)}`);
+          // today を進めても何も変わらない。確認日時が進んで変わってよいのは、取った日が告知の期間に入った・出たことで説明できる店だけ
+          // （決まりは tests/fixtures/v3/day_shift.mjs。金額そのもの・表の中身・目安の金額が変わる、変換に失敗する、は説明がつかない）
+          const unexplainedOnes = list.map((c) => ({ ...c, why: unexplained(c.before, c.after, newest, { opened: opened(name, c) }) })).filter((c) => c.why);
+          const unexplainedList = label === 'today+30日' ? list : unexplainedOnes;
+          t.diagnostic(`${label} ${name}: ${list.length} 店が変わった（説明のつかないもの ${unexplainedList.length}）${describe(unexplainedList.length ? unexplainedList : list)}`);
+          if (STABLE_NAMES.includes(name) && unexplainedList.length) bad.push(`${label} ${name}: ${describe(unexplainedList)}`);
         }
       }
       assert.deepEqual(bad, []);

@@ -1159,6 +1159,12 @@ test('読んだ日・表が変わった日の型が崩れた記録は、金額�
       assert.deepEqual([row.status, row.reason, row.detail], ['unknown', 'not_collected', `fields-missing ${key}`], String(value));
     }
   }
+  // 期間タブの 1 名様の欄が消えた記録を「1 名様の表なし」と読まない
+  const tab = { label: '12/31まで', from: null, to: '2026-12-31', regular: baseShop().regular, solo: [] };
+  assert.notEqual(J.convertShop({ ...baseShop(), period_tables: [tab] }, { today: TODAY }).reason, 'not_collected');
+  for (const change of [{ solo: undefined }, { solo: {} }, { solo: null }, { regular: undefined }]) {
+    assert.equal(J.convertShop({ ...baseShop(), period_tables: [{ ...tab, ...change }] }, { today: TODAY }).detail, 'fields-missing period_tables', JSON.stringify(change));
+  }
   for (const broken of [null, 'x', 0, []]) assert.equal(J.convertJankara({ shops: [broken, baseShop()] }, { today: TODAY }).rows.length, 1);
 });
 

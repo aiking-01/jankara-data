@@ -441,8 +441,10 @@ const TABLE_LIKE = 12; // どこかの店の料金表のページとこれ以下
 const COMMON_SHARE = 0.05; // 画像のページがある店のうち、これだけの店（少なくとも COMMON_MIN 店）に同じ画像があれば全店共通の案内
 const COMMON_MIN = 10;
 // 共通の案内として数えるのは、その店にこの日数より前から載っている画像だけ（page.since）。
-// 本部が新しく全店に入れた画像（年末年始の特別料金の案内など）は、この間は共通とみなさずに読まない
-const SETTLED_DAYS = 30;
+// 本部が新しく全店に入れた画像（年末年始の特別料金の案内など）は、この間は共通とみなさずに読まない。
+// 30 日では、11 月の後半に入った画像が年末年始の最中（12/30 ごろ）に共通になり、中身を確かめていない画像の横の通常の料金を出しうる。
+// 年末年始・大型連休・お盆の案内は長くても 2 か月ほど前から載るので、90 日にした（2026-12-26。このとき共通の画像で読んでいる店は 0）
+const SETTLED_DAYS = 90;
 
 const dayNumber = (year, month, day) => Date.UTC(year, month - 1, day) / DAY_MS;
 const lastDayOf = (year, month) => new Date(Date.UTC(year, month, 0)).getUTCDate();
