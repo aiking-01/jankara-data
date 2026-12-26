@@ -2331,30 +2331,48 @@ function contentDayOf(shop) {
 // 「12/1～1/11 は特別料金」の告知を消していないページで、表を最初に見た日が期間の中か、始まりの直前（特別料金の表は数日前に
 // 差し替わることがある）なら、その表は特別料金の表かもしれないので、通常の表とみなさない。表が変わるか、告知が消えれば戻る。
 // 最初に見た日は表ごと（取得の table_since）。content_at は注記や別の表が変わっただけでも進むので、table_since の無い記録だけで使う。
-// いつからあるか分からない表は、読んだ日までに終わった期間があれば使わない。期間は、表を最初に見た日の年で読む（1 年近く後に読んでも
+// 新しい店・隔離から戻った店の表は、「遅くともこの日にはあった」ことしか分からない（table_since が負の数）。その日が期間の始まりの
+// 14 日前より前なら期間の前からの表、それより後なら期間の表かもしれないとみる。期間は、表を見た日の年で読む（1 年近く後に読んでも
 // 翌年の期間と取り違えない）。
-// 期間の中で取っても通常の表だと言えた店（通常期の表と明記・特別料金は店舗に問い合わせと明記・問い合わせで表は期間の前から同じ）は使う
+// 期間の中で取っても通常の表だと明記のある店（通常期の表・特別料金は店舗に問い合わせ）は使う。「詳しくは店舗まで」だけの店は、
+// 期間の数日前に特別料金の表へ差し替えた店（2026-11-29 の be-1231）があるので、明記とみない
 const EARLY_TABLE_DAYS = 14;
-const ORDINARY_SAID = /（(?:店ページの表は通常[期時]の料金と明記|特別料金は店舗に問い合わせと明記|店ページの表は期間の前から同じ)）$/;
-// 料金の表が最後に変わった日。欄の無い古い記録は空（見ない）、使えない値は [null]（いつか分からない）
-const contentDays = (shop) => (shop.content_at === undefined ? [] : [contentDayOf(shop)]);
-// 日付つきの 30 分表のほかの表を最初に見た日（重なりなし）。分からない表があれば null を含む
+const ORDINARY_SAID = /（(?:店ページの表は通常[期時]の料金と明記|特別料金は店舗に問い合わせと明記)）$/;
+// 表を見た日 { day, sure }。sure は「その日に出た」（false は「遅くともその日にはあった」）。day の null は使えない値
+// 料金の表が最後に変わった日。欄の無い古い記録は空（見ない）
+const contentDays = (shop) => (shop.content_at === undefined ? [] : [{ day: contentDayOf(shop), sure: true }]);
+// 日付つきの 30 分表のほかの表を最初に見た日
 function tableDays(shop) {
   const { table_since: since, checked_at: checked } = shop;
   if (since === undefined) return contentDays(shop);
   const known = since && typeof since === 'object' && !Array.isArray(since);
-  return [...new Set((Array.isArray(shop.sections) ? shop.sections : []).filter((section) => section && !isDatedSlotSection(section)).map((section) => {
+  const seen = new Map();
+  for (const section of Array.isArray(shop.sections) ? shop.sections : []) {
+    if (!section || isDatedSlotSection(section)) continue;
     const value = known ? since[datedSectionKey(section)] : null;
-    return Number.isInteger(value) && value > 0 && value <= checked ? dayNumber(jstDate(value)) : null;
-  }))];
+    const day = Number.isInteger(value) && value !== 0 && Math.abs(value) <= checked ? dayNumber(jstDate(Math.abs(value))) : null;
+    const sure = day !== null && value > 0;
+    seen.set(`${day} ${sure}`, { day, sure });
+  }
+  return [...seen.values()];
 }
-// 表を最初に見た日（days）のどれかを含む（か、その直後に始まる）、もう終わった告知の期間 [{ period, day }]。読めなければ null
-function endedPeriods(shop, refDay, days) {
+// 「現在の料金表は12/6～12/17になります」「表示の料金は12/17まで」: ページの表そのものの期間
+function ownPeriods(shop, day) {
+  return [shop.notice, ...(shop.price_notes ?? [])].flatMap((text) => sentenceUnits(text ?? '')).flatMap((unit) => {
+    const sentence = dateSentence(unit, day);
+    if (sentence?.kind !== 'own' && !/^現在の料金表は/.test(B.norm(unit))) return [];
+    const { days, from, to } = sentence?.dates ?? {};
+    return days?.size ? [{ from: Math.min(...days), to: Math.max(...days), own: true }] : Number.isFinite(to) ? [{ from: from ?? -Infinity, to, own: true }] : [];
+  });
+}
+// 表を見た日（seen）のどれかを含む（か、その直後に始まる）、もう終わった告知の期間 [{ period, day }]。読めなければ null
+function endedPeriods(shop, refDay, seen) {
   try {
-    return days.filter((day) => day === null || day < refDay).flatMap((day) => {
-      const { periods } = arrangeAnnouncements(collectAnnouncements(shop, day ?? refDay).items, day ?? refDay);
-      return periods.filter((period) => (day === null ? period.to < refDay
-        : period.from - EARLY_TABLE_DAYS <= day && day <= period.to && (period.to < refDay || !Number.isFinite(period.to))))
+    return seen.filter(({ day }) => day === null || day < refDay).flatMap(({ day, sure }) => {
+      const at = day ?? refDay;
+      const { periods } = arrangeAnnouncements(collectAnnouncements(shop, at).items, at);
+      return [...periods, ...ownPeriods(shop, at)].filter((period) => (day === null || period.from - EARLY_TABLE_DAYS <= day)
+        && (day === null || !sure || day <= period.to) && (period.to < refDay || (day !== null && !Number.isFinite(period.to))))
         .map((period) => ({ period, day: day ?? period.to }));
     });
   } catch {
@@ -2366,6 +2384,7 @@ export function tableFromPeriod(id, shop, refDay, options) {
   if (!ended) return true; // 読めなければ、通常の表だと言えない
   // 期間の中（終わりの日。終わりの無い告知は、翌年の期間と読み替わった後なので、表を最初に見た日か始まりの日の遅いほう）に取ったとして読み、通常の表だと言えるか。言えない期間が 1 つでもあれば使わない
   return !ended.every(({ period, day }) => {
+    if (period.own) return false;
     let inside;
     try {
       inside = convertShop(id, { ...shop, checked_at: Date.parse(`${fromDayNumber(Number.isFinite(period.to) ? period.to : Math.max(day, period.from))}T12:00:00+09:00`) / 1000 }, options);

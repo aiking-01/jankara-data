@@ -1186,7 +1186,13 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
       const newest = L.dayNumber(L.jstDate(Math.max(...Object.values(shops).map((shop) => shop.checked_at))));
       const manekiShops = [ROOT, work].map((root) => JSON.parse(readFileSync(join(root, 'source', 'maneki_prices.json'), 'utf8')).shops);
       const [looksBefore, looksAfter] = manekiShops.map((shopsNow) => looksAsRead(shopsNow, { today }));
-      const shopDay = (id) => { const at = (shops[id] ?? manekiShops[1][id])?.checked_at; return at ? L.dayNumber(L.jstDate(at)) : newest; };
+      // 進めた後の、店ごとの確認日（店によって数日ずれる。期間の境目をまたいだかは、その店の日で見る）
+      const checkedDays = Object.fromEntries(Object.entries({ bigecho: 'chain_prices', maneki: 'maneki_prices', utahiro: 'utahiro_prices', cotedazur: 'cotedazur_prices',
+        megabig: 'megabig_prices', joyjoy: 'joyjoy_prices', joysound: 'joysound_prices', jankara: 'prices', kan: 'ocr' }).map(([name, file]) => {
+        const list = JSON.parse(readFileSync(join(work, 'source', `${file}.json`), 'utf8')).shops;
+        return [name, new Map((Array.isArray(list) ? list.map((shop) => [shop.id, shop]) : Object.entries(list)).map(([id, shop]) => [String(id), shop.checked_at]))];
+      }));
+      const shopDay = (name, id) => { const at = checkedDays[name]?.get(String(id)); return at ? L.dayNumber(L.jstDate(at)) : newest; };
       // 不明 → 数字あり になってよい店: ビッグエコーの期間が終わった店（同じ 1 日を v3_bigecho_real_checked.test.mjs が確かめる）と、
       // まねきねこの、特別営業時間の欄の日が過ぎた店・載り始めから日数がたって全店共通の案内とみなした画像のページだけが理由で読まなかった店
       const opened = (name, c) => (name === 'bigecho' && c.from === 'unknown/contact_only')
@@ -1195,11 +1201,16 @@ test('実データ: 全チェーンの変換は、today を 30 日進めても�
         || (name === 'kan' && /14 日を過ぎています/.test(c.before?.detail ?? ''))
         || (name === 'maneki' && c.before?.detail === 'image_only (image-page)'
           && manekiShops[0][c.id].pages.some((page) => looksAfter.has(page.look) && !looksBefore.has(page.look)));
+      // チェーンごと・店ごと消えた本体は、下の比べに出てこない
+      for (const [label, bodies] of [['today+30日', later], ['確認日時+1日', checked]]) for (const name of STABLE_NAMES) {
+        const [a, b] = [base[name], bodies[name]].map((body) => (body ? [...body.rows.keys()].sort().join(' ') : null));
+        if (a === null || a !== b) bad.push(`${label} ${name}: 本体か店が無い・増えた`);
+      }
       for (const [label, changes] of [['today+30日', bodyChanges(base, later)], ['確認日時+1日', bodyChanges(base, checked)]]) {
         for (const [name, list] of Object.entries(changes)) {
           // today を進めても何も変わらない。確認日時が進んで変わってよいのは、取った日が告知の期間に入った・出たことで説明できる店だけ
           // （決まりは tests/fixtures/v3/day_shift.mjs。金額そのもの・表の中身・目安の金額が変わる、変換に失敗する、は説明がつかない）
-          const unexplainedOnes = list.map((c) => ({ ...c, why: unexplained(c.before, c.after, newest, { opened: opened(name, c), shopDay: shopDay(c.id) }) })).filter((c) => c.why);
+          const unexplainedOnes = list.map((c) => ({ ...c, why: unexplained(c.before, c.after, newest, { opened: opened(name, c), shopDay: shopDay(name, c.id) }) })).filter((c) => c.why);
           const unexplainedList = label === 'today+30日' ? list : unexplainedOnes;
           t.diagnostic(`${label} ${name}: ${list.length} 店が変わった（説明のつかないもの ${unexplainedList.length}）${describe(unexplainedList.length ? unexplainedList : list)}`);
           if (STABLE_NAMES.includes(name) && unexplainedList.length) bad.push(`${label} ${name}: ${describe(unexplainedList)}`);

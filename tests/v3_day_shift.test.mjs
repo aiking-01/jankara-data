@@ -52,6 +52,21 @@ test('通常の表がある店で、"?" の期間が消える・ずれる・増�
   assert.ok(why(priced(0, [], { hours: { text: 'a' } }), priced(0, [], { hours: { text: 'b' } })));
 });
 
+test('期間の境目をまたいでいないのに、不明・通常の表が入れ替わる形は挙げる', () => {
+  const far = [period('2026-12-20', '2027-01-20', 0)];
+  assert.ok(why(priced('?', far), priced(1, far))); // 期間の途中で通常の表が決まる
+  assert.ok(why(priced('?', far), priced(0, far)));
+  assert.ok(why(priced('?', far), unknown('period_no_table')));
+  assert.ok(why(unknown('period_no_table', { notices: [{ from: '2026-12-20', to: '2027-01-20', text: 'x' }] }), priced(0)));
+  assert.equal(why(unknown('period_no_table', { notices: [{ from: '2026-12-20', to: '2027-01-04', text: 'x' }] }), priced(0)), null);
+  assert.ok(why(unknown('period_no_table', { notices: [{ from: '2026-12-20', to: '2027-01-04', text: 'x' }] }), priced(0), { shopDay: DAY - 3 }));
+  // 通常の表が前後とも "?" の店: 確認日より後の期間が消える・"?" の日に金額が出る
+  const listed = priced('?', [period('2027-01-04', '2027-01-08', 0), period('2027-01-09', '2027-01-12', 1)]);
+  assert.ok(why(listed, priced('?', [period('2027-01-04', '2027-01-08', 0)])));
+  assert.ok(why(priced('?', [period('2027-01-04', '2027-01-08', 0)]), listed));
+  assert.equal(why(priced('?', [period('2027-01-04', '2027-01-08', 0)]), priced('?', [period('2027-01-05', '2027-01-08', 0)])), null); // 確認日より前の日
+});
+
 test('金額・条件・表の中身が変わる、変換に失敗する、理由なく金額が現れる・消える形は挙げる', () => {
   const other = (row) => ({ ...row, tables: [table(310), table(500)] });
   assert.ok(why(priced(0), other(priced(0))));

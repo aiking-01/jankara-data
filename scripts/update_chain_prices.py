@@ -507,8 +507,8 @@ def with_content_at(record: dict, previous: dict | None) -> dict:
     あれば（dated_since が入る前の記録）前回の content_at か checked_at。どちらも無い（新しく出た表・金額の変わった表）なら今回の時刻。
     ほかの表やお知らせが変わっても、同じ表の値は変わらない。前回の記録にあって今回無い表の鍵は残さない
     table_since: 全部の表の、同じ鍵の表を続けて見始めた日時。変換は、終わった告知の期間の中で出た表を通常の表にしないために使う
-    （content_at では、注記や別の表が変わっただけで進む）。いつからあるか分からない表（前回の記録が無い店の表と、前回も値の無かった表）は
-    書かない（隔離から戻った店の表を、今出た表と読まないように）
+    （content_at では、注記や別の表が変わっただけで進む）。前回の記録が無い店（新しい店・隔離から戻った店）の表と、前回の値が使えない表は、
+    今出た表ではなく「遅くともこの時にはあった」だけなので、今の時刻を負の数で書く。同じ表が続く間はその値を引き継ぐ
     """
     now = _clock(record.get("checked_at")) or int(time.time())
     previous = previous if isinstance(previous, dict) else None
@@ -532,13 +532,15 @@ def with_content_at(record: dict, previous: dict | None) -> dict:
         dated[key] = value if value is not None and value <= now else now
     known = previous.get("table_since") if previous else None
     tables = {}
-    for key in {section_key(section) for section in sections if isinstance(section, dict)} if previous else ():
-        if key not in prev_keys:
+    for key in {section_key(section) for section in sections if isinstance(section, dict)}:
+        if previous and key not in prev_keys:
             value = now
+        elif isinstance(known, dict):
+            value = known.get(key)
         else:
-            value = _clock(known.get(key)) if isinstance(known, dict) else prev_basis if known is None else None
-        if value is not None and value <= now:
-            tables[key] = value
+            value = prev_basis if known is None else None
+        usable = isinstance(value, int) and not isinstance(value, bool) and 0 < abs(value) <= now
+        tables[key] = value if usable else -now
     out["table_since"] = dict(sorted(tables.items()))
     out.pop("dated_since", None)
     if dated:

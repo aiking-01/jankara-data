@@ -4,7 +4,7 @@ import * as L from '../../../scripts/v3/lib.mjs';
 import { endedAsUnknown } from './bigecho/shift_checks.mjs';
 
 const DAYS = 365;
-// 通常の表が前後とも決まっている店で、"?" と金額の入れ替わりを見る日数。これより先は、告知の年の読み直しで期間が動くことがある
+// "?" と金額の入れ替わりを見る日数。これより先は、告知の年の読み直しで期間が動くことがある
 const NEAR_DAYS = 90;
 // 金額が決まらない店の理由のうち、取った日と告知の期間の前後だけで入れ替わるもの
 const NOTICE_REASONS = new Set(['contact_only', 'notice_unclear', 'period_no_table', 'period_undatable']);
@@ -20,6 +20,13 @@ function tablesOn(row, part, date) {
   return [period ? period.table : base].flat().filter((n) => n !== '?').map((n) => JSON.stringify(row.tables[n]));
 }
 
+// その店の確認日（shopDay）が、前後の行に見える期間（日付つきの表・"?" の日・告知）の境目をまたいだか。期間が 1 つも見えない行どうしは true
+// （まねきねこ以外の、表の無い不明の行には期間が載らない）
+function crossed(rows, shopDay) {
+  const spans = rows.flatMap((row) => [...Object.values(row.schedule ?? {}).flatMap((part) => part.periods), ...(row.notices ?? [])]).filter(({ from, to }) => from || to);
+  const near = (date, shift) => date && Math.abs(L.dayNumber(date) + shift - shopDay) <= 1;
+  return !spans.length || spans.some(({ from, to }) => near(from, 0) || near(to, 1));
+}
 // day が、前の行の、その日に始まった（か続いている）期間の中か。期間は、金額の決まらない予定か告知
 function entered(row, day) {
   const spans = [...Object.values(row.schedule).flatMap((part) => part.periods.filter((p) => [p.table].flat().includes('?'))), ...(row.notices ?? [])];
@@ -44,27 +51,30 @@ export function unexplained(before, after, day, { opened = false, shopDay = day 
   if (after.status !== 'priced') {
     // 期間に入って「店舗に問い合わせ」になる店は、確認日が前の行の期間の中に入ったときだけ
     const asked = ['contact_only', 'notice_unclear'].includes(after.reason) && entered(before, shopDay);
-    return PERIOD_REASONS.has(after.reason) || asked || endedAsUnknown(before, after, day) ? null : '金額が消えた';
+    return (PERIOD_REASONS.has(after.reason) && crossed([before, after], shopDay)) || asked || endedAsUnknown(before, after, day) ? null : '金額が消えた';
   }
-  if (before.status !== 'priced') return PERIOD_REASONS.has(before.reason) || opened ? null : '金額が現れた';
+  if (before.status !== 'priced') return (PERIOD_REASONS.has(before.reason) && crossed([before, after], shopDay)) || opened ? null : '金額が現れた';
   const flat = FLAT.find((key) => !same(before[key], after[key]));
   if (flat) return `${flat} が違う`;
   // 1 名様の予定は、通常の表に戻ると無くなる店がある（日付つきの表の間だけ「1 名様は店舗へ」の "?"。be-0865）。1 名様の金額が無い側だけ
   const parts = [...new Set([before, after].flatMap((row) => Object.keys(row.schedule)))];
   const empty = (row, part) => !row.schedule[part] || [row.schedule[part].base, ...row.schedule[part].periods.map((p) => p.table)].flat().every((n) => n === '?');
   if (parts.some((part) => [before, after].some((row) => !row.schedule[part]) && ![before, after].every((row) => empty(row, part)))) return '1 名様の表の有無が違う';
+  if (parts.some((part) => (before.schedule[part]?.base === '?') !== (after.schedule[part]?.base === '?')) && !crossed([before, after], shopDay)) return '通常の表が理由なく変わった';
   const known = new Set(before.tables.map((table) => JSON.stringify(table)));
   // 期間を出て通常の表が "?" から決まった店は、その表だけが加わる
   const opens = new Set(parts.filter((part) => before.schedule[part]?.base === '?').flatMap((part) => [after.schedule[part]?.base].flat()));
   if (after.tables.some((table, n) => !known.has(JSON.stringify(table)) && !opens.has(n))) return '元の行に無い表';
   for (const part of parts.filter((name) => before.schedule[name] && after.schedule[name])) {
-    const settled = [before, after].every((row) => row.schedule[part].base !== '?');
+    // 通常の表が前後とも決まっている店・前後とも "?" の店。後のほうは、確認日より前の日は見ない
+    const [open, shut] = [before, after].map((row) => row.schedule[part].base === '?');
+    const settled = open === shut;
     for (let i = -1; i < DAYS; i += 1) {
       const date = L.fromDayNumber(day + i);
       const [a, b] = [before, after].map((row) => tablesOn(row, part, date));
       if (a.length && b.length && !same(a, b)) return `${date} の表が別の金額`;
       const rolling = Math.abs(day + i - shopDay) <= 2 && [before, after].some((row) => seasonal(row, part));
-      if (settled && i <= NEAR_DAYS && !rolling && !a.length !== !b.length) return `${date} の "?" と金額が入れ替わった`;
+      if (settled && i <= NEAR_DAYS && (!open || day + i >= shopDay) && !rolling && !a.length !== !b.length) return `${date} の "?" と金額が入れ替わった`;
     }
   }
   return null;

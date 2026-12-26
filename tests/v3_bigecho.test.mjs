@@ -469,11 +469,24 @@ test('告知の期間が終わっても、期間の中で変わった表は通�
   assert.deepEqual(state(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since: since('2026-12-05') })), kept);
   assert.equal(row(SPECIAL, '2026-12-05', '2027-01-20', { table_since: since('2026-11-03') }).status, 'priced');
   assert.equal(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since: since('2027-01-15') }).status, 'priced');
-  // 1 つでも期間の中で出た表・いつからあるか分からない表があれば使わない（隔離から戻った店は、全部の表が分からない）
+  // 1 つでも期間の中で出た表・使えない値の表があれば使わない
   const [first] = Object.keys(since('2026-11-03'));
   assert.deepEqual(state(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since: { ...since('2026-11-03'), [first]: day('2026-12-05') } })), kept);
   for (const table_since of [{}, null, 'x', [], since('2027-02-01')]) assert.deepEqual(state(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since })), kept, JSON.stringify(table_since));
   assert.equal(row('', '2027-01-15', '2027-01-20', { table_since: {} }).status, 'priced');
+  // 新しい店・隔離から戻った店の表（負の数。遅くともその日にはあった）: 期間の始まりの 14 日前より前にあれば使う。後なら、期間の後でも使わない
+  const by = (iso) => Object.fromEntries(Object.entries(since(iso)).map(([key, value]) => [key, -value]));
+  for (const checked of ['2027-01-20', '2027-08-20']) for (const iso of ['2026-12-05', '2027-01-15']) assert.deepEqual(state(row(SPECIAL, '2027-01-15', checked, { table_since: by(iso) })), kept, `${iso} ${checked}`);
+  assert.equal(row(SPECIAL, '2027-01-15', '2027-01-20', { table_since: by('2026-11-03') }).status, 'priced');
+  assert.equal(row('4/29(木)～5/5(水)はGW特別料金期間となります。', '2027-01-20', '2027-05-10', { table_since: by('2027-01-20') }).status, 'priced');
+  // 「詳しくは店舗まで」だけの告知（be-1231 の形）: 始まりの数日前に差し替わった表は、期間の中で「前から同じ」と読めても使わない
+  const DETAIL = '年末年始料金のご案内\n期間：12/1（火）～1/3（日）\n詳しくは店舗までお問い合わせください';
+  assert.deepEqual(state(row(DETAIL, '2026-11-29', '2027-01-12')), kept);
+  assert.equal(row(DETAIL, '2026-11-03', '2027-01-12').status, 'priced');
+  // ページの表そのものの期間を書いた告知（be-1142 の形）
+  const OWN = '現在の料金表は12/6-12/17になります';
+  assert.deepEqual(state(row(OWN, '2026-12-06', '2027-01-06')), kept);
+  assert.notDeepEqual(state(row(OWN, '2026-12-20', '2027-01-06')), kept);
   const asks = JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'v3', 'bigecho', 'rest_20261224.json'), 'utf8')).shops['be-1377'];
   const ask = (checked) => V.convertShop('be-1377', { ...asks, content_at: day('2026-12-05'), checked_at: day(checked) }, { today: TODAY, precedence: PREC });
   assert.equal(ask('2026-12-20').reason, 'contact_only');

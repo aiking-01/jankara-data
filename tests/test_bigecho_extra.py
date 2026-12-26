@@ -134,11 +134,14 @@ class TableSinceTest(unittest.TestCase):
         self.assertEqual(self.since([changed], previous), {u.section_key(changed): 5000})
         self.assertEqual(self.since([self.A], {**previous, "sections": [self.B]}), {a: 5000})  # いったん消えた表
 
-    def test_unknown_stays_unknown(self):
-        a = u.section_key(self.A)
-        self.assertEqual(self.since([self.A], None), {})  # 前回の記録が無い（隔離から戻った店・新しい店）
-        for known in ({}, {a: "x"}, {a: 9000}, [], "x"):
-            self.assertEqual(self.since([self.A], {"sections": [self.A], "checked_at": 4000, "table_since": known}), {}, known)
+    def test_unknown_start_is_kept_as_negative(self):
+        """いつからあるか分からない表は「遅くともこの時にはあった」（負の数）。同じ表が続く間は引き継ぐ"""
+        a, b = u.section_key(self.A), u.section_key(self.B)
+        self.assertEqual(self.since([self.A], None), {a: -5000})  # 前回の記録が無い（隔離から戻った店・新しい店）
+        previous = {"sections": [self.A], "checked_at": 4000, "table_since": {a: -3000}}
+        self.assertEqual(self.since([self.A, self.B], previous), {a: -3000, b: 5000})
+        for known in ({}, {a: "x"}, {a: 9000}, {a: -9000}, {a: 0}, {a: True}, [], "x"):
+            self.assertEqual(self.since([self.A], {"sections": [self.A], "checked_at": 4000, "table_since": known}), {a: -5000}, known)
         # 欄が入る前の記録は、表が最後に変わった日時
         self.assertEqual(self.since([self.A], {"sections": [self.A], "checked_at": 4000, "content_at": 3000}), {a: 3000})
 
