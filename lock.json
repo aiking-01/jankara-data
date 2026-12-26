@@ -2,9 +2,9 @@
  "event": "schedule",
  "name": "ocr",
  "run_attempt": "1",
- "run_id": "51225654308",
+ "run_id": "51882604878",
  "schema": 1,
- "started_at": 1797991927,
- "started_at_iso": "2026-12-23T02:12:07Z",
+ "started_at": 1798251332,
+ "started_at_iso": "2026-12-26T02:15:32Z",
  "workflow": "Read price images"
 }
