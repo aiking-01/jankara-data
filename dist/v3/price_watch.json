@@ -15,12 +15,12 @@
      "be-1428",
      "be-1449"
     ],
-    "day": "2026-12-27",
-    "priced": 155,
+    "day": "2026-12-28",
+    "priced": 151,
     "unknown": {
      "closed": 1,
-     "contact_only": 119,
-     "period_no_table": 129,
+     "contact_only": 121,
+     "period_no_table": 131,
      "period_undatable": 9,
      "unreadable": 10
     }
@@ -34,18 +34,17 @@
    "good": {
     "broken_ids": [
      "cd-10105",
-     "cd-10457",
-     "cd-10504"
+     "cd-10457"
     ],
-    "day": "2026-12-27",
-    "priced": 75,
+    "day": "2026-12-28",
+    "priced": 76,
     "unknown": {
-     "not_collected": 3
+     "not_collected": 2
     }
    },
    "peak": {
-    "day": "2026-12-27",
-    "priced": 75
+    "day": "2026-12-28",
+    "priced": 76
    }
   },
   "jankara": {
@@ -85,8 +84,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-27",
-    "runs": 22,
+    "last": "2026-12-28",
+    "runs": 23,
     "since": "2026-12-11"
    },
    "good": {
@@ -113,6 +112,10 @@
      "mn-akasaka-store",
      "mn-aqeru-maebashi-store",
      "mn-arai-store",
+     "mn-asahikawa-chuwa-store",
+     "mn-asahikawa-kaimonokoendori-store",
+     "mn-asahikawa-sanrokugai-store",
+     "mn-asahikawa-toyooka-store",
      "mn-asaka-ekimae-store",
      "mn-asakusa-store",
      "mn-ashikaga-asakura-store",
@@ -136,7 +139,6 @@
      "mn-goko-store",
      "mn-gosen-store",
      "mn-gotanda-higashiguchi-store",
-     "mn-hachinohe-nagayokocho-store",
      "mn-hakodate-goryokaku-store",
      "mn-hakodate-nakamichi-store",
      "mn-hakodate-yamanote-store",
@@ -159,6 +161,7 @@
      "mn-kaizuka-store",
      "mn-kamata-nishiguchi-store",
      "mn-kameari-kitaguchi-store",
+     "mn-kameari-minamiguchi-store",
      "mn-kamo-store",
      "mn-kanamachi-ekimae-store",
      "mn-kanonji-store",
@@ -203,14 +206,13 @@
      "mn-mizonokuchi-store",
      "mn-mizuhodai-higashiguchi-store",
      "mn-mizusawa-store",
+     "mn-motoyawata-kitaguchi-store",
      "mn-nagaoka-ekimae-2nd-store",
      "mn-nagaoka-ekimae-store",
      "mn-nagaoka-koshoji-store",
      "mn-nagaoka-nishi-plaza-store",
      "mn-nagasaki-ekimae-store",
-     "mn-nakano-kitaguchi-store",
      "mn-namba-hips-store",
-     "mn-nankaidori-2nd-store",
      "mn-nankaidori-store",
      "mn-naoetsu-store",
      "mn-nara-hokkeji-store",
@@ -243,6 +245,7 @@
      "mn-omiya-nishiguchi-store",
      "mn-omori-higashiguchi-store",
      "mn-omuta-store",
+     "mn-ooasa-ekimae-store",
      "mn-otorii-store",
      "mn-oyama-ekimae-store",
      "mn-saiin-ekimae-store",
@@ -267,6 +270,7 @@
      "mn-shibukawa-store",
      "mn-shijo-omiya-ekimae-store",
      "mn-shiki-store",
+     "mn-shimousa-nakayama-store",
      "mn-shinakitsu-ekimae-store",
      "mn-shinishikiri-store",
      "mn-shinkoshigaya-ekimae-store",
@@ -281,6 +285,7 @@
      "mn-tachikawa-minamiguchi-store",
      "mn-tagajo-store",
      "mn-takamatsu-higashiyamazaki-store",
+     "mn-takamatsu-kawaramachi-store",
      "mn-tanukikoji-3chome-store",
      "mn-tanukikoji-4chome-store",
      "mn-tatebayashi-misonocho-store",
@@ -292,6 +297,7 @@
      "mn-tokushima-konyamachi-store",
      "mn-tokushima-minamisuehiro-store",
      "mn-tokushima-ryogokubashi-store",
+     "mn-tokuyama-heiwadori-store",
      "mn-tokyo-skytree-ekimae-store",
      "mn-tomakomai-ekimae-store",
      "mn-tomakomai-kasuga-store",
@@ -312,15 +318,14 @@
      "mn-yotsukaido-store",
      "mn-zentsuji-store"
     ],
-    "day": "2026-12-27",
-    "priced": 451,
+    "day": "2026-12-28",
+    "priced": 449,
     "unknown": {
      "contact_only": 16,
-     "not_collected": 2,
-     "notice_unclear": 45,
+     "notice_unclear": 40,
      "period_no_table": 7,
      "period_undatable": 8,
-     "unreadable": 203
+     "unreadable": 212
     }
    },
    "peak": {
@@ -331,8 +336,8 @@
   "megabig": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-27",
-    "runs": 32,
+    "last": "2026-12-28",
+    "runs": 33,
     "since": "2026-12-04"
    },
    "good": {
