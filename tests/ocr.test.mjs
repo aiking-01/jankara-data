@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { convertKanOcr, convertKanShop, kanPageProblem, kanReadImage, STALE_DAYS, todayJst, withoutPeriods } from '../scripts/web/ocr.js';
+import { convertKanOcr, convertKanShop, KAN_TAB_TEXT, kanPageProblem, kanReadImage, STALE_DAYS, todayJst, withoutPeriods } from '../scripts/web/ocr.js';
 
 const head = (range, drink, customers) => `<thead><tr><th rowspan="2">${range}</th><th colspan="3">${drink}</th></tr>`
   + `<tr>${customers.map((name) => `<th>${name}</th>`).join('')}</tr></thead>`;
@@ -362,6 +362,13 @@ test('カラオケ館: 確かめた記録がまだない店は 2026-11-26 の実
   assert.equal(convertKanShop(stored({}), { today: '2026-12-10', now: Date.UTC(2026, 11, 10, 23, 0) / 1000 }).reason, 'stale');
   const unchecked = stored({ url: 'https://karaokekan.net/shop2price/image/205/0' });
   assert.equal(convertKanShop(unchecked, { today: TODAY, now: NOW }).reason, 'stale');
+});
+
+test('カラオケ館: 30 分料金のタブの決まった文の形は、取得（ocr/plan.py の TAB_SENTENCES）と変換で同じ', () => {
+  const block = /\nTAB_SENTENCES = \(\r?\n([^]*?)\r?\n\)/.exec(readFileSync(new URL('../ocr/plan.py', import.meta.url), 'utf8'))[1];
+  const forms = [...block.matchAll(/^ {4}r"(.*)",\r?$/gm)].map((found) => found[1]);
+  assert.equal(forms.length, block.split('\n').length);
+  assert.equal(forms.join('|'), KAN_TAB_TEXT.source);
 });
 
 test('カラオケ館: 変換する日は JST の今日で、CONVERT_TODAY で差し替えられる', () => {

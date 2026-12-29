@@ -1139,7 +1139,11 @@ export function convertShop(id, shop, { today = todayJst(), updatedAt = null, no
     // タブの文にも「ひとりカラオケ(9:00~18:00)…+50円」がある店は、画像の「お一人様+¥55」と時間の範囲が違うので、1 名様だけを不明にする
     built = buildRow(id, kanTabSolo(shop.page) ? { ...read, solo: { state: 'unknown' } } : read);
     const said = kanTabText(shop.page);
-    if (built.row && said.length) built.row.notices = said.map((text) => ({ text, from: null, to: null }));
+    // 金額が変わる条件の文だけを告知の欄に載せる（アプリはこの欄を警告として見せる）。学生証・混雑時などは注記に足す
+    const extra = said.filter((text) => /^★(?:FirstClass|ひとりカラオケ)/.test(text));
+    const rest = said.filter((text) => !extra.includes(text));
+    if (built.row && extra.length) built.row.notices = extra.map((text) => ({ text, from: null, to: null }));
+    if (built.row && rest.length) built.row.notes = [...(built.row.notes ?? []), ...rest];
   } catch (error) {
     return { row: unknown('conversion_error', error.message), reason: 'conversion_error' };
   }

@@ -445,7 +445,7 @@ export function kanReadImage(shop, id = undefined) {
 }
 // 30 分料金のタブの画像に添えた文（page.text）。ocr/plan.py の TAB_SENTENCES と同じ、確かめた文の並びだけを読む。
 // 文ごとに分けて返す。欄が無ければ []、知らない文があれば null
-const KAN_TAB_TEXT = new RegExp([
+export const KAN_TAB_TEXT = new RegExp([
   String.raw`★FirstClassのご利用は上記料金に会員\+\d{1,4}円、一般\+\d{1,4}円となります。(?:\(VIP会員は追加料金無し\))?`,
   String.raw`※下記に該当するプランの最大割引は会員様料金までとさせていただいております。\(FirstClass・フリータイム・パック料金・学生料金\)`,
   String.raw`★ひとりカラオケ\(\d{1,2}:\d{2}~\d{1,2}:\d{2}\)のご利用は上記料金\+\d{1,3}円\(税込\d{1,3}円\)となります。`,
@@ -461,7 +461,7 @@ export function kanTabText(page) {
 }
 export const kanTabSolo = (page) => (kanTabText(page) ?? []).some((text) => text.includes('ひとりカラオケ'));
 // 公式の店ページが 30 分料金のタブに今見せている画像が、読み取った画像だと確かめられた店だけ配る（2026-12-10）。
-// ocr.json の page は ocr/plan.py が店ページから読んだ記録（checked_at＝確かめた時刻、tabs＝料金のタブの画像の番号（2〜8 個）。
+// ocr.json の page は ocr/plan.py が店ページから読んだ記録（checked_at＝確かめた時刻、tabs＝料金のタブの画像の番号（2〜8 個）、text＝30 分料金のタブの決まった文（ある店だけ）。
 // 読めなかったときは tabs の代わりに error）。次のどれかなら理由を返す（画像の中身は読んでいないので、告知とは断定しない）。
 // 確かめた時刻の古さは、画像を確かめた日時と同じ STALE_DAYS で見る。判定の順番は上から。
 //   page-missing  記録がない・形が違う（checked_at・tabs・text・error 以外の鍵がある、text に知らない文がある、tabs が 0 以上の整数 2〜8 個でない、など。

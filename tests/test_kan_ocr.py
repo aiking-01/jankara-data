@@ -1463,14 +1463,15 @@ class ValidateTests(unittest.TestCase):
         base = {"chain": "カラオケ館", "reads": ["<table><tr><td>x</td></tr></table>"] * 2,
                 "url": "https://karaokekan.net/shop2price/image/1/0"}
         for page in ({"checked_at": NOW, "tabs": [0, 3, 6]}, {"checked_at": NOW, "tabs": [2, 5, 8]}, {"checked_at": NOW, "tabs": [1, 4]}, {"checked_at": NOW, "tabs": list(range(8))}, {"checked_at": NOW, "error": "タブがありません"},
-                     {"checked_at": NOW, "error": "x" * plan.PAGE_ERROR_LIMIT}):
+                     {"checked_at": NOW, "error": "x" * plan.PAGE_ERROR_LIMIT}, {"checked_at": NOW, "tabs": [0, 3, 6], "text": "x" * 600}):
             issues = []
             v._ocr({**base, "page": page}, None, "kan-1", issues)
             self.assertEqual(issues, [], page)
         for page in ("x", [], {}, {"checked_at": NOW}, {"checked_at": "now", "tabs": [0, 3, 6]}, {"checked_at": True, "tabs": [0, 3, 6]},
                      {"checked_at": NOW, "tabs": [0]}, {"checked_at": NOW, "tabs": list(range(9))}, {"checked_at": NOW, "tabs": [0, 3, "6"]}, {"checked_at": NOW, "error": ""},
                      {"checked_at": NOW, "error": "x" * (plan.PAGE_ERROR_LIMIT + 1)},
-                     {"checked_at": NOW, "tabs": [0, 3, 6], "error": "x"}):
+                     {"checked_at": NOW, "tabs": [0, 3, 6], "error": "x"}, {"checked_at": NOW, "tabs": [0, 3, 6], "text": ""},
+                     {"checked_at": NOW, "tabs": [0, 3, 6], "text": 5}, {"checked_at": NOW, "tabs": [0, 3, 6], "text": "x" * 601}, {"checked_at": NOW, "error": "x", "text": "y"}):
             issues = []
             v._ocr({**base, "page": page}, None, "kan-1", issues)
             self.assertTrue(issues, page)
