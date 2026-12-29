@@ -10,19 +10,18 @@
      "be-0845",
      "be-0853",
      "be-0970",
-     "be-1390",
      "be-1397",
      "be-1428",
      "be-1449"
     ],
-    "day": "2026-12-28",
+    "day": "2026-12-29",
     "priced": 151,
     "unknown": {
      "closed": 1,
-     "contact_only": 121,
+     "contact_only": 122,
      "period_no_table": 131,
      "period_undatable": 9,
-     "unreadable": 10
+     "unreadable": 9
     }
    },
    "peak": {
@@ -84,8 +83,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-28",
-    "runs": 23,
+    "last": "2026-12-29",
+    "runs": 24,
     "since": "2026-12-11"
    },
    "good": {
@@ -156,6 +155,7 @@
      "mn-iizuka-store",
      "mn-inadazutsumi-store",
      "mn-ishinomaki-motokura-store",
+     "mn-iwakuni-ekimae-store",
      "mn-iwase-store",
      "mn-kaga-store",
      "mn-kaizuka-store",
@@ -188,8 +188,6 @@
      "mn-komoro-store",
      "mn-korien-store",
      "mn-kumagaya-bypass-store",
-     "mn-kushiro-harutori-store",
-     "mn-kushiro-kiba-store",
      "mn-kushiro-tottoriodori-store",
      "mn-kyodo-nodaidori-store",
      "mn-maebashi-honten-store",
@@ -207,6 +205,7 @@
      "mn-mizuhodai-higashiguchi-store",
      "mn-mizusawa-store",
      "mn-motoyawata-kitaguchi-store",
+     "mn-nabari-konodai-store",
      "mn-nagaoka-ekimae-2nd-store",
      "mn-nagaoka-ekimae-store",
      "mn-nagaoka-koshoji-store",
@@ -231,11 +230,12 @@
      "mn-nishitetsuohashi-higashiguchi-store",
      "mn-nishitetsuohashi-nishiguchi-store",
      "mn-noborito-store",
+     "mn-nopporo-store",
      "mn-numata-nakamachi-store",
      "mn-numata-zaimokucho-store",
-     "mn-obihiro-ekimae-store",
-     "mn-obihiro-harukomadori-store",
      "mn-obihiro-shirakaba-store",
+     "mn-ofuna-higashiguchi-store",
+     "mn-ofuna-kasamaguchi-store",
      "mn-oji-ekimae-store",
      "mn-omama-store",
      "mn-omihachiman-store",
@@ -277,6 +277,7 @@
      "mn-shinomiya-ekimae-store",
      "mn-shinsaibashi-1st-store",
      "mn-shinsaibashi-2nd-store",
+     "mn-shinsapporo-ekimae-store",
      "mn-shizuoka-yahata-store",
      "mn-suminoekoen-store",
      "mn-susukino-dai-3-green-building-store",
@@ -316,12 +317,14 @@
      "mn-yaenosato-store",
      "mn-yamatoyagi-ekimae-store",
      "mn-yotsukaido-store",
-     "mn-zentsuji-store"
+     "mn-zentsuji-store",
+     "mn-zushi-ekimae-store"
     ],
-    "day": "2026-12-28",
-    "priced": 449,
+    "day": "2026-12-29",
+    "priced": 446,
     "unknown": {
      "contact_only": 16,
+     "not_collected": 3,
      "notice_unclear": 40,
      "period_no_table": 7,
      "period_undatable": 8,
@@ -336,8 +339,8 @@
   "megabig": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-28",
-    "runs": 33,
+    "last": "2026-12-29",
+    "runs": 34,
     "since": "2026-12-04"
    },
    "good": {
