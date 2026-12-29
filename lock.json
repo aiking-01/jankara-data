@@ -2,9 +2,9 @@
  "event": "schedule",
  "name": "round1",
  "run_attempt": "1",
- "run_id": "51885262218",
+ "run_id": "52448662417",
  "schema": 1,
- "started_at": 1798252792,
- "started_at_iso": "2026-12-26T02:39:52Z",
+ "started_at": 1798518382,
+ "started_at_iso": "2026-12-29T04:26:22Z",
  "workflow": "Read ROUND1 B-30 price images"
 }
