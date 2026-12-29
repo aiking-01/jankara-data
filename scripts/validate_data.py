@@ -1029,8 +1029,9 @@ def _ocr(item, old, key, issues):
     # カラオケ館の公式の店ページから読んだタブの画像の番号（2〜8 個。ocr/plan.py が読み、merge.py が書く。読めなかった店は tabs の代わりに error）
     page = item.get("page")
     if page is not None:
-        ok = isinstance(page, dict) and set(page) in ({"checked_at", "tabs"}, {"checked_at", "error"}) \
-            and type(page["checked_at"]) is int and page["checked_at"] > 0
+        ok = isinstance(page, dict) and set(page) in ({"checked_at", "tabs"}, {"checked_at", "tabs", "text"}, {"checked_at", "error"}) \
+            and type(page["checked_at"]) is int and page["checked_at"] > 0 \
+            and ("text" not in page or isinstance(page["text"], str) and 0 < len(page["text"]) <= 600)
         if ok and "tabs" in page:
             ok = (isinstance(page["tabs"], list) and 2 <= len(page["tabs"]) <= 8
                   and all(type(tab) is int and tab >= 0 for tab in page["tabs"]))

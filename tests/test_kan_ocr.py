@@ -1072,6 +1072,33 @@ class PageReadTests(unittest.TestCase):
         other = self.GOOD[1].replace('<div class="mt-3">', '<div class="mt-3">フリータイムは 3 時間')
         self.assertEqual(self.read(page_html(9, panes=[self.GOOD[0], other, self.GOOD[2]])), [1, 4, 7])
 
+    # 2026-12-29 の kan-76・kan-114 のタブの文の全文
+    TAB_TEXTS = (
+        "★FirstClassのご利用は上記料金に会員+110円、一般+146円となります。(VIP会員は追加料金無し)※下記に該当するプランの最大割引は会員様料金までとさせていただいております。(FirstClass・フリータイム・パック料金・学生料金)◎学生料金で入室されるお客様は、学生証もしくは学生として証明できる物のご提示をお願いいたします。★混雑時はご利用を制限、またはご利用をお断りさせていただく場合がございます。",
+        "★FirstClassのご利用は上記料金に会員+110円、一般+146円となります。(VIP会員は追加料金無し)※下記に該当するプランの最大割引は会員様料金までとさせていただいております。(FirstClass・フリータイム・パック料金・学生料金)★ひとりカラオケ(9:00~18:00)のご利用は上記料金+50円(税込55円)となります。◎学生料金で入室されるお客様は、学生証もしくは学生として証明できる物のご提示をお願いいたします。◎シニア料金は60歳以上となります。",
+    )
+
+    def test_only_the_checked_sentences_are_allowed_in_the_first_tab_and_are_recorded(self):
+        def panes(text):
+            return [self.GOOD[0].replace('<div class="mt-3">', f'<div class="mt-3">{text}'), self.GOOD[1], self.GOOD[2]]
+        for text in self.TAB_TEXTS:
+            said, pages = [], {}
+            self.assertEqual(plan.read_kan_page(page_html(9, panes=panes(text)), "9", said), [1, 4, 7])
+            self.assertEqual(said, [text])
+            self.assertTrue(plan.check_page(FakeFetcher(response(page_html(9, panes=panes(text)).encode("utf-8"))), "kan-9", pages))
+            self.assertEqual((pages["kan-9"]["tabs"], pages["kan-9"]["text"]), ([1, 4, 7], text))
+            self.assertTrue(merge.valid_page(pages["kan-9"]))
+            # 1 文字でもほかの文があれば、今までどおり読まない
+            for bad in (text + "12/21〜1/3は店舗へお問い合わせください", "休業" + text, text.replace("上記料金に会員", "上記料金に年末年始会員"), text * 4):
+                with self.subTest(bad=bad[:30]), self.assertRaises(plan.PageShape):
+                    self.read(page_html(9, panes=panes(bad)))
+        plain = {}
+        self.assertTrue(plan.check_page(FakeFetcher(shop_page(9, (1, 4, 7))), "kan-9", plain))
+        self.assertNotIn("text", plain["kan-9"])
+        for bad in ({"checked_at": 1, "tabs": [1, 2, 3], "text": ""}, {"checked_at": 1, "tabs": [1, 2, 3], "text": 5},
+                    {"checked_at": 1, "tabs": [1, 2, 3], "text": "あ" * 601}, {"checked_at": 1, "error": "x", "text": "y"}):
+            self.assertFalse(merge.valid_page(bad), bad)
+
     def test_a_large_page_is_read_quickly(self):
         text = page_html(9, panes=self.GOOD, extra="<div class='x' data-a=\"'\">" * 20000 + "<p>" + "a < b " * 20000 + "</p>")
         started = time.time()

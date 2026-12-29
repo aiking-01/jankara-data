@@ -47,8 +47,10 @@ def _positive_int(value) -> bool:
 
 def valid_page(page) -> bool:
     """店ページの記録の形。checked_at と、tabs（2〜8 個の画像の番号。3 個でない店は変換の側で配らない）か
-    error（読めなかった理由）のどちらか 1 つ"""
-    if not isinstance(page, dict) or set(page) not in ({"checked_at", "tabs"}, {"checked_at", "error"}):
+    error（読めなかった理由）のどちらか 1 つ。text は、30 分料金のタブの画像に添えた決まった文（tabs のある記録だけ）"""
+    if not isinstance(page, dict) or set(page) not in ({"checked_at", "tabs"}, {"checked_at", "tabs", "text"}, {"checked_at", "error"}):
+        return False
+    if "text" in page and not (isinstance(page["text"], str) and 0 < len(page["text"]) <= 600):
         return False
     if not _positive_int(page["checked_at"]):
         return False

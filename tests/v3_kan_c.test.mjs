@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateRow } from '../scripts/v3/lib.mjs';
 import { convertShop, readNotice, readOpenEndNotice, readShop } from '../scripts/v3/kan.mjs';
+import { convertKanShop } from '../scripts/web/ocr.js';
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'v3', 'kan');
 const load = (name) => JSON.parse(readFileSync(join(FIXTURES, name), 'utf8'));
@@ -111,6 +112,34 @@ test('30 分料金のタブに文字がある店は、読み取った通常の�
     const { row } = convert('kan-75', seen(shop, date), date);
     assert.deepEqual([row.status, row.reason, row.tables], ['unknown', 'unreadable', undefined], date);
   }
+});
+
+test('30 分料金のタブの文が確かめた文だけの店（2026-12-29 の kan-76・114）: 番号 0 の表なら金額と文を出し、ひとりカラオケの文があれば 1 名様だけ不明', () => {
+  const plain = '★FirstClassのご利用は上記料金に会員+110円、一般+146円となります。(VIP会員は追加料金無し)※下記に該当するプランの最大割引は会員様料金までとさせていただいております。(FirstClass・フリータイム・パック料金・学生料金)◎学生料金で入室されるお客様は、学生証もしくは学生として証明できる物のご提示をお願いいたします。★混雑時はご利用を制限、またはご利用をお断りさせていただく場合がございます。';
+  const solo = '★FirstClassのご利用は上記料金に会員+110円、一般+146円となります。(VIP会員は追加料金無し)※下記に該当するプランの最大割引は会員様料金までとさせていただいております。(FirstClass・フリータイム・パック料金・学生料金)★ひとりカラオケ(9:00~18:00)のご利用は上記料金+50円(税込55円)となります。◎学生料金で入室されるお客様は、学生証もしくは学生として証明できる物のご提示をお願いいたします。◎シニア料金は60歳以上となります。';
+  const base = { ...older['kan-1'], url: 'https://karaokekan.net/shop2price/image/1/0', key: 'k', latest_key: 'k', checked_at: at('2027-01-15') - 7200, verified_at: at('2027-01-15') - 7200 };
+  const shop = (text, tabs = [0, 4, 7]) => ({ ...base, page: { checked_at: at('2027-01-15') - 7200, tabs, ...(text === undefined ? {} : { text }) } });
+  const now = at('2027-01-15');
+  const bare = convert('kan-1', shop(), '2027-01-15').row;
+  const row = convert('kan-1', shop(plain), '2027-01-15').row;
+  assert.equal(row.notices.map((notice) => notice.text).join(''), plain);
+  assert.equal(row.notices.length, 4);
+  assert.deepEqual({ ...row, notices: undefined }, { ...bare, notices: undefined });
+  assert.deepEqual(convertKanShop(shop(plain), { now }), convertKanShop(shop(), { now }));
+  assert.ok(!convertKanShop(shop(), { now }).reason);
+  const one = convert('kan-1', shop(solo), '2027-01-15').row;
+  assert.equal(one.status, 'priced');
+  assert.deepEqual(one.schedule.solo, { base: '?', periods: [] });
+  assert.deepEqual(one.tables[one.schedule.regular.base], bare.tables[bare.schedule.regular.base]);
+  assert.ok(!(one.fees ?? []).some((fee) => fee.code === 'solo_extra'));
+  assert.equal(convertKanShop(shop(solo), { now }).reason, 'tab-solo');
+  for (const made of [row, one]) assert.deepEqual(validateRow(made), []);
+  // 知らない文・別の画像を見せているタブは、今までどおり金額を出さない
+  for (const text of [`${plain}年末年始は別料金です`, `※${plain}`, '', 5]) {
+    assert.equal(convert('kan-1', shop(text), '2027-01-15').row.status, 'unknown', String(text));
+    assert.ok(convertKanShop(shop(text), { now }).reason);
+  }
+  assert.equal(convert('kan-1', shop(plain, [1, 4, 7]), '2027-01-15').row.reason, 'notice_unclear');
 });
 
 test('期間の後: タブが番号 0 に戻り、番号 0 の画像を読み直すと通常の表が戻る。読み直す前は金額を出さない', () => {

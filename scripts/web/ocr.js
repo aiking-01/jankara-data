@@ -443,11 +443,28 @@ export function kanReadImage(shop, id = undefined) {
   if (!found || (id !== undefined && `kan-${found[1]}` !== id)) return null;
   return Number(found[2]);
 }
+// 30 分料金のタブの画像に添えた文（page.text）。ocr/plan.py の TAB_SENTENCES と同じ、確かめた文の並びだけを読む。
+// 文ごとに分けて返す。欄が無ければ []、知らない文があれば null
+const KAN_TAB_TEXT = new RegExp([
+  String.raw`★FirstClassのご利用は上記料金に会員\+\d{1,4}円、一般\+\d{1,4}円となります。(?:\(VIP会員は追加料金無し\))?`,
+  String.raw`※下記に該当するプランの最大割引は会員様料金までとさせていただいております。\(FirstClass・フリータイム・パック料金・学生料金\)`,
+  String.raw`★ひとりカラオケ\(\d{1,2}:\d{2}~\d{1,2}:\d{2}\)のご利用は上記料金\+\d{1,3}円\(税込\d{1,3}円\)となります。`,
+  '◎学生料金で入室されるお客様は、学生証もしくは学生として証明できる物のご提示をお願いいたします。',
+  String.raw`◎シニア料金は\d{2}歳以上となります。`,
+  '★混雑時はご利用を制限、またはご利用をお断りさせていただく場合がございます。',
+].join('|'), 'g');
+export function kanTabText(page) {
+  if (page?.text === undefined) return [];
+  if (typeof page.text !== 'string') return null;
+  const said = page.text.match(KAN_TAB_TEXT) ?? [];
+  return said.length && said.join('') === page.text ? said : null;
+}
+export const kanTabSolo = (page) => (kanTabText(page) ?? []).some((text) => text.includes('ひとりカラオケ'));
 // 公式の店ページが 30 分料金のタブに今見せている画像が、読み取った画像だと確かめられた店だけ配る（2026-12-10）。
 // ocr.json の page は ocr/plan.py が店ページから読んだ記録（checked_at＝確かめた時刻、tabs＝料金のタブの画像の番号（2〜8 個）。
 // 読めなかったときは tabs の代わりに error）。次のどれかなら理由を返す（画像の中身は読んでいないので、告知とは断定しない）。
 // 確かめた時刻の古さは、画像を確かめた日時と同じ STALE_DAYS で見る。判定の順番は上から。
-//   page-missing  記録がない・形が違う（checked_at・tabs・error 以外の鍵がある、tabs が 0 以上の整数 2〜8 個でない、など。
+//   page-missing  記録がない・形が違う（checked_at・tabs・text・error 以外の鍵がある、text に知らない文がある、tabs が 0 以上の整数 2〜8 個でない、など。
 //                 まだ 1 度も確かめていない店を含む）
 //   page-unread   店ページを読めなかった（error の鍵がある。tabs があっても読めなかった扱い）
 //   page-stale    確かめた時刻が STALE_DAYS を過ぎている（または未来）
@@ -459,7 +476,7 @@ export function kanPageProblem(shop, now = Math.floor(Date.now() / 1000), id = u
   const checked = isObject ? timeOf(page.checked_at) : 0;
   const missing = { reason: 'page-missing', detail: '公式のページを確かめた記録がありません' };
   if (!checked) return missing;
-  if (Object.keys(page).some((key) => !['checked_at', 'tabs', 'error'].includes(key))) {
+  if (Object.keys(page).some((key) => !['checked_at', 'tabs', 'text', 'error'].includes(key)) || kanTabText(page) === null) {
     return { reason: 'page-missing', detail: '公式のページを確かめた記録の形が違います' };
   }
   if ('error' in page) {
@@ -498,5 +515,7 @@ export function convertKanShop(shop, { today = todayJst(), now = Math.floor(Date
   // 金額を出すのは番号 0 の画像だけ（2026-12-20）。番号 1・2 などはタブの期間用の枠で（いまは告知）、期間の料金表が入ると、
   // 期間の後もその画像を見せ続けたときに期間の料金を通常の料金として出してしまう
   if (kanReadImage(shop) !== 0) return { reason: 'tab-image', detail: '30 分料金のタブの画像が番号 0 ではありません（期間用の画像かもしれないので配りません）' };
+  // タブの文の「ひとりカラオケ(9:00~18:00)…+50円」は、画像の「お一人様+¥55」と時間の範囲が違う。この形式は 1 名様だけを不明にできないので配らない
+  if (kanTabSolo(shop.page)) return { reason: 'tab-solo', detail: '30 分料金のタブの文に、1 名様の追加料金があります' };
   return convertKanOcr(shop.reads, { today });
 }

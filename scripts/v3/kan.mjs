@@ -40,7 +40,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { convertKanShop, kanPageProblem, kanReadImage, periodDays, todayJst, withoutPeriods } from '../web/ocr.js';
+import { convertKanShop, kanPageProblem, kanReadImage, kanTabSolo, kanTabText, periodDays, todayJst, withoutPeriods } from '../web/ocr.js';
 import { CUSTOMERS, dedupeTables, jstDate, labelToDays, parseWindow, unknownOrder, writeLines } from './lib.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1136,7 +1136,10 @@ export function convertShop(id, shop, { today = todayJst(), updatedAt = null, no
   }
   let built;
   try {
-    built = buildRow(id, read);
+    // タブの文にも「ひとりカラオケ(9:00~18:00)…+50円」がある店は、画像の「お一人様+¥55」と時間の範囲が違うので、1 名様だけを不明にする
+    built = buildRow(id, kanTabSolo(shop.page) ? { ...read, solo: { state: 'unknown' } } : read);
+    const said = kanTabText(shop.page);
+    if (built.row && said.length) built.row.notices = said.map((text) => ({ text, from: null, to: null }));
   } catch (error) {
     return { row: unknown('conversion_error', error.message), reason: 'conversion_error' };
   }

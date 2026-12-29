@@ -129,6 +129,17 @@ PAGE_OPEN_TAG = re.compile(r"<[A-Za-z]" + TAG_BODY + ">")
 PAGE_TAB_MIN, PAGE_TAB_MAX = 2, 8  # タブの数。3 つでない店は、読めたことにして変換の側で配らない
 PAGE_STALE_DAYS = 14  # 店ページの記録で配る日数（scripts/web/ocr.js の STALE_DAYS と同じ）
 PAGE_ERROR_LIMIT = 600  # error の文の長さ（merge.py の valid_page の上限）
+# 30 分料金のタブの画像に添えた文のうち、料金の期間・休みの話でないと 1 文ずつ確かめた文（2026-12-29。kan-76・114・178 の全文）。
+# タブの文字の全部がこの文の並びのときだけ、画像の番号を読み、文を page の text に残す。変換（scripts/web/ocr.js の KAN_TAB_TEXT）と同じ形
+TAB_SENTENCES = (
+    r"★FirstClassのご利用は上記料金に会員\+\d{1,4}円、一般\+\d{1,4}円となります。(?:\(VIP会員は追加料金無し\))?",
+    r"※下記に該当するプランの最大割引は会員様料金までとさせていただいております。\(FirstClass・フリータイム・パック料金・学生料金\)",
+    r"★ひとりカラオケ\(\d{1,2}:\d{2}~\d{1,2}:\d{2}\)のご利用は上記料金\+\d{1,3}円\(税込\d{1,3}円\)となります。",
+    r"◎学生料金で入室されるお客様は、学生証もしくは学生として証明できる物のご提示をお願いいたします。",
+    r"◎シニア料金は\d{2}歳以上となります。",
+    r"★混雑時はご利用を制限、またはご利用をお断りさせていただく場合がございます。",
+)
+TAB_TEXT = re.compile("(?:" + "|".join(TAB_SENTENCES) + ")+", re.ASCII)
 FIRST_TAB_LABEL = "30分料金"
 THREE_TAB_LABELS = ("30分料金", "フリータイム料金", "店舗限定")  # タブがちょうど 3 つのときの見出し（順）
 SECTION_CLASS = "shop-card-tab-container"  # 料金表の区画。「料金表」の見出しとタブの入れ物を含む
@@ -281,7 +292,7 @@ def _div_close(text: str, start: int) -> tuple[int, int] | None:
     return None
 
 
-def read_kan_page(text: str, number: str) -> list[int]:
+def read_kan_page(text: str, number: str, said: list | None = None) -> list[int]:
     """店ページの料金のタブの画像の番号を、タブの順に返す（2〜8 個。3 個でない店の扱いは変換の側）。形が想定と違えば PageShape。
 
     HTML のコメント・script・style・noscript を除いてから読む。入れ物 id="tabPriceCont1"〜n が 1 つずつこの順にあり、
@@ -290,7 +301,8 @@ def read_kan_page(text: str, number: str) -> list[int]:
     料金表の区画（div の深さで閉じるまで）から各入れ物（同じく閉じるまで）を除いた残りの文字が「料金表」と見出しだけで、画像の部品も無く、
     区画が閉じた後も次の <div までに文字が無いこと（タブの外の文字で期間の告知を出した店を配らないため）、各タブの中に <img> が 1 つだけあってその src が店番号 number の画像の URL と
     全体で一致し、ページ全体でもこの形の URL が n 回のときだけ読む。タブ 1 に、画像以外の見せ方（srcset・iframe・背景の画像・input・
-    隠す class など）や文字があれば読まない（文字で期間の告知を出した店を配らないため）。"""
+    隠す class など）や文字があれば読まない（文字で期間の告知を出した店を配らないため）。文字の全部が TAB_SENTENCES の並びなら読み、
+    その文を said に足す。"""
     text = PAGE_HIDDEN.sub("", text)
     if re.search(r"<!--|<(?:script|style|noscript)\b", text, re.I):
         raise PageShape("閉じていないコメントか script があります")
@@ -367,7 +379,10 @@ def read_kan_page(text: str, number: str) -> list[int]:
     if forbidden:
         raise PageShape(f"30 分料金のタブに画像の見せ方が想定と違う部品があります（{forbidden.group(0)[:20]}）")
     letters = _plain(first)
-    if letters:
+    if letters and len(letters) <= PAGE_ERROR_LIMIT and TAB_TEXT.fullmatch(letters):
+        if said is not None:
+            said.append(letters)
+    elif letters:
         # 文の全部（記録の上限まで）と、タブの画像の番号を残す。どう読むかは、記録を見てから変換の側で決める（POLICIES 2.5）
         shown = []
         for tag in PAGE_IMG.finditer(first):
@@ -416,7 +431,10 @@ def check_page(fetcher: net.Fetcher, shop_id: str, pages: dict) -> bool:
         print(f"::warning::{shop_id}: 店のページがありません", flush=True)
         return False
     try:
-        pages[shop_id] = {"checked_at": now, "tabs": read_kan_page(data.decode("utf-8", errors="replace"), number)}
+        said = []
+        pages[shop_id] = {"checked_at": now, "tabs": read_kan_page(data.decode("utf-8", errors="replace"), number, said)}
+        if said:
+            pages[shop_id]["text"] = said[0]
     except PageShape as error:
         pages[shop_id] = {"checked_at": now, "error": str(error)[:PAGE_ERROR_LIMIT]}
         print(f"::warning::{shop_id}: 店のページを読めません ({error})", flush=True)
