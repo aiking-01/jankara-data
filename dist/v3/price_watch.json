@@ -83,8 +83,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-30",
-    "runs": 26,
+    "last": "2026-12-31",
+    "runs": 27,
     "since": "2026-12-11"
    },
    "good": {
@@ -218,6 +218,7 @@
      "mn-nagaoka-nishi-plaza-store",
      "mn-nagasaki-ekimae-store",
      "mn-namba-hips-store",
+     "mn-nankaidori-2nd-store",
      "mn-nankaidori-store",
      "mn-naoetsu-store",
      "mn-nara-hokkeji-store",
@@ -327,15 +328,15 @@
      "mn-zentsuji-store",
      "mn-zushi-ekimae-store"
     ],
-    "day": "2026-12-30",
-    "priced": 432,
+    "day": "2026-12-31",
+    "priced": 427,
     "unknown": {
-     "contact_only": 21,
+     "contact_only": 23,
      "not_collected": 4,
-     "notice_unclear": 42,
+     "notice_unclear": 44,
      "period_no_table": 7,
      "period_undatable": 8,
-     "unreadable": 218
+     "unreadable": 219
     }
    },
    "peak": {
@@ -346,8 +347,8 @@
   "megabig": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-30",
-    "runs": 36,
+    "last": "2026-12-31",
+    "runs": 37,
     "since": "2026-12-04"
    },
    "good": {
