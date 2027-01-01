@@ -84,7 +84,7 @@
    "collapse": {
     "cause": "period",
     "last": "2027-01-01",
-    "runs": 28,
+    "runs": 29,
     "since": "2026-12-11"
    },
    "good": {
@@ -353,7 +353,7 @@
    "collapse": {
     "cause": "period",
     "last": "2027-01-01",
-    "runs": 38,
+    "runs": 39,
     "since": "2026-12-04"
    },
    "good": {
