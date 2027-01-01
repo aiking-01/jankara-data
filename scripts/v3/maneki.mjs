@@ -3162,14 +3162,16 @@ function rowFromLetterPages(id, shop, readDay, looks, cautions) {
 // 後は notice_unclear（終わった告知。読み直すまで不明）。ほかの文が 1 つでもあれば読まない（今までの no-text のまま）
 const ASK_DATES = String.raw`(\d{1,2})月(\d{1,2})日(?:\(([月火水木金土日])\))?~(\d{1,2})月(\d{1,2})日(?:\(([月火水木金土日])\))?`;
 const ASK_TEL = String.raw`電話番号:\d{2,4}-\d{2,4}-\d{4}カラオケまねきねこ`;
-const ASK_NAME = String.raw`[^。、※\d]{1,20}\d?[^。、※\d]{0,10}店`;
+// 店名の中に、休みや料金の話を店名として飲み込まない（空白は消してあるので「○○店 臨時休業」も 1 続きに見える）
+const ASK_CHAR = String.raw`(?:(?!閉店|開店|休|営業|料金|無料|半額|割引|円(?!寺))[^。、※\d])`;
+const ASK_NAME = String.raw`${ASK_CHAR}{1,20}\d?${ASK_CHAR}{0,10}店`;
 const ASK_SHOP = ASK_TEL + ASK_NAME;
-// 店名の終わりの「店」が無い書き方（御殿場店の「カラオケまねきねこ御殿場」）は、漢字・カタカナだけの短い名前のときだけ
-const ASK_SHOP_BARE = String.raw`${ASK_TEL}(?:${ASK_NAME}|[\p{Script=Han}\p{Script=Katakana}ー]{1,8})`;
+// 店名の終わりの「店」が無い書き方は、確かめた名前（御殿場店）だけ
+const ASK_SHOP_BARE = `${ASK_TEL}(?:${ASK_NAME}|御殿場)`;
 const ASK_NOTICES = [
-  new RegExp(String.raw`^いつもご利用ありがとうございます。${ASK_DATES}の間(?:特別|年末|年末年始)料金となります。料金に関して(?:まして)?は、店舗(?:迄|まで)電話でお問い合わせくださるようお願いいたします。${ASK_SHOP_BARE}$`, 'u'),
+  new RegExp(String.raw`^いつもご利用ありがとうございます。${ASK_DATES}の間(?:特別|年末|年末年始)料金となります。料金に関して(?:まして)?は、店舗(?:迄|まで)電話でお問い合わせくださるようお願いいたします。${ASK_SHOP_BARE}$`),
   new RegExp(String.raw`^${ASK_SHOP}いつもご利用ありがとうございます。${ASK_DATES}の間特別料金となります。料金や各種プラン(?:に)?関しましては、恐れ入りますが、店舗までお問い合わせください。$`),
-  new RegExp(String.raw`^いつもご利用いただきありがとうございます。${ASK_DATES}までの料金に関しましては店舗にお問い合わせいただきます様、お願いいたします。[^。、※\d]{1,20}\d?[^。、※\d]{0,10}店$`),
+  new RegExp(String.raw`^いつもご利用いただきありがとうございます。${ASK_DATES}までの料金に関しましては店舗にお問い合わせいただきます様、お願いいたします。${ASK_NAME}$`),
 ];
 const ASK_OVERNIGHT = 1; // 終わりの翌日まで（kan.mjs の NOTICE_OVERNIGHT と同じ）
 

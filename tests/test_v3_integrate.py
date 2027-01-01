@@ -1537,8 +1537,8 @@ class PushDataRunTests(unittest.TestCase):
                                       "    def test_gate(self):\n"
                                       "        self.assertEqual(os.environ.get('V3_GATE'), '1')\n"
                                       "        self.assertFalse(pathlib.Path('source').exists(), '実データの無い写しで流す')\n"
-                                      "        print('::error::試験の中の知らせ')\n"
-                                      "        print('  ::warning::試験の中の知らせ', file=__import__('sys').stderr)\n"
+                                      "        print('::error::said-in-a-test')\n"
+                                      "        print('  ::warning::said-in-a-test', file=__import__('sys').stderr)\n"
                                       "        self.assertNotEqual(os.environ.get('STUB_V3_PYTEST'), 'fail')\n"
                                       # data-2: 運用の環境変数を関門の試験に渡さない
                                       "        for key in ('V3_ACCEPT_DROP', 'GITHUB_OUTPUT', 'V3_REASONS_FILE', 'V3_ALERTS_FILE'):\n"
@@ -1686,7 +1686,7 @@ class PushDataRunTests(unittest.TestCase):
         proc = self.run_push()
         self.assertEqual(self.state(), "v3=ok")
         lines = (proc.stdout + proc.stderr).splitlines()
-        said = [line for line in lines if "試験の中の知らせ" in line]
+        said = [line for line in lines if "said-in-a-test" in line]
         self.assertEqual(len(said), 2, said)
         self.assertEqual([line for line in said if line.lstrip().startswith("::")], [])
 

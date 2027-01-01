@@ -154,7 +154,8 @@ build_v3() {
     fi
     # python の v3 の試験（validate_data.py の v3 の部分・publish_v3.py・monitor の回帰。POLICY-07）。同じ写しで流す
     local py_tests=(tests/test_v3_*.py)
-    # 試験が出す ::error:: などを、成功した実行の本物の注記にしない（行の頭に印を付けるだけ。合否は pipefail で今までどおり）
+    # 試験が出す ::error:: などを、成功した実行の本物の注記にしない（行の頭に印を付けるだけ。合否は pipefail で今までどおり）。
+    # sed は出力の口が閉じるまで待つので、関門の試験は、出力を引き継いだまま残る子を作らないこと
     if [ -e "${py_tests[0]}" ] && ! (cd "$sandbox" && unset $V3_OPERATOR_ENV && set -o pipefail && JANKARA_TESTING=1 V3_GATE=1 \
         python -m unittest discover -s tests -p "test_v3_*.py" 2>&1 | sed -u 's/^[[:space:]]*::/試験の出力 &/'); then
       rm -rf "$sandbox"
