@@ -2,9 +2,9 @@
  "event": "schedule",
  "name": "refresh",
  "run_attempt": "1",
- "run_id": "52870288028",
+ "run_id": "53061756909",
  "schema": 1,
- "started_at": 1798676769,
- "started_at_iso": "2026-12-31T00:26:09Z",
+ "started_at": 1798763038,
+ "started_at_iso": "2027-01-01T00:23:58Z",
  "workflow": "Refresh shop data"
 }
