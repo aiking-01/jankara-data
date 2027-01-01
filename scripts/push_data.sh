@@ -154,8 +154,9 @@ build_v3() {
     fi
     # python の v3 の試験（validate_data.py の v3 の部分・publish_v3.py・monitor の回帰。POLICY-07）。同じ写しで流す
     local py_tests=(tests/test_v3_*.py)
-    if [ -e "${py_tests[0]}" ] && ! (cd "$sandbox" && unset $V3_OPERATOR_ENV && JANKARA_TESTING=1 V3_GATE=1 \
-        python -m unittest discover -s tests -p "test_v3_*.py"); then
+    # 試験が出す ::error:: などを、成功した実行の本物の注記にしない（行の頭に印を付けるだけ。合否は pipefail で今までどおり）
+    if [ -e "${py_tests[0]}" ] && ! (cd "$sandbox" && unset $V3_OPERATOR_ENV && set -o pipefail && JANKARA_TESTING=1 V3_GATE=1 \
+        python -m unittest discover -s tests -p "test_v3_*.py" 2>&1 | sed -u 's/^[[:space:]]*::/試験の出力 &/'); then
       rm -rf "$sandbox"
       echo "::error::v3: 固定データの試験（python）に通りません。今回は v3 を公開しません（v2 は公開済み。前回の v3 が配られ続けます）"
       v3_reason 固定データの試験

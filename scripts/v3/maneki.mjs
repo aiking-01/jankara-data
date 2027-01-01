@@ -3161,9 +3161,13 @@ function rowFromLetterPages(id, shop, readDay, looks, cautions) {
 // POLICIES 2.5）。判定は店を読んだ日（変換する日では変わらない）: 始め〜終わりの翌日（夜の帯は翌朝まで）は contact_only、前は period_no_table、
 // 後は notice_unclear（終わった告知。読み直すまで不明）。ほかの文が 1 つでもあれば読まない（今までの no-text のまま）
 const ASK_DATES = String.raw`(\d{1,2})月(\d{1,2})日(?:\(([月火水木金土日])\))?~(\d{1,2})月(\d{1,2})日(?:\(([月火水木金土日])\))?`;
-const ASK_SHOP = String.raw`電話番号:\d{2,4}-\d{2,4}-\d{4}カラオケまねきねこ[^。、※\d]{1,20}\d?[^。、※\d]{0,10}店`;
+const ASK_TEL = String.raw`電話番号:\d{2,4}-\d{2,4}-\d{4}カラオケまねきねこ`;
+const ASK_NAME = String.raw`[^。、※\d]{1,20}\d?[^。、※\d]{0,10}店`;
+const ASK_SHOP = ASK_TEL + ASK_NAME;
+// 店名の終わりの「店」が無い書き方（御殿場店の「カラオケまねきねこ御殿場」）は、漢字・カタカナだけの短い名前のときだけ
+const ASK_SHOP_BARE = String.raw`${ASK_TEL}(?:${ASK_NAME}|[\p{Script=Han}\p{Script=Katakana}ー]{1,8})`;
 const ASK_NOTICES = [
-  new RegExp(String.raw`^いつもご利用ありがとうございます。${ASK_DATES}の間(?:特別|年末|年末年始)料金となります。料金に関して(?:まして)?は、店舗迄電話でお問い合わせくださるようお願いいたします。${ASK_SHOP}$`),
+  new RegExp(String.raw`^いつもご利用ありがとうございます。${ASK_DATES}の間(?:特別|年末|年末年始)料金となります。料金に関して(?:まして)?は、店舗(?:迄|まで)電話でお問い合わせくださるようお願いいたします。${ASK_SHOP_BARE}$`, 'u'),
   new RegExp(String.raw`^${ASK_SHOP}いつもご利用ありがとうございます。${ASK_DATES}の間特別料金となります。料金や各種プラン(?:に)?関しましては、恐れ入りますが、店舗までお問い合わせください。$`),
   new RegExp(String.raw`^いつもご利用いただきありがとうございます。${ASK_DATES}までの料金に関しましては店舗にお問い合わせいただきます様、お願いいたします。[^。、※\d]{1,20}\d?[^。、※\d]{0,10}店$`),
 ];

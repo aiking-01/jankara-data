@@ -255,6 +255,20 @@ test('問い合わせだけの PDF: 期間の中は contact_only、前は period
   assert.deepEqual(convert('akihabara', undefined, '2027-02-01'), inside);
 });
 
+test('問い合わせだけの PDF: 「店舗まで電話で」と、店名に「店」の無い書き方（2027-01-01 の御殿場駅前・沼津バイパス・御殿場の全文）', () => {
+  const notice = (ask, tel, name) => (shop) => {
+    shop.checked_at = Date.parse('2027-01-01T03:00:00Z') / 1000;
+    shop.notices[0].text = `いつもご利用ありがと う ございます 。 12 月 26 日(土) ~ 1 月 11 日(月) の間 年末年始料金となります 。 料金に関してましては 、 ${ask}でお問い合わせくださる ようお願いいたします 。 電話番号:${tel} カラオケまねきねこ${name}`;
+  };
+  for (const args of [['店舗まで電話', '0550 -70 -3222', '御殿場駅前店'], ['店舗まで電話', '0559 -55 -8631', '沼津バイパス店'], ['店舗迄電話 ', '0550 -84 -6666', '御殿場']]) {
+    const row = convert('akihabara', notice(...args));
+    assert.deepEqual([row.status, row.reason, row.notices[0].from, row.notices[0].to], ['unknown', 'contact_only', '2026-12-26', '2027-01-11'], args[2]);
+  }
+  for (const name of ['御殿場 会員は半額です', '御殿場 30分200円', '御殿場。営業中', '御殿場駅前 通常料金で営業', '']) {
+    assert.notEqual(convert('akihabara', notice('店舗迄電話', '0550 -84 -6666', name)).reason, 'contact_only', name);
+  }
+});
+
 test('問い合わせだけの PDF: 文が少しでも違う・曜日が合わない・絵や表があるときは contact_only にしない', () => {
   const text = (edit) => (shop) => { const [notice] = shop.notices; const before = notice.text; notice.text = edit(before.normalize('NFKC')); assert.notEqual(notice.text, before.normalize('NFKC')); };
   const cases = [
