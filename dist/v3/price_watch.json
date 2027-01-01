@@ -83,8 +83,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-31",
-    "runs": 27,
+    "last": "2027-01-01",
+    "runs": 28,
     "since": "2026-12-11"
    },
    "good": {
@@ -136,11 +136,14 @@
      "mn-funabashi-ekimae-2nd-store",
      "mn-funabashi-ekimae-store",
      "mn-funabashi-honten-store",
+     "mn-furukawa-daimachi-store",
      "mn-fuse-ekimae-store",
      "mn-fushimi-momoyama-store",
      "mn-goko-store",
      "mn-gosen-store",
      "mn-gotanda-higashiguchi-store",
+     "mn-gotemba-ekimae-store",
+     "mn-gotemba-store",
      "mn-hakodate-goryokaku-store",
      "mn-hakodate-nakamichi-store",
      "mn-hakodate-yamanote-store",
@@ -233,6 +236,7 @@
      "mn-niitsu-store",
      "mn-nippori-store",
      "mn-nishikawaguchi-higashiguchi-store",
+     "mn-nishiogikubo-kitaguchi-store",
      "mn-nishitetsukurume-ekimae-store",
      "mn-nishitetsuohashi-higashiguchi-store",
      "mn-nishitetsuohashi-nishiguchi-store",
@@ -240,6 +244,7 @@
      "mn-nopporo-store",
      "mn-numata-nakamachi-store",
      "mn-numata-zaimokucho-store",
+     "mn-numazu-bypass-store",
      "mn-obihiro-shirakaba-store",
      "mn-ofuna-higashiguchi-store",
      "mn-ofuna-kasamaguchi-store",
@@ -328,15 +333,15 @@
      "mn-zentsuji-store",
      "mn-zushi-ekimae-store"
     ],
-    "day": "2026-12-31",
-    "priced": 427,
+    "day": "2027-01-01",
+    "priced": 422,
     "unknown": {
      "contact_only": 23,
      "not_collected": 4,
      "notice_unclear": 44,
      "period_no_table": 7,
      "period_undatable": 8,
-     "unreadable": 219
+     "unreadable": 224
     }
    },
    "peak": {
@@ -347,8 +352,8 @@
   "megabig": {
    "collapse": {
     "cause": "period",
-    "last": "2026-12-31",
-    "runs": 37,
+    "last": "2027-01-01",
+    "runs": 38,
     "since": "2026-12-04"
    },
    "good": {
