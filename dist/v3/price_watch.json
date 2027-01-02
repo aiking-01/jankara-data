@@ -83,8 +83,8 @@
   "kan": {
    "collapse": {
     "cause": "period",
-    "last": "2027-01-01",
-    "runs": 29,
+    "last": "2027-01-02",
+    "runs": 30,
     "since": "2026-12-11"
    },
    "good": {
@@ -142,18 +142,16 @@
      "mn-goko-store",
      "mn-gosen-store",
      "mn-gotanda-higashiguchi-store",
-     "mn-gotemba-ekimae-store",
-     "mn-gotemba-store",
      "mn-hakodate-goryokaku-store",
      "mn-hakodate-nakamichi-store",
      "mn-hakodate-yamanote-store",
      "mn-hamamatsu-tamachi-store",
      "mn-hamamatsu-yurakugai-store",
      "mn-hashimoto-kitaguchi-2nd-store",
+     "mn-hashimoto-kitaguchi-store",
      "mn-higashimatsuyama-shinjukucho-store",
      "mn-higashiomiya-ekimae-store",
      "mn-higashitokorozawa-ekimae-store",
-     "mn-hino-ekimae-store",
      "mn-hitachi-store",
      "mn-honjo-store",
      "mn-honkawagoe-ekimae-store",
@@ -244,7 +242,6 @@
      "mn-nopporo-store",
      "mn-numata-nakamachi-store",
      "mn-numata-zaimokucho-store",
-     "mn-numazu-bypass-store",
      "mn-obihiro-shirakaba-store",
      "mn-ofuna-higashiguchi-store",
      "mn-ofuna-kasamaguchi-store",
@@ -260,6 +257,8 @@
      "mn-ooasa-ekimae-store",
      "mn-otorii-store",
      "mn-oyama-ekimae-store",
+     "mn-sagamihara-ekimae-store",
+     "mn-sagamihara-nishihashimoto-store",
      "mn-saiin-ekimae-store",
      "mn-saku-store",
      "mn-sakuranamiki-store",
@@ -297,6 +296,7 @@
      "mn-tachikawa-minamiguchi-2nd-store",
      "mn-tachikawa-minamiguchi-store",
      "mn-tagajo-store",
+     "mn-takahatafudo-store",
      "mn-takamatsu-higashiyamazaki-store",
      "mn-takamatsu-kawaramachi-store",
      "mn-tanukikoji-3chome-store",
@@ -333,15 +333,15 @@
      "mn-zentsuji-store",
      "mn-zushi-ekimae-store"
     ],
-    "day": "2027-01-01",
+    "day": "2027-01-02",
     "priced": 422,
     "unknown": {
-     "contact_only": 23,
-     "not_collected": 4,
-     "notice_unclear": 44,
-     "period_no_table": 7,
+     "contact_only": 21,
+     "not_collected": 6,
+     "notice_unclear": 48,
+     "period_no_table": 5,
      "period_undatable": 8,
-     "unreadable": 224
+     "unreadable": 222
     }
    },
    "peak": {
@@ -352,8 +352,8 @@
   "megabig": {
    "collapse": {
     "cause": "period",
-    "last": "2027-01-01",
-    "runs": 39,
+    "last": "2027-01-02",
+    "runs": 40,
     "since": "2026-12-04"
    },
    "good": {
